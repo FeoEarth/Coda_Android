@@ -1,0 +1,64 @@
+package org.feoearth.coda
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+internal class AccountVault(context: Context) {
+    private val preferences = context.getSharedPreferences("account-vault", Context.MODE_PRIVATE)
+
+    fun load(): Map<String, String> = read()?.let { json ->
+        listOf("MUSIC_U", "__csrf").mapNotNull { key -> json.optString(key).takeIf { it.isNotBlank() }
+            ?.let { value -> key to value } }.toMap()
+    }.orEmpty()
+
+    fun profile(): NeteaseAccount? {
+        val json = read() ?: return null
+        val id = json.optLong("coda_uid").takeIf { it > 0 } ?: return null
+        return NeteaseAccount(id, json.optString("coda_nickname"))
+    }
+
+    private fun read(): JSONObject? {
+        val value = preferences.getString("netease", null) ?: return null
+        return runCatching {
+            val bytes = Base64.decode(value, Base64.NO_WRAP)
+            require(bytes.size > 12)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+            JSONObject(String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    fun store(cookies: Map<String, String>, profile: NeteaseAccount) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val payload = JSONObject(cookies).put("coda_uid", profile.id).put("coda_nickname", profile.nickname)
+        val encrypted = cipher.doFinal(payload.toString().toByteArray())
+        check(preferences.edit().putString("netease", Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
+    }
+
+    fun clear() {
+        check(preferences.edit().remove("netease").commit())
+    }
+
+    private fun key(): SecretKey = synchronized(ACCOUNT_KEY) {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = store.getKey(ACCOUNT_KEY, null) as? SecretKey
+        existing ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(ACCOUNT_KEY, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+        }.generateKey()
+    }
+
+    private companion object {
+        const val ACCOUNT_KEY = "org.feoearth.coda.account.v1"
+    }
+}

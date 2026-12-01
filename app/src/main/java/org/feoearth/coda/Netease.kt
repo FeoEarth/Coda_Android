@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Ported from Coda's NeteaseCrypto.swift, NeteaseClient.swift, NeteaseAPI.swift and Track.swift.
+package org.feoearth.coda
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URI
+import java.net.HttpURLConnection
+import java.net.URLEncoder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+
+data class Track(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val artwork: String? = null,
+    val duration: Long = 0,
+    val localUri: String? = null,
+    val mediaMid: String? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
+        .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid)
+
+    companion object {
+        fun fromJson(json: JSONObject) = Track(
+            json.getString("id"), json.getString("title"), json.optString("artist"),
+            json.optString("album"), json.stringOrNull("artwork"), json.optLong("duration"),
+            json.stringOrNull("localUri"), json.stringOrNull("mediaMid"),
+        )
+
+        fun fromNetease(song: JSONObject): Track {
+            val artists = song.optJSONArray("ar") ?: song.optJSONArray("artists")
+            val album = song.optJSONObject("al") ?: song.optJSONObject("album")
+            val artwork = album?.stringOrNull("picUrl")?.replaceFirst("http://", "https://")
+            return Track(
+                song.getLong("id").toString(),
+                song.optString("name"),
+                (0 until (artists?.length() ?: 0)).mapNotNull {
+                    artists?.optJSONObject(it)?.stringOrNull("name")
+                }.joinToString(" / "),
+                album?.optString("name").orEmpty(),
+                artwork,
+                song.optLong("dt", song.optLong("duration")),
+            )
+        }
+    }
+}
+
+private fun JSONObject.stringOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key).takeIf(String::isNotBlank)
+
+internal object NeteaseCrypto {
+    fun eapi(apiPath: String, json: String): String {
+        val message = "nobody${apiPath}use${json}md5forencrypt"
+        val digest = MessageDigest.getInstance("MD5").digest(message.toByteArray()).hex(false)
+        val body = "$apiPath-36cd479b6b5-$json-36cd479b6b5-$digest"
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec("e82ckenh8dichen8".toByteArray(), "AES"))
+        return cipher.doFinal(body.toByteArray()).hex(true)
+    }
+
+    private fun ByteArray.hex(uppercase: Boolean): String {
+        val alphabet = if (uppercase) "0123456789ABCDEF" else "0123456789abcdef"
+        return buildString(size * 2) {
+            for (byte in this@hex) {
+                val value = byte.toInt() and 255
+                append(alphabet[value shr 4])
+                append(alphabet[value and 15])
+            }
+        }
+    }
+}
+
+private class NeteaseServiceError(val code: Int) : IOException("网易云音乐请求失败（$code）")
+
+internal class TrackUnavailable : IOException("当前平台未提供这首歌的完整音频")
+
+internal data class TrackLyrics(
+    val original: String,
+    val translation: String,
+    val timed: String,
+    val romanization: String,
+)
+
+enum class CatalogKind(val label: String, val searchCode: Int, val responseKey: String) {
+    Songs("歌曲", 1, "songs"),
+    Artists("歌手", 100, "artists"),
+    Albums("专辑", 10, "albums"),
+    Playlists("歌单", 1000, "playlists"),
+}
+
+data class CatalogEntry(val id: Long, val title: String, val subtitle: String, val artwork: String?, val kind: CatalogKind) {
+    fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
+}
+
+internal data class CatalogResults(val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList())
+
+data class NeteaseAccount(val id: Long, val nickname: String)
+internal data class LoginPoll(val code: Int, val cookies: Map<String, String>)
+
+internal object Netease {
+    @Volatile
+    var session: Map<String, String> = emptyMap()
+
+    @Volatile
+    var activeAccountID: Long? = null
+
+    fun qrKey(): String = request("/login/qrcode/unikey", JSONObject().put("type", 3), emptyMap())
+        .stringOrNull("unikey") ?: throw IOException("无法生成登录二维码")
+
+    fun qrUrl(key: String): String = "https://music.163.com/login?codekey=${URLEncoder.encode(key, "UTF-8")}"
+
+    fun pollLogin(key: String): LoginPoll {
+        var cookies = emptyMap<String, String>()
+        val response = request("/login/qrcode/client/login", JSONObject().put("key", key).put("type", 3),
+            emptyMap(), 800..803) { headers -> cookies = authCookies(headers) }
+        return LoginPoll(response.getInt("code"), cookies)
+    }
+
+    fun account(cookies: Map<String, String> = session): NeteaseAccount? {
+        if (cookies["MUSIC_U"].isNullOrBlank()) return null
+        val user = request("/nuser/account/get", JSONObject(), cookies).optJSONObject("profile") ?: return null
+        val id = user.optLong("userId").takeIf { it > 0 } ?: return null
+        return NeteaseAccount(id, user.optString("nickname"))
+    }
+
+    fun userPlaylists(id: Long): List<CatalogEntry> = entries(
+        request("/user/playlist", JSONObject().put("uid", id).put("limit", 1000)
+            .put("offset", 0).put("includeVideo", true)).optJSONArray("playlist"), CatalogKind.Playlists,
+    )
+
+    private fun authCookies(headers: Map<String?, List<String>>): Map<String, String> =
+        headers.entries.filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+            .flatMap { it.value }.mapNotNull { raw ->
+                val parts = raw.substringBefore(';').split('=', limit = 2)
+                if (parts.size == 2 && parts[0] in listOf("MUSIC_U", "__csrf") &&
+                    parts[1].isNotBlank() && parts[1].all { it.code in 33..126 && it !in ",;" }
+                ) parts[0] to parts[1] else null
+            }.toMap()
+
+    fun search(keyword: String, kind: CatalogKind): CatalogResults {
+        val response = request("/cloudsearch/pc", JSONObject().put("s", keyword)
+            .put("type", kind.searchCode).put("limit", 50).put("offset", 0).put("total", true))
+        val result = response.optJSONObject("result")
+        val items = result?.optJSONArray(kind.responseKey)
+        return if (kind == CatalogKind.Songs) CatalogResults(tracks = tracks(items))
+        else CatalogResults(entries = entries(items, kind))
+    }
+
+    fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
+
+    fun collection(entry: CatalogEntry): List<Track> {
+        val id = entry.id
+        val items = when (entry.kind) {
+            CatalogKind.Albums -> request("/v1/album/$id", JSONObject()).optJSONArray("songs")
+            CatalogKind.Artists -> request("/v1/artist/$id", JSONObject()).optJSONArray("hotSongs")
+            CatalogKind.Playlists -> request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0))
+                .optJSONObject("playlist")?.optJSONArray("tracks")
+            CatalogKind.Songs -> null
+        }
+        return tracks(items)
+    }
+
+    private fun tracks(items: JSONArray?): List<Track> =
+        (0 until (items?.length() ?: 0)).mapNotNull { index ->
+            items?.optJSONObject(index)?.takeIf { it.optLong("id") > 0 }?.let(Track::fromNetease)
+        }.distinctBy(Track::id)
+
+    private fun entries(items: JSONArray?, kind: CatalogKind): List<CatalogEntry> =
+        (0 until (items?.length() ?: 0)).mapNotNull { index ->
+            val item = items?.optJSONObject(index) ?: return@mapNotNull null
+            val id = item.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
+            val title = item.stringOrNull("name") ?: return@mapNotNull null
+            val cover = item.stringOrNull("coverImgUrl") ?: item.stringOrNull("picUrl") ?: item.stringOrNull("img1v1Url")
+            val subtitle = item.optJSONObject("artist")?.optString("name")
+                ?: item.optJSONObject("creator")?.optString("nickname")
+                ?: item.stringOrNull("updateFrequency").orEmpty()
+            CatalogEntry(id, title, subtitle, cover?.replaceFirst("http://", "https://"), kind)
+        }.distinctBy(CatalogEntry::id)
+
+    fun stream(id: Long): URI {
+        val path = "/song/enhance/player/url/v1"
+        val payload = JSONObject().put("ids", "[$id]").put("level", "standard").put("encodeType", "mp3")
+        val cookies = session
+        val response = try {
+            request(path, payload, cookies, profile = IOS)
+        } catch (error: NeteaseServiceError) {
+            if (error.code != -460) throw error
+            request(path, payload, cookies, profile = if (cookies.isEmpty()) emptyMap() else DESKTOP)
+        }
+        val item = response.optJSONArray("data")?.optJSONObject(0) ?: throw TrackUnavailable()
+        val address = item.stringOrNull("url") ?: throw TrackUnavailable()
+        if (item.optInt("code") != 200 || !item.isNull("freeTrialInfo")) throw TrackUnavailable()
+        val mediaUri = runCatching { URI(address.replaceFirst("http://", "https://")) }.getOrNull()
+        return mediaUri?.takeIf { it.scheme == "https" && it.host != null } ?: throw TrackUnavailable()
+    }
+
+    fun download(track: Track, cookies: Map<String, String>): DownloadResource {
+        val id = track.id.toLongOrNull() ?: throw TrackUnavailable()
+        val item = request("/song/enhance/download/url/v1", JSONObject().put("id", id)
+            .put("level", "standard").put("immerseType", "c51"), cookies).optJSONObject("data")
+            ?: throw TrackUnavailable()
+        val md5 = item.stringOrNull("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) }
+            ?: throw TrackUnavailable()
+        val bytes = item.optLong("size").takeIf { it in 1..2_000_000_000L } ?: throw TrackUnavailable()
+        val address = item.stringOrNull("url") ?: throw TrackUnavailable()
+        val duration = item.optLong("time")
+        val validDuration = duration > 0L || track.duration > 0L
+        val mismatch = duration > 0 && track.duration > 0 &&
+            kotlin.math.abs(duration - track.duration) > maxOf(2_000.0, track.duration * 0.03)
+        if (item.optLong("id") != id || item.optInt("code") != 200 || !item.isNull("freeTrialInfo") ||
+            !validDuration || mismatch) throw TrackUnavailable()
+        val url = runCatching { URI(address.replaceFirst("http://", "https://")) }.getOrNull()
+            ?.takeIf { it.scheme == "https" && it.host != null } ?: throw TrackUnavailable()
+        return DownloadResource(url, bytes, md5)
+    }
+
+    fun lyrics(id: Long): TrackLyrics {
+        val response = request("/song/lyric/v1", JSONObject().put("id", id).put("cp", false)
+            .put("lv", 0).put("tv", 0).put("rv", 0).put("kv", 0).put("yv", 0).put("ytv", 0).put("yrv", 0))
+        return TrackLyrics(
+            response.optJSONObject("lrc")?.optString("lyric").orEmpty(),
+            response.optJSONObject("tlyric")?.optString("lyric").orEmpty(),
+            response.optJSONObject("yrc")?.optString("lyric").orEmpty(),
+            response.optJSONObject("romalrc")?.optString("lyric").orEmpty(),
+        )
+    }
+
+    private fun request(
+        path: String,
+        payload: JSONObject,
+        cookies: Map<String, String> = session,
+        codes: IntRange = 200..200,
+        profile: Map<String, String> = DESKTOP,
+        onHeaders: ((Map<String?, List<String>>) -> Unit)? = null,
+    ): JSONObject {
+        payload.put("e_r", false)
+        val headers = if (profile.isEmpty()) cookies else profile +
+            ("requestId" to "${System.currentTimeMillis()}_0000") + cookies
+        if (headers.isEmpty()) payload.remove("header") else payload.put("header", JSONObject(headers))
+        val connection = URI("https://interface.music.163.com/eapi$path").toURL()
+            .openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 10_000
+            connection.instanceFollowRedirects = false
+            connection.doOutput = true
+            connection.setRequestProperty("User-Agent", "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)")
+            connection.setRequestProperty("Referer", "https://music.163.com/")
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            if (headers.isNotEmpty()) {
+                connection.setRequestProperty("Cookie", headers.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            }
+            val params = NeteaseCrypto.eapi("/api$path", payload.toString())
+            val body = "params=${URLEncoder.encode(params, "UTF-8")}".toByteArray()
+            connection.setFixedLengthStreamingMode(body.size)
+            connection.outputStream.use { it.write(body) }
+            val status = connection.responseCode
+            if (status !in 200..299) throw IOException("网易云音乐暂时无法访问（HTTP $status）")
+            val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val code = response.optInt("code", 200)
+            if (code !in codes) throw NeteaseServiceError(code)
+            onHeaders?.invoke(connection.headerFields)
+            return response
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private val DESKTOP = mapOf("os" to "pc", "appver" to "3.1.17.204416", "channel" to "netease")
+    private val IOS = mapOf("os" to "ios", "appver" to "9.0.90", "osver" to "16.2", "channel" to "distribution")
+}
