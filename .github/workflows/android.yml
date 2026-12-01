@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_v0_1_0:
+        description: Publish the initial v0.1.0 preview (debug-signed APK)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,3 +30,43 @@ jobs:
         with:
           name: coda-android-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  publish-initial-preview:
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && github.event.head_commit.message == 'Publish Coda Android v0.1.0 preview') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_v0_1_0))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: coda-android-v0.1.0-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coda-android-debug
+          path: dist
+      - name: Publish v0.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Eq '^[[:space:]]*versionName = "0\.1\.0"' app/build.gradle.kts
+          grep -Eq '^[[:space:]]*versionCode = 1[[:space:]]*$' app/build.gradle.kts
+          mv dist/app-debug.apk dist/Coda-Android-v0.1.0-debug.apk
+          (cd dist && sha256sum Coda-Android-v0.1.0-debug.apk > SHA256SUMS.txt)
+          gh release create v0.1.0 dist/Coda-Android-v0.1.0-debug.apk dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Coda Android 0.1.0" --prerelease --notes-file - <<'NOTES'
+          Coda for Android 首个预发行版本，基于 Kotlin、Jetpack Compose 与 Media3，支持 Android 8.0 及以上。
+
+          - 多平台音乐搜索、歌词、后台播放、媒体控制和播放队列。
+          - 本地音乐、收藏、网易云与酷狗下载及断点续传。
+          - 支持 LX 自定义音源、跨平台匹配与部分手动同步。
+          - 通过 Android lint、单元测试和 debug APK 构建。
+
+          此 APK 使用调试签名，并非正式签名发行包。不同 CI 构建的调试签名可能不同，后续升级可能需要卸载重装（请先备份数据）。平台账号、车机及部分播放功能仍待真机验证，详见 PORTING.md。
+          NOTES
