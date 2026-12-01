@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -297,7 +298,7 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
         onDismissRequest = dismiss,
         title = { Text("播放设置") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 var qualityMenu by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("播放音质偏好", Modifier.weight(1f))
@@ -328,6 +329,14 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TextButton(onClick = { sources = true }) { Text("自定义音源") }
                     TextButton(onClick = { sync = true }) { Text("跨设备接续") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("显示歌词翻译", Modifier.weight(1f))
+                    Switch(model.showTranslation, onCheckedChange = model::changeLyricTranslation)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("显示罗马音", Modifier.weight(1f))
+                    Switch(model.showRomanization, onCheckedChange = model::changeLyricRomanization)
                 }
                 HorizontalDivider()
                 Text(if (remaining > 0L) "定时停止 · ${timeText(remaining)}" else "定时停止",
@@ -366,7 +375,10 @@ private fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
                             enabled = !model.handoffWorking && model.account != null) { Text("刷新") }
                         TextButton(onClick = model::disconnectHandoff, enabled = !model.handoffWorking) { Text("断开") }
                     }
-                    if (model.account == null) Text("请先登录网易云音乐")
+                    OutlinedButton(onClick = model::syncHandoffSettings, enabled = !model.handoffWorking) {
+                        Text("同步播放和歌词设置")
+                    }
+                    if (model.account == null) Text("播放接续需要先登录网易云音乐")
                     LazyColumn(Modifier.heightIn(max = 240.dp)) {
                         itemsIndexed(model.handoffOffers, key = { _, offer -> offer.deviceID }) { _, offer ->
                             Column(Modifier.fillMaxWidth().clickable(enabled = !model.handoffWorking) {
@@ -686,6 +698,10 @@ private fun TrackRow(
                     actions = false
                     model.favorite(track)
                 })
+                DropdownMenuItem(text = { Text("下一首播放") }, onClick = {
+                    actions = false
+                    model.playNext(track)
+                })
                 DropdownMenuItem(text = { Text("加入待播") }, onClick = {
                     actions = false
                     model.append(track)
@@ -795,7 +811,7 @@ private fun PlayButton(model: CodaModel) {
 
 @Composable
 private fun PlayerScreen(model: CodaModel, modifier: Modifier, close: () -> Unit) {
-    var panel by rememberSaveable { mutableStateOf("歌词") }
+    var panel by rememberSaveable { mutableStateOf("封面") }
     val track = model.current
     LaunchedEffect(track?.id, panel) { if (panel == "歌词") model.loadLyrics(track) }
     Column(modifier.fillMaxSize().padding(horizontal = 20.dp)) {
@@ -834,12 +850,20 @@ private fun PlayerScreen(model: CodaModel, modifier: Modifier, close: () -> Unit
         }
         model.playbackError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("歌词", "待播").forEach { tab ->
+            listOf("封面", "歌词", "待播", "评论").forEach { tab ->
                 FilterChip(selected = panel == tab, onClick = { panel = tab }, label = { Text(tab) })
             }
         }
-        if (panel == "待播") QueuePanel(model)
-        else LyricsPanel(model, track)
+        when (panel) {
+            "待播" -> QueuePanel(model)
+            "评论" -> CommentsPanel(model, track)
+            "歌词" -> LyricsPanel(model, track)
+            else -> if (track != null) BoxWithConstraints(
+                Modifier.fillMaxSize(), contentAlignment = Alignment.Center,
+            ) {
+                Artwork(track, Modifier.size(minOf(maxWidth, maxHeight, 290.dp)).padding(12.dp))
+            }
+        }
     }
 }
 
@@ -861,27 +885,62 @@ private fun SeekBar(model: CodaModel) {
 
 @Composable
 private fun LyricsPanel(model: CodaModel, track: Track?) {
-    val active = Lyrics.activeIndex(model.lyrics, model.position)
+    val timing = model.position + model.lyricOffset
+    val active = Lyrics.activeIndex(model.lyrics, timing)
+    var offsetMenu by remember(track?.id) { mutableStateOf(false) }
+    var sourceMenu by remember(track?.id) { mutableStateOf(false) }
+    if (track != null) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box {
+                TextButton(onClick = { sourceMenu = true }) { Text(model.lyricSource.label) }
+                DropdownMenu(expanded = sourceMenu, onDismissRequest = { sourceMenu = false }) {
+                    LyricSource.entries.filter { it != LyricSource.Qishui || track.id.startsWith("qishui:") }.forEach { source ->
+                        DropdownMenuItem(text = { Text(source.label) }, onClick = {
+                            sourceMenu = false
+                            model.changeLyricSource(track, source)
+                        })
+                    }
+                }
+            }
+            TextButton(onClick = { offsetMenu = true }) { Text("调整歌词时间") }
+        }
+    }
+    if (offsetMenu) AlertDialog(
+        onDismissRequest = { offsetMenu = false },
+        title = { Text("调整歌词时间") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                Text(String.format(Locale.ROOT, "%+.1f 秒", model.lyricOffset / 1000.0))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset - 100) }) { Text("延后") }
+                    OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset + 100) }) { Text("提前") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { offsetMenu = false }) { Text("完成") } },
+        dismissButton = { TextButton(onClick = { model.changeLyricOffset(0) }) { Text("重置") } },
+    )
+    if (model.lyrics.isNotEmpty()) model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     val state = rememberLazyListState()
     LaunchedEffect(active, model.lyrics) {
         if (active >= 0) state.animateScrollToItem((active - 1).coerceAtLeast(0))
     }
     when {
         model.loadingLyrics -> CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) }
-        model.lyricsError != null -> CenterMessage {
+        model.lyricsError != null && model.lyrics.isEmpty() -> CenterMessage {
             Text(model.lyricsError.orEmpty())
             TextButton(onClick = { model.loadLyrics(track, retry = true) }) { Text("重试") }
         }
         model.lyrics.isEmpty() -> CenterMessage { Text("暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         else -> LazyColumn(state = state, contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp)) {
             itemsIndexed(model.lyrics) { index, line ->
-                Column(Modifier.fillMaxWidth().clickable { model.seek(line.time) }.padding(vertical = 9.dp)) {
+                Column(Modifier.fillMaxWidth().clickable { model.seek((line.time - model.lyricOffset).coerceAtLeast(0L)) }.padding(vertical = 9.dp)) {
                     val muted = MaterialTheme.colorScheme.onSurfaceVariant
                     val highlighted = MaterialTheme.colorScheme.primary
                     if (index == active && line.syllables.isNotEmpty()) {
                         val annotated = buildAnnotatedString {
                             line.syllables.forEach { unit ->
-                                withStyle(SpanStyle(color = if (unit.time <= model.position) highlighted else muted)) {
+                                withStyle(SpanStyle(color = if (unit.time <= timing) highlighted else muted)) {
                                     append(unit.text)
                                 }
                             }
@@ -892,9 +951,99 @@ private fun LyricsPanel(model: CodaModel, track: Track?) {
                             fontWeight = if (index == active) FontWeight.Bold else FontWeight.Normal,
                             color = if (index == active) highlighted else muted)
                     }
-                    line.romanization?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    line.translation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    if (model.showRomanization) line.romanization?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    if (model.showTranslation) line.translation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentsPanel(model: CodaModel, track: Track?) {
+    if (track == null || track.localUri != null) {
+        CenterMessage { Text("本地歌曲没有平台评论") }
+        return
+    }
+    var hot by rememberSaveable { mutableStateOf(false) }
+    var editor by rememberSaveable(track.id) { mutableStateOf("") }
+    var replying by remember(track.id) { mutableStateOf<SongComment?>(null) }
+    var deleting by remember(track.id) { mutableStateOf<SongComment?>(null) }
+    val editable = track.id.toLongOrNull() != null && model.account != null
+    LaunchedEffect(track.id, hot) { model.loadComments(track, hot) }
+    val saved = model.commentSaved
+    var observed by remember { mutableIntStateOf(saved) }
+    LaunchedEffect(saved) {
+        if (saved != observed) {
+            observed = saved
+            editor = ""
+            replying = null
+        }
+    }
+    deleting?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("删除这条评论？") },
+            text = { Text(item.content) },
+            confirmButton = { TextButton(onClick = {
+                deleting = null
+                model.removeComment(track, item)
+            }) { Text("删除") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+        )
+    }
+    if (!track.id.startsWith("kugou:")) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(!hot, { hot = false }, label = { Text("最新") })
+        FilterChip(hot, { hot = true }, label = { Text("热门") })
+    }
+    Column(Modifier.fillMaxSize()) {
+        model.commentsError?.let { error ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(error, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { model.loadComments(track, hot) }) { Text("重试") }
+            }
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 8.dp)) {
+            itemsIndexed(model.comments, key = { _, comment -> comment.id }) { _, item ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text(item.author, style = MaterialTheme.typography.titleSmall)
+                    Text(item.content, Modifier.padding(top = 4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (editable) {
+                            TextButton(onClick = { model.toggleCommentLike(track, item) }, enabled = !model.commentPosting) {
+                                Text(if (item.liked) "已赞 ${item.likes}" else "点赞 ${item.likes}")
+                            }
+                            TextButton(onClick = { replying = item }, enabled = !model.commentPosting) { Text("回复") }
+                            if (item.owner == model.account?.id) {
+                                TextButton(onClick = { deleting = item }, enabled = !model.commentPosting) { Text("删除") }
+                            }
+                        } else if (item.likes > 0) {
+                            Text("${item.likes} 赞", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 5.dp))
+                        }
+                    }
+                }
+                HorizontalDivider()
+            }
+            item {
+                when {
+                    model.commentsLoading -> CircularProgressIndicator(Modifier.size(23.dp).padding(top = 4.dp))
+                    model.moreComments -> TextButton(onClick = { model.loadComments(track, hot, next = true) }) { Text("加载更多") }
+                    model.comments.isEmpty() && model.commentsError == null -> Text("暂无评论", Modifier.padding(top = 9.dp))
+                }
+            }
+        }
+        if (editable) {
+            replying?.let { comment ->
+                TextButton(onClick = { replying = null }) { Text("回复 ${comment.author} · 取消") }
+            }
+            Row(
+                Modifier.fillMaxWidth().imePadding(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedTextField(editor, { if (it.length <= 500) editor = it }, Modifier.weight(1f),
+                    label = { Text("写评论") }, maxLines = 3, enabled = !model.commentPosting)
+                Button(onClick = { model.sendComment(track, hot, editor, replying) },
+                    enabled = editor.isNotBlank() && !model.commentPosting) { Text("发送") }
             }
         }
     }
@@ -912,7 +1061,24 @@ private fun QueuePanel(model: CodaModel) {
             ) {
                 Artwork(track, Modifier.size(40.dp))
                 SongText(track, Modifier.weight(1f).padding(start = 12.dp))
-                IconButton(onClick = { model.removeFromQueue(index) }) { Icon(Icons.Default.Close, "移出待播") }
+                var menu by remember(index, track.id) { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "待播操作") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("上移") }, enabled = index > 0, onClick = {
+                            menu = false
+                            model.moveInQueue(index, index - 1)
+                        })
+                        DropdownMenuItem(text = { Text("下移") }, enabled = index < model.queue.lastIndex, onClick = {
+                            menu = false
+                            model.moveInQueue(index, index + 1)
+                        })
+                        DropdownMenuItem(text = { Text("移出待播") }, onClick = {
+                            menu = false
+                            model.removeFromQueue(index)
+                        })
+                    }
+                }
             }
         }
     }

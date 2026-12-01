@@ -88,7 +88,8 @@ internal object QQMusic {
             Track("qq:$mid", song.optString("songname", song.optString("name")), artist,
                 song.optString("albumname", album?.optString("name").orEmpty()),
                 albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" },
-                song.optLong("interval") * 1000L, mediaMid = mediaMid)
+                song.optLong("interval") * 1000L, mediaMid = mediaMid,
+                providerSongID = song.string("songid", "id"))
         }.distinctBy(Track::id)
 
     fun stream(mid: String, mediaMid: String?): URI = stream(mid, mediaMid, AudioQuality.Standard)
@@ -145,6 +146,34 @@ internal object QQMusic {
             if (hasAudio(candidate)) return candidate
         }
         throw TrackUnavailable()
+    }
+
+    fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {
+        val page = cursor?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val connection = URI("https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2")
+            .toURL().openConnection() as HttpURLConnection
+        val body = "biztype=1&topid=${URLEncoder.encode(id, "UTF-8")}&LoginUin=0&cmd=8&pagenum=$page&pagesize=20"
+        try {
+            connection.requestMethod = "POST"
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 10_000
+            connection.doOutput = true
+            connection.setRequestProperty("Referer", PLAYER)
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            connection.outputStream.use { it.write(body.toByteArray()) }
+            if (connection.responseCode !in 200..299) throw IOException("QQ 评论暂时不可用")
+            val json = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val group = json.optJSONObject(if (hot) "hot_comment" else "comment")
+            val items = group?.optJSONArray("commentlist").objects()
+            val rows = items.mapNotNull { item ->
+                commentRow(item.string("commentid", "rootcommentid"), item.string("nick", "rootcommentnick")?.removePrefix("@"),
+                    item.string("rootcommentcontent"), item.optInt("praisenum"))
+            }
+            return CommentsPage(rows, (page + 1).toString().takeIf { !hot && items.size >= 20 })
+        } finally {
+            connection.disconnect()
+        }
     }
 
     fun lyrics(mid: String): TrackLyrics {

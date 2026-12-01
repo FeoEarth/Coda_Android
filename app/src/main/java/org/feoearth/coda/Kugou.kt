@@ -159,6 +159,45 @@ internal object Kugou {
         return playable(web) ?: throw TrackUnavailable()
     }
 
+    fun comments(songID: String?, hash: String, cursor: String?): CommentsPage {
+        val id = songID?.takeIf { it.toLongOrNull()?.let { value -> value > 0 } == true }
+            ?: get("https://wwwapi.kugou.com/yy/index.php",
+                mapOf("r" to "play/getdata", "hash" to hash.uppercase(Locale.ROOT), "appid" to "1014", "platid" to "4"),
+                mapOf("User-Agent" to webUA)).let { response ->
+                (response.optJSONObject("data") ?: response).first("album_audio_id", "audio_id", "mixsongid", "songid")
+            }
+            ?: throw IOException("此歌曲缺少酷狗评论编号")
+        val page = cursor?.toIntOrNull()?.coerceIn(1, 10000) ?: 1
+        val code = "fc4be23b4e972707f36b8a828a93ba8a"
+        val params = mapOf("mixsongid" to id, "need_show_image" to "1", "p" to page.toString(), "pagesize" to "30",
+            "show_classify" to "1", "show_hotword_list" to "1", "extdata" to "0", "code" to code)
+        val attempts = listOf(
+            { request("/mcomment/v1/cmtlist", params, JSONObject(), router = "mcomment.service.kugou.com", account = emptyMap()) },
+            { request("/mcomment/v1/cmtlist", params, router = "mcomment.service.kugou.com", account = emptyMap()) },
+            { request("/m.comment.service/v1/cmtlist", params, router = "m.comment.service.kugou.com", account = emptyMap()) },
+            { get("https://m.comment.service.kugou.com/index.php",
+                mapOf("r" to "commentsv2/getCommentWithLike", "childrenid" to id, "code" to code,
+                    "extdata" to "0", "p" to page.toString(), "pagesize" to "30"), mapOf("User-Agent" to webUA)) },
+        )
+        var emptyResponse = false
+        for (attempt in attempts) {
+            val json = runCatching(attempt).getOrNull() ?: continue
+            val data = json.optJSONObject("data") ?: json
+            val fields = listOf("commentlist", "comments", "list", "comment", "hot_comment", "hot_comments")
+            val items = fields.flatMap { data.optJSONArray(it).objects() }
+            val rows = items.mapNotNull { item ->
+                val likes = item.string("praisenum", "like_count", "liked_count", "likes")?.toIntOrNull() ?: 0
+                commentRow(item.string("commentid", "comment_id", "id", "cid"),
+                    item.string("nick", "nickname", "username", "user_name", "author"),
+                    item.string("content", "comment_content", "commentContent", "text"), likes)
+            }.distinctBy(SongComment::id)
+            if (rows.isNotEmpty()) return CommentsPage(rows, (page + 1).toString().takeIf { rows.size >= 30 })
+            emptyResponse = emptyResponse || fields.any(data::has)
+        }
+        if (emptyResponse) return CommentsPage(emptyList(), null)
+        throw IOException("酷狗评论暂时无法读取")
+    }
+
     fun lyrics(hash: String, albumAudio: String?, duration: Long, keyword: String): TrackLyrics {
         val query = mapOf("ver" to "1", "man" to "no", "client" to "android", "appid" to "1005",
             "clientver" to "20489", "hash" to hash.uppercase(Locale.ROOT), "album_audio_id" to albumAudio.orEmpty().ifBlank { "0" },
@@ -169,10 +208,16 @@ internal object Kugou {
             for (row in candidates.take(5)) {
                 val id = row.first("id") ?: continue
                 val key = row.first("accesskey") ?: continue
+                if (row.first("language") == "纯音乐") return TrackLyrics("[00:00]纯音乐，请欣赏", "", "", "")
+                val params = mapOf("ver" to "1", "client" to "android", "id" to id, "accesskey" to key, "charset" to "utf8")
+                val timed = runCatching {
+                    get("https://lyrics.kugou.com/download", params + ("fmt" to "krc"))
+                        .first("content")?.let(KugouLyrics::decode)
+                }.getOrNull()?.takeIf { it.timed.isNotBlank() }
+                if (timed != null) return timed
                 val content = runCatching {
-                    get("https://lyrics.kugou.com/download", mapOf(
-                        "ver" to "1", "client" to "android", "id" to id, "accesskey" to key, "fmt" to "lrc", "charset" to "utf8",
-                    )).first("content")?.let { String(Base64.getMimeDecoder().decode(it), Charsets.UTF_8) }
+                    get("https://lyrics.kugou.com/download", params + ("fmt" to "lrc"))
+                        .first("content")?.let { String(Base64.getMimeDecoder().decode(it), Charsets.UTF_8) }
                 }.getOrNull()?.takeIf(String::isNotBlank) ?: continue
                 return TrackLyrics(content, "", "", "")
             }
@@ -208,7 +253,8 @@ internal object Kugou {
             item.first("album_name", "albumname", "album").orEmpty(), https(artwork)?.toASCIIString(),
             if (duration > 1000) duration else duration * 1000,
             mediaMid = item.first("album_audio_id", "AlbumAudioID", "audio_id", "mixsongid"),
-            providerToken = item.first("album_id", "albumid", "AlbumID"))
+            providerToken = item.first("album_id", "albumid", "AlbumID"),
+            providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"))
     }
 
     private fun request(

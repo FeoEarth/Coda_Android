@@ -129,6 +129,19 @@ internal object Bodian {
         throw TrackUnavailable()
     }
 
+    fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {
+        val page = cursor?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val path = if (hot) "/api/comments/v3/hot" else "/api/comments/v3/new"
+        val body = call(path, mapOf("moduleType" to "2", "moduleId" to id,
+            "pn" to page.toString(), "rn" to "30"), platform = "android").optJSONObject("data")
+        val items = body?.optJSONArray("comment_list").objects()
+        val rows = items.mapNotNull { item ->
+            commentRow(item.string("id"), item.string("nickname") ?: item.optJSONObject("userInfo")?.string("nickname"),
+                item.string("content"), item.optInt("likeCount"))
+        }
+        return CommentsPage(rows, (page + 1).toString().takeIf { items.isNotEmpty() && body?.optBoolean("more") == true })
+    }
+
     fun lyrics(id: String): TrackLyrics {
         require(numericID.matches(id))
         val query = "type=lyric&req=2&lrcx=1&rid=$id&songname=&artist=&corp=kuwo&fromchannel=bodian"
@@ -229,6 +242,7 @@ internal object Bodian {
     private fun call(
         path: String, query: Map<String, String> = emptyMap(), body: String = "",
         signed: Boolean = false, lyric: Boolean = false, account: Map<String, String> = credentials,
+        platform: String = "win",
     ): JSONObject {
         val parameters = query + mapOf("uid" to account["userid"].orEmpty().ifEmpty { "-1" }, "token" to account["token"].orEmpty())
         val encoded = if (signed) {
@@ -244,7 +258,7 @@ internal object Bodian {
             connection.instanceFollowRedirects = false
             val id = deviceID
             val headers = mapOf(
-                "User-Agent" to "Dart/3.3 (dart:io)", "plat" to "win", "channel" to "W1",
+                "User-Agent" to "Dart/3.3 (dart:io)", "plat" to platform, "channel" to "W1",
                 "ver" to "1.1.7", "svrver" to "13", "api-ver" to "application/json", "brand" to "Windows",
                 "net" to "wifi", "devid" to id, "qimei36" to id, "Content-Type" to "application/json",
             )

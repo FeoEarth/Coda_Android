@@ -11,6 +11,8 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
+import javax.crypto.spec.IvParameterSpec
+import java.util.Base64
 
 data class Track(
     val id: String,
@@ -22,15 +24,17 @@ data class Track(
     val localUri: String? = null,
     val mediaMid: String? = null,
     val providerToken: String? = null,
+    val providerSongID: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
-        .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken)
+        .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken).put("providerSongID", providerSongID)
 
     companion object {
         fun fromJson(json: JSONObject) = Track(
             json.getString("id"), json.getString("title"), json.optString("artist"),
             json.optString("album"), json.stringOrNull("artwork"), json.optLong("duration"),
             json.stringOrNull("localUri"), json.stringOrNull("mediaMid"), json.stringOrNull("providerToken"),
+            json.stringOrNull("providerSongID"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -62,6 +66,19 @@ internal object NeteaseCrypto {
         val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec("e82ckenh8dichen8".toByteArray(), "AES"))
         return cipher.doFinal(body.toByteArray()).hex(true)
+    }
+
+    fun weapi(json: String): Map<String, String> {
+        fun encrypt(bytes: ByteArray, key: String) = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(key.toByteArray(), "AES"), IvParameterSpec("0102030405060708".toByteArray()))
+        }.doFinal(bytes)
+        val first = Base64.getEncoder().encode(encrypt(json.toByteArray(), "0CoJUm6Qyw8W8jud"))
+        val second = Base64.getEncoder().encodeToString(encrypt(first, "kumone2026abcDEF"))
+        val rsa = "38cef2efdbcc1cfd6a44d81620dae5d23091f50ef27e01a1b1bb7e998e0fde2d" +
+            "7ab6002a9e79a3c195f661cbde80e21e6245997b11b54d28407115822f95d447" +
+            "7cc06b5a77de46fab6568410abf1229abef81b4c8588f386149010d190bb0b04" +
+            "f064be330bd877a4d4b99514febbdb4335b10744b13d9f7ee24d314d6e62cdc9"
+        return mapOf("params" to second, "encSecKey" to rsa)
     }
 
     private fun ByteArray.hex(uppercase: Boolean): String {
@@ -183,6 +200,67 @@ internal object Netease {
         } catch (error: NeteaseServiceError) {
             if (!add || error.code != 512) throw error
             request(path, body.put("trackIds", "[$trackID,$trackID]"), cookies)
+        }
+    }
+
+    fun comments(id: Long, hot: Boolean, cursor: String?): CommentsPage {
+        val offset = cursor?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val path = if (hot) "/v1/resource/hotcomments/R_SO_4_$id" else "/v1/resource/comments/R_SO_4_$id"
+        val response = webRequest(path, JSONObject().put("rid", id).put("offset", offset).put("limit", 20).put("beforeTime", 0))
+        val list = response.optJSONArray(if (hot) "hotComments" else "comments").objects()
+        val rows = list.mapNotNull { item ->
+            val user = item.optJSONObject("user")
+            commentRow(item.string("commentId"), user?.string("nickname"), item.string("content"),
+                item.optInt("likedCount"), item.optBoolean("liked"), user?.optLong("userId"))
+        }
+        return CommentsPage(rows, (offset + list.size).toString().takeIf {
+            list.isNotEmpty() && response.optBoolean(if (hot) "hasMore" else "more")
+        })
+    }
+
+    fun changeCommentLike(track: Long, comment: Long, liked: Boolean, cookies: Map<String, String>) {
+        webRequest("/v1/comment/${if (liked) "like" else "unlike"}",
+            JSONObject().put("threadId", "R_SO_4_$track").put("commentId", comment), cookies)
+    }
+
+    fun sendComment(track: Long, content: String, replying: Long?, cookies: Map<String, String>) {
+        val body = JSONObject().put("threadId", "R_SO_4_$track").put("content", content)
+        replying?.let { body.put("commentId", it) }
+        request("/resource/comments/${if (replying == null) "add" else "reply"}", body, cookies)
+    }
+
+    fun deleteComment(track: Long, comment: Long, cookies: Map<String, String>) {
+        request("/resource/comments/delete", JSONObject().put("threadId", "R_SO_4_$track").put("commentId", comment), cookies)
+    }
+
+    private fun webRequest(path: String, payload: JSONObject, cookies: Map<String, String> = session): JSONObject {
+        val csrf = cookies["__csrf"].orEmpty()
+        payload.put("csrf_token", csrf)
+        val extra = if (csrf.isEmpty()) "" else "?csrf_token=${URLEncoder.encode(csrf, "UTF-8")}"
+        val connection = URI("https://music.163.com/weapi$path$extra").toURL().openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 10_000
+            connection.instanceFollowRedirects = false
+            connection.doOutput = true
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            connection.setRequestProperty("Referer", "https://music.163.com/")
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            val header = mapOf("os" to "pc", "appver" to "3.1.17") + cookies
+            connection.setRequestProperty("Cookie", header.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            val body = NeteaseCrypto.weapi(payload.toString()).entries.joinToString("&") {
+                "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}"
+            }
+            connection.outputStream.use { it.write(body.toByteArray()) }
+            val status = connection.responseCode
+            if (status !in 200..299) throw IOException("网易云音乐请求失败（HTTP $status）")
+            val data = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val code = data.optInt("code", -1)
+            if (code != 200) throw NeteaseServiceError(code)
+            return data
+        } finally {
+            connection.disconnect()
         }
     }
 

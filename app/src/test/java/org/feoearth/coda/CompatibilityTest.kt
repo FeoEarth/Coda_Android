@@ -9,6 +9,20 @@ import org.junit.Test
 
 class CompatibilityTest {
     @Test
+    fun kugouKrcKeepsLineAndWordTimingAndTranslationIndices() {
+        val language = java.util.Base64.getEncoder().encodeToString(
+            """{"content":[{"type":1,"lyricContent":[["//"],["Translation"]]}]}""".toByteArray()
+        )
+        val krc = "[language:$language]\n[1000,800]<100,200,0>首<300,400,0>句\n[2450,400]<0,400,0>词"
+        val decoded = KugouLyrics.parse(krc)
+        val lines = Lyrics.parse(decoded.original, decoded.translation, decoded.timed)
+        assertEquals(listOf(1100L, 1300L), lines.first().syllables.map(LyricSyllable::time))
+        assertEquals("首句", lines.first().text)
+        assertNull(lines.first().translation)
+        assertEquals("Translation", lines.last().translation)
+    }
+
+    @Test
     fun eapiRequestMatchesReferenceEncryption() {
         val payload = """{"ids":"[139774]","level":"standard","encodeType":"mp3","e_r":false}"""
         assertEquals(REFERENCE, NeteaseCrypto.eapi("/api/song/enhance/player/url/v1", payload))
@@ -147,6 +161,19 @@ class CompatibilityTest {
         assertThrows(java.io.IOException::class.java) {
             HandoffCodec.decodeQueue(queue.put("orderedQueue", org.json.JSONArray("[0,0,0]")), offer)
         }
+    }
+
+    @Test
+    fun sharedSettingsUseSwiftEnumEnvelopeAndDeterministicRevisionOrder() {
+        val device = "C65858A0-887D-4D95-BCB3-0E71B997C226"
+        val revision = SettingRevision(5, device)
+        val json = PortableSettingsCodec.encode("lossless", revision)
+        assertEquals("lossless", json.getJSONObject("value").getJSONObject("string").getString("_0"))
+        assertEquals(revision to "lossless", PortableSettingsCodec.decode(PortableSettingsCodec.QUALITY, json))
+        assertNull(PortableSettingsCodec.decode(PortableSettingsCodec.TRANSLATION, json))
+        val translated = PortableSettingsCodec.encode(true, revision)
+        assertEquals(revision to true, PortableSettingsCodec.decode(PortableSettingsCodec.TRANSLATION, translated))
+        assertEquals(true, revision > SettingRevision(4, device))
     }
 
     private companion object {

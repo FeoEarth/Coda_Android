@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.AndroidViewModel
@@ -94,6 +95,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
     ).buildAsync()
     private var searchJob: Job? = null
+    private var commentsJob: Job? = null
+    private var commentWrite: Job? = null
+    private var commentsRevision = 0L
+    private var commentCursor: String? = null
     private var lyricJob: Job? = null
     private var chartJob: Job? = null
     private var discoveryJob: Job? = null
@@ -197,6 +202,24 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var shuffle by mutableStateOf(false)
         private set
+    var comments by mutableStateOf<List<SongComment>>(emptyList())
+        private set
+    var commentsLoading by mutableStateOf(false)
+        private set
+    var moreComments by mutableStateOf(false)
+        private set
+    var commentsError by mutableStateOf<String?>(null)
+        private set
+    var commentPosting by mutableStateOf(false)
+        private set
+    var commentSaved by mutableIntStateOf(0)
+        private set
+    var lyricOffset by mutableStateOf(0L)
+        private set
+    var showTranslation by mutableStateOf(library.preferences.getBoolean("lyrics-translation", true))
+        private set
+    var showRomanization by mutableStateOf(library.preferences.getBoolean("lyrics-romanization", true))
+        private set
     var lyrics by mutableStateOf<List<LyricLine>>(emptyList())
         private set
     var loadingLyrics by mutableStateOf(false)
@@ -254,7 +277,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private fun updatePlayer(player: Player) {
-        current = player.currentMediaItem?.track()
+        val track = player.currentMediaItem?.track()
+        if (track?.id != current?.id) {
+            lyricOffset = track?.id?.let { library.preferences.getLong("lyric-offset:$it", 0L) } ?: 0L
+        }
+        current = track
         queueIndex = if (player.mediaItemCount > 0) player.currentMediaItemIndex else -1
         queue = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).track() }
         playing = player.isPlaying
@@ -559,6 +586,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         accountJob?.cancel()
         libraryUpdateJob?.cancel()
         handoffJob?.cancel()
+        commentWrite?.cancel()
+        commentPosting = false
         handoffOffers = emptyList()
         handoffWorking = false
         cloudLibraryUpdating = false
@@ -821,7 +850,38 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         if (player.mediaItemCount == 0) play(listOf(track), 0) else player.addMediaItem(track.mediaItem())
     }
 
+    fun playNext(track: Track) {
+        val player = controller ?: return
+        if (player.mediaItemCount == 0) play(listOf(track), 0)
+        else player.addMediaItem((player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount), track.mediaItem())
+    }
+
+    fun moveInQueue(from: Int, to: Int) {
+        val player = controller ?: return
+        if (from != to && from in 0 until player.mediaItemCount && to in 0 until player.mediaItemCount) {
+            player.moveMediaItem(from, to)
+        }
+    }
+
     fun removeFromQueue(index: Int) { controller?.removeMediaItem(index) }
+
+    fun changeLyricOffset(milliseconds: Long) {
+        val id = current?.id ?: return
+        lyricOffset = milliseconds.coerceIn(-15_000L, 15_000L)
+        val editor = library.preferences.edit()
+        if (lyricOffset == 0L) editor.remove("lyric-offset:$id") else editor.putLong("lyric-offset:$id", lyricOffset)
+        editor.apply()
+    }
+
+    fun changeLyricTranslation(value: Boolean) {
+        showTranslation = value
+        library.preferences.edit().putBoolean("lyrics-translation", value).putBoolean("sync-translation-dirty", true).apply()
+    }
+
+    fun changeLyricRomanization(value: Boolean) {
+        showRomanization = value
+        library.preferences.edit().putBoolean("lyrics-romanization", value).apply()
+    }
 
     fun cycleRepeat() {
         val player = controller ?: return
@@ -881,34 +941,126 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun loadLyrics(track: Track?, retry: Boolean = false) {
-        if (lyricTrack == track?.id && !retry) return
-        lyricTrack = track?.id
-        lyricJob?.cancel()
-        lyrics = emptyList()
-        lyricsError = null
-        val id = track?.id
-        loadingLyrics = id != null && track.localUri == null
-        if (!loadingLyrics || id == null) return
-        lyricJob = viewModelScope.launch {
+    fun loadComments(track: Track, hot: Boolean, next: Boolean = false) {
+        if (next && (commentsLoading || commentCursor == null)) return
+        if (!next) {
+            commentsJob?.cancel()
+            commentsRevision += 1
+            commentCursor = null
+            comments = emptyList()
+            moreComments = false
+        }
+        val revision = commentsRevision
+        val cursor = commentCursor
+        commentsError = null
+        commentsLoading = true
+        commentsJob = viewModelScope.launch {
             try {
-                lyrics = withContext(Dispatchers.IO) {
-                    val payload = when {
-                        id.startsWith("qq:") -> QQMusic.lyrics(id.removePrefix("qq:"))
-                        id.startsWith("bodian:") -> Bodian.lyrics(id.removePrefix("bodian:"))
-                        id.startsWith("qishui:") -> Qishui.lyrics(id.removePrefix("qishui:"))
-                        id.startsWith("kugou:") -> Kugou.lyrics(id.removePrefix("kugou:"), track.mediaMid,
-                            track.duration, "${track.title} ${track.artist}")
-                        else -> Netease.lyrics(id.toLong())
-                    }
-                    Lyrics.parse(payload.original, payload.translation, payload.timed, payload.romanization)
-                }
+                val page = withContext(Dispatchers.IO) { SongComments.read(track, hot, cursor) }
+                if (commentsRevision != revision || current?.id != track.id) return@launch
+                comments = (comments + page.rows).distinctBy(SongComment::id)
+                commentCursor = page.next?.takeIf { it != cursor }
+                moreComments = commentCursor != null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (lyricTrack == id) lyricsError = "歌词加载失败"
+                if (commentsRevision == revision) commentsError = error.localizedMessage ?: "评论加载失败"
             } finally {
-                if (isActive && lyricTrack == id) loadingLyrics = false
+                if (isActive && commentsRevision == revision) commentsLoading = false
+            }
+        }
+    }
+
+    fun toggleCommentLike(track: Track, row: SongComment) {
+        val comment = row.id.toLongOrNull() ?: return
+        writeComment(track) { id, cookies ->
+            Netease.changeCommentLike(id, comment, !row.liked, cookies)
+            val apply: () -> Unit = {
+                comments = comments.map {
+                    if (it.id != row.id) it else it.copy(liked = !row.liked, likes = (it.likes + if (row.liked) -1 else 1).coerceAtLeast(0))
+                }
+            }
+            apply
+        }
+    }
+
+    fun sendComment(track: Track, hot: Boolean, content: String, replying: SongComment?) {
+        val text = content.trim()
+        if (text.isEmpty() || text.length > 500) return
+        writeComment(track) { id, cookies ->
+            Netease.sendComment(id, text, replying?.id?.toLongOrNull(), cookies)
+            val apply: () -> Unit = {
+                commentSaved += 1
+                loadComments(track, hot)
+            }
+            apply
+        }
+    }
+
+    fun removeComment(track: Track, row: SongComment) {
+        if (row.owner == null || row.owner != account?.id) return
+        val comment = row.id.toLongOrNull() ?: return
+        writeComment(track) { id, cookies ->
+            Netease.deleteComment(id, comment, cookies)
+            val apply: () -> Unit = { comments = comments.filterNot { it.id == row.id } }
+            apply
+        }
+    }
+
+    private fun writeComment(track: Track, action: (Long, Map<String, String>) -> (() -> Unit)) {
+        val id = track.id.toLongOrNull() ?: return
+        val scope = account?.id ?: return
+        if (commentPosting || current?.id != track.id) return
+        val cookies = Netease.session
+        commentPosting = true
+        commentsError = null
+        commentWrite = viewModelScope.launch {
+            try {
+                val apply = withContext(Dispatchers.IO) { action(id, cookies) }
+                if (account?.id == scope && Netease.session == cookies && current?.id == track.id) apply()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (current?.id == track.id) commentsError = error.localizedMessage ?: "评论操作失败"
+            } finally {
+                if (isActive) commentPosting = false
+            }
+        }
+    }
+
+    var lyricSource by mutableStateOf(LyricSource.Automatic)
+        private set
+
+    fun changeLyricSource(track: Track, source: LyricSource) {
+        if (current?.id != track.id || lyricSource == source) return
+        library.preferences.edit().putString("lyric-source:${track.id}", source.name).apply()
+        loadLyrics(track, retry = true)
+    }
+
+    fun loadLyrics(track: Track?, retry: Boolean = false) {
+        if (lyricTrack == track?.id && !retry) return
+        val changed = lyricTrack != track?.id
+        lyricTrack = track?.id
+        lyricJob?.cancel()
+        if (changed) lyrics = emptyList()
+        lyricsError = null
+        val name = track?.let { library.preferences.getString("lyric-source:${it.id}", null) }
+        lyricSource = LyricSource.entries.firstOrNull { it.name == name } ?: LyricSource.Automatic
+        val source = lyricSource
+        loadingLyrics = track != null && (track.localUri == null || source != LyricSource.Automatic)
+        if (track == null || !loadingLyrics) return
+        lyricJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { LyricSources.load(track, source) }
+                if (result.isNotEmpty()) lyrics = result
+                else if (source != LyricSource.Automatic) lyricsError = "${source.label}没有匹配的同步歌词"
+                else lyrics = emptyList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                lyricsError = "歌词加载失败"
+            } finally {
+                if (isActive) loadingLyrics = false
             }
         }
     }
@@ -938,6 +1090,28 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         val uid = account?.id ?: return
         val offers = withContext(Dispatchers.IO) { handoff.offers(uid) }
         if (account?.id == uid) handoffOffers = offers
+    }
+
+    fun syncHandoffSettings() {
+        val local = PortableSettings(audioQuality, showTranslation)
+        val dirty = buildSet {
+            if (library.preferences.getBoolean("sync-quality-dirty", false)) add(PortableSettingsCodec.QUALITY)
+            if (library.preferences.getBoolean("sync-translation-dirty", false)) add(PortableSettingsCodec.TRANSLATION)
+        }
+        syncOperation {
+            val remote = withContext(Dispatchers.IO) { handoff.syncPreferences(local, dirty) }
+            val preferences = library.preferences.edit()
+            if (audioQuality == local.quality) {
+                audioQuality = remote.quality
+                preferences.putString("audio-quality", remote.quality.wire).remove("sync-quality-dirty")
+            }
+            if (showTranslation == local.translation) {
+                showTranslation = remote.translation
+                preferences.putBoolean("lyrics-translation", remote.translation).remove("sync-translation-dirty")
+            }
+            preferences.apply()
+            handoffStatus = "已同步播放音质和歌词翻译选项"
+        }
     }
 
     fun publishHandoff() {
@@ -1044,7 +1218,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     fun changeAudioQuality(quality: AudioQuality) {
         if (audioQuality == quality) return
         audioQuality = quality
-        library.preferences.edit().putString("audio-quality", quality.wire).apply()
+        library.preferences.edit().putString("audio-quality", quality.wire).putBoolean("sync-quality-dirty", true).apply()
         val player = controller ?: return
         if (player.currentMediaItem?.track()?.localUri != null || player.mediaItemCount == 0) return
         val resume = player.playWhenReady

@@ -103,6 +103,18 @@ internal object Qishui {
         throw IOException("汽水歌单超出分页限制")
     }
 
+    fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {
+        val body = get("$pc/luna/pc/comments", mapOf("aid" to "386088", "group_id" to id, "group_type" to "0",
+            "count" to "20", "cursor" to cursor.orEmpty(), "sort_type" to (if (hot) "hot" else "time"),
+            "image_strategy" to "2"), account = credentials)
+        val items = body.optJSONArray("comments").objects()
+        val rows = items.mapNotNull { item ->
+            commentRow(item.string("id"), item.optJSONObject("user")?.string("nickname"),
+                item.string("content"), item.optInt("count_digged"), item.flag("user_digged"))
+        }
+        return CommentsPage(rows, body.string("cursor")?.takeIf { it != cursor && body.flag("has_more") })
+    }
+
     fun lyrics(id: String): TrackLyrics {
         var original = ""
         var translation = ""

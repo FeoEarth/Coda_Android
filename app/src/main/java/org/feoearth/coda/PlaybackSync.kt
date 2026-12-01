@@ -134,6 +134,49 @@ internal object HandoffCodec {
     fun uuid(value: String): Boolean = value.length == 36 && runCatching { UUID.fromString(value) }.isSuccess
 }
 
+internal data class PortableSettings(val quality: AudioQuality, val translation: Boolean)
+
+internal data class SettingRevision(val counter: Long, val deviceID: String) : Comparable<SettingRevision> {
+    override fun compareTo(other: SettingRevision): Int =
+        if (counter == other.counter) deviceID.compareTo(other.deviceID) else counter.compareTo(other.counter)
+
+    fun encode() = JSONObject().put("counter", counter).put("deviceID", deviceID)
+
+    companion object {
+        fun decode(json: JSONObject?): SettingRevision? {
+            val counter = json?.optLong("counter") ?: return null
+            val device = json.optString("deviceID").uppercase(Locale.ROOT)
+            return if (counter > 0 && HandoffCodec.uuid(device)) SettingRevision(counter, device) else null
+        }
+    }
+}
+
+internal object PortableSettingsCodec {
+    const val QUALITY = "settings.audioQuality"
+    const val TRANSLATION = "settings.showLyricsTranslation"
+
+    fun encode(value: Any, revision: SettingRevision): JSONObject {
+        val type = when (value) {
+            is String -> "string"
+            is Boolean -> "boolean"
+            else -> error("Unsupported settings value")
+        }
+        return JSONObject().put("value", JSONObject().put(type, JSONObject().put("_0", value)))
+            .put("revision", revision.encode())
+    }
+
+    fun decode(key: String, edit: JSONObject?): Pair<SettingRevision, Any>? {
+        val revision = SettingRevision.decode(edit?.optJSONObject("revision")) ?: return null
+        val value = edit?.optJSONObject("value") ?: return null
+        val parsed = when (key) {
+            QUALITY -> value.optJSONObject("string")?.opt("_0")?.takeIf { it is String && AudioQuality.entries.any { tier -> tier.wire == it } }
+            TRANSLATION -> value.optJSONObject("boolean")?.opt("_0")?.takeIf { it is Boolean }
+            else -> null
+        } ?: return null
+        return revision to parsed
+    }
+}
+
 internal class PlaybackSync(private val context: Context) {
     private val resolver = context.contentResolver
     private val preferences = context.getSharedPreferences("coda", Context.MODE_PRIVATE)
@@ -200,7 +243,7 @@ internal class PlaybackSync(private val context: Context) {
         val checkpoint = HandoffCodec.offer(tracks, index, position, repeat, account,
             deviceID, Build.MODEL, queue, counter + 1)
         if (Netease.activeAccountID != account) throw IOException("同步账号已切换")
-        replaceCheckpoint(device, checkpoint)
+        replaceRecord(device, "playback", checkpoint)
         preferences.edit().putLong("sync-counter", counter + 1).apply()
         val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
         queues.listFiles().filter { item ->
@@ -220,19 +263,63 @@ internal class PlaybackSync(private val context: Context) {
         return HandoffCodec.decodeQueue(read(queue), offer)
     }
 
-    private fun replaceCheckpoint(parent: DocumentFile, json: JSONObject) {
-        val temporary = writeNew(parent, "playback-${UUID.randomUUID()}.json", json)
-        val previous = parent.findFile("playback.json")
-        val backup = parent.findFile("playback.previous.json")
-        if (backup != null && previous != null) backup.delete()
-        if (previous != null && !previous.renameTo("playback.previous.json")) {
-            temporary.delete()
-            throw IOException("文件提供方无法更新播放进度")
+    @Synchronized
+    fun syncPreferences(local: PortableSettings, dirty: Set<String>): PortableSettings {
+        val devices = directory(root(), "Devices")
+        val freshest = mutableMapOf<String, Pair<SettingRevision, Any>>()
+        var observed = preferences.getLong("sync-counter", 0L)
+        val keys = listOf(PortableSettingsCodec.QUALITY, PortableSettingsCodec.TRANSLATION)
+        for (device in devices.listFiles()) {
+            if (!device.isDirectory || !HandoffCodec.uuid(device.name.orEmpty())) continue
+            val pointer = device.findFile("preferences.json") ?: device.findFile("preferences.previous.json") ?: continue
+            val record = runCatching { read(pointer) }.getOrNull() ?: continue
+            if (record.optInt("schemaVersion") != 1) continue
+            val revision = SettingRevision.decode(record.optJSONObject("revision")) ?: continue
+            if (!revision.deviceID.equals(device.name, true)) continue
+            observed = maxOf(observed, revision.counter)
+            val fields = record.optJSONObject("payload")?.optJSONObject("fields") ?: continue
+            for (key in keys) {
+                val edit = PortableSettingsCodec.decode(key, fields.optJSONObject(key)) ?: continue
+                observed = maxOf(observed, edit.first.counter)
+                if (freshest[key]?.first?.let { it >= edit.first } != true) freshest[key] = edit
+            }
         }
-        if (!temporary.renameTo("playback.json")) {
-            previous?.renameTo("playback.json")
+        if (observed !in 0 until Long.MAX_VALUE) throw IOException("同步版本无效")
+        val counter = SettingRevision(observed + 1, deviceID)
+        val values = mapOf(PortableSettingsCodec.QUALITY to local.quality.wire,
+            PortableSettingsCodec.TRANSLATION to local.translation)
+        val fields = JSONObject()
+        for ((key, value) in values) {
+            val remote = freshest[key]
+            if (key !in dirty && remote != null) fields.put(key, PortableSettingsCodec.encode(remote.second, remote.first))
+            else fields.put(key, PortableSettingsCodec.encode(value, counter))
+        }
+        val record = JSONObject().put("schemaVersion", 1).put("revision", counter.encode())
+            .put("deviceName", Build.MODEL.take(80)).put("updatedAt", System.currentTimeMillis() / 1_000.0 - 978307200.0)
+            .put("payload", JSONObject().put("fields", fields))
+        replaceRecord(directory(devices, deviceID), "preferences", record)
+        preferences.edit().putLong("sync-counter", counter.counter).apply()
+        val quality = PortableSettingsCodec.decode(PortableSettingsCodec.QUALITY, fields.optJSONObject(PortableSettingsCodec.QUALITY))
+            ?.second as? String
+        val translation = PortableSettingsCodec.decode(PortableSettingsCodec.TRANSLATION,
+            fields.optJSONObject(PortableSettingsCodec.TRANSLATION))?.second as? Boolean
+        return PortableSettings(AudioQuality.fromWire(quality), translation ?: local.translation)
+    }
+
+    private fun replaceRecord(parent: DocumentFile, name: String, json: JSONObject) {
+        val temporary = writeNew(parent, "$name-${UUID.randomUUID()}.json", json)
+        val previous = parent.findFile("$name.json")
+        val backupName = "$name.previous.json"
+        val backup = parent.findFile(backupName)
+        if (backup != null && previous != null) backup.delete()
+        if (previous != null && !previous.renameTo(backupName)) {
             temporary.delete()
-            throw IOException("文件提供方无法提交播放进度")
+            throw IOException("文件提供方无法更新同步数据")
+        }
+        if (!temporary.renameTo("$name.json")) {
+            previous?.renameTo("$name.json")
+            temporary.delete()
+            throw IOException("文件提供方无法提交同步数据")
         }
     }
 
