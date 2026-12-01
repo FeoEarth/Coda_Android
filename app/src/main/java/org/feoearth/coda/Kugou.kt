@@ -125,19 +125,7 @@ internal object Kugou {
         val account = credentials
         val concept = account["token"] != null
         val user = account["userid"] ?: "0"
-        val file = hash.lowercase(Locale.ROOT)
-        val appID = if (concept) "3116" else "1005"
-        val keySalt = if (concept) "185672dd44712f60bb1736df5a377e82" else "57ae12eb6890223e355ccfcb74edf70d"
-        val params = mapOf(
-            "appid" to appID, "album_id" to album.orEmpty().ifBlank { "0" }, "area_code" to "1",
-            "hash" to file, "ssa_flag" to "is_fromtrack", "version" to "11430", "quality" to "128",
-            "IsFreePart" to "0", "behavior" to "play", "pid" to if (concept) "411" else "2",
-            "pidversion" to "3001", "cmd" to "26", "page_id" to if (concept) "967177915" else "151369488",
-            "ppage_id" to if (concept) "356753938,823673182,967485191" else "463467626,350369493,788954147",
-            "cdnBackup" to "1", "module" to "", "clientver" to "11430",
-            "key" to md5("$file$keySalt$appID$mid$user"),
-            "album_audio_id" to (albumAudio?.toLongOrNull() ?: 0).toString(),
-        )
+        val params = playbackParams(hash, albumAudio, album, account, if (concept) "3116" else "1005")
         val tiers = when {
             quality >= AudioQuality.HiRes -> listOf("high", "flac", "320", "128")
             quality == AudioQuality.Lossless -> listOf("flac", "320", "128")
@@ -157,6 +145,64 @@ internal object Kugou {
             "album_id" to album.orEmpty(), "album_audio_id" to albumAudio.orEmpty(),
         ), mapOf("User-Agent" to webUA, "Referer" to "https://www.kugou.com/"))
         return playable(web) ?: throw TrackUnavailable()
+    }
+
+    private fun playbackParams(hash: String, albumAudio: String?, album: String?,
+        account: Map<String, String>, appID: String): Map<String, String> {
+        val concept = appID == "3116"
+        val user = account["userid"] ?: "0"
+        val file = hash.lowercase(Locale.ROOT)
+        val keySalt = if (concept) "185672dd44712f60bb1736df5a377e82" else "57ae12eb6890223e355ccfcb74edf70d"
+        return mapOf(
+            "appid" to appID, "album_id" to album.orEmpty().ifBlank { "0" }, "area_code" to "1",
+            "hash" to file, "ssa_flag" to "is_fromtrack", "version" to "11430", "quality" to "128",
+            "IsFreePart" to "0", "behavior" to "play", "pid" to if (concept) "411" else "2",
+            "pidversion" to "3001", "cmd" to "26", "page_id" to if (concept) "967177915" else "151369488",
+            "ppage_id" to if (concept) "356753938,823673182,967485191" else "463467626,350369493,788954147",
+            "cdnBackup" to "1", "module" to "", "clientver" to "11430",
+            "key" to md5("$file$keySalt$appID$mid$user"),
+            "album_audio_id" to (albumAudio?.toLongOrNull() ?: 0).toString(),
+        )
+    }
+
+    fun download(track: Track, account: Map<String, String>, quality: AudioQuality): DownloadResource {
+        if (account["token"].isNullOrBlank()) throw TrackUnavailable()
+        val hash = track.id.removePrefix("kugou:").takeIf(hashFormat::matches) ?: throw TrackUnavailable()
+        val tier = when {
+            quality >= AudioQuality.HiRes -> "high"
+            quality == AudioQuality.Lossless -> "flac"
+            quality >= AudioQuality.Higher -> "320"
+            else -> "128"
+        }
+        for (appID in listOf("3116", "1005")) {
+            val params = playbackParams(hash, track.mediaMid, track.providerToken, account, appID) + ("quality" to tier)
+            val envelope = runCatching {
+                request("/v5/url", params, router = "trackercdn.kugou.com", account = account, useStandardProfile = appID == "1005")
+            }.getOrNull() ?: continue
+            downloadResource(envelope, track)?.let { return it }
+        }
+        throw TrackUnavailable()
+    }
+
+    internal fun downloadResource(json: JSONObject, track: Track): DownloadResource? {
+        if (!track.id.startsWith("kugou:")) return null
+        val data = json.optJSONObject("data") ?: json
+        if (json.optInt("status", data.optInt("status")) != 1 ||
+            data.optInt("is_free_part", data.optInt("isFreePart", data.optInt("IsFreePart"))) != 0 ||
+            !data.isNull("free_part") || !data.isNull("freeTrialInfo")) return null
+        val format = data.first("extName", "extname")?.lowercase(Locale.ROOT)
+        val bitrate = data.first("bitRate", "bitrate", "bit_rate")?.toDoubleOrNull()
+        val quality = data.first("quality", "audio_quality")?.lowercase(Locale.ROOT)
+        if (format !in setOf("flac", "wav") &&
+            (format !in setOf("mp3", "m4a", "ogg", "aac") ||
+                (bitrate?.let { it.isFinite() && it > 0 } != true && quality !in setOf("128", "320", "standard", "exhigh")))) return null
+        val duration = data.first("timeLength", "timelength", "time_length")?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0 } ?: return null
+        if (track.duration <= 0 || kotlin.math.abs(duration * 1000.0 - track.duration) > maxOf(2000.0, track.duration * 0.03)) return null
+        val md5 = data.first("fileHash", "hash")?.takeIf(hashFormat::matches) ?: return null
+        val bytes = data.first("fileSize", "filesize")?.toLongOrNull()?.takeIf { it in 1..500_000_000 } ?: return null
+        val url = playable(json) ?: return null
+        return DownloadResource(url, bytes, md5, "https://www.kugou.com/")
     }
 
     fun comments(songID: String?, hash: String, cursor: String?): CommentsPage {

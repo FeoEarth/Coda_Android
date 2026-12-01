@@ -91,6 +91,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val handoff = PlaybackSync(app)
     private var handoffJob: Job? = null
     private val work = WorkManager.getInstance(app)
+    private var downloadRecords = emptyList<WorkInfo>()
+    private var downloadRefresh: Job? = null
+    private var previousDownloadScopes = emptyList<String>()
+    private var kugouScope by mutableStateOf<String?>(null)
     private val controllerFuture = MediaController.Builder(
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
     ).buildAsync()
@@ -113,6 +117,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var downloaded by mutableStateOf<List<Track>>(emptyList())
         private set
     var downloads by mutableStateOf<Map<String, WorkInfo>>(emptyMap())
+        private set
+    var downloadTasks by mutableStateOf<List<Pair<Track, WorkInfo>>>(emptyList())
         private set
     var account by mutableStateOf<NeteaseAccount?>(null)
         private set
@@ -254,7 +260,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         refreshProviderAccount(MusicProvider.Qishui)
         viewModelScope.launch {
             work.getWorkInfosByTagFlow(AudioDownloadWorker.TAG).collect { records ->
-                updateDownloads(records)
+                downloadRecords = records
+                refreshDownloadSnapshot()
             }
         }
         controllerFuture.addListener({
@@ -347,24 +354,23 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private suspend fun loadProviderAccount(
         provider: MusicProvider, credentials: Map<String, String>, save: Boolean = false,
     ) {
+        if (save) withContext(Dispatchers.IO) { vault.storeProvider(provider, credentials) }
+        applyProviderCredentials(provider, credentials)
+        updateProviderAccount(provider) {
+            it.copy(qr = null, qrImage = null, nickname = credentials["nickname"].orEmpty().ifBlank { "${provider.label}账号" },
+                status = "正在载入我的歌单")
+        }
         val playlists = withContext(Dispatchers.IO) {
             when (provider) {
-                MusicProvider.QQ -> try {
-                    QQMusic.playlists(credentials)
-                } catch (error: java.io.IOException) {
-                    emptyList()
-                }
+                MusicProvider.QQ -> QQMusic.playlists(credentials)
                 MusicProvider.Bodian -> Bodian.playlists(credentials)
                 MusicProvider.Kugou -> Kugou.playlists(credentials)
                 MusicProvider.Qishui -> Qishui.playlists(credentials)
                 else -> emptyList()
             }
         }
-        if (save) vault.storeProvider(provider, credentials)
-        applyProviderCredentials(provider, credentials)
         updateProviderAccount(provider) {
-            it.copy(qr = null, qrImage = null, nickname = credentials["nickname"].orEmpty().ifBlank { "${provider.label}账号" },
-                playlists = playlists, status = if (playlists.isEmpty()) "暂无云端歌单" else null)
+            it.copy(playlists = playlists, status = if (playlists.isEmpty()) "暂无云端歌单" else null)
         }
     }
 
@@ -407,7 +413,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = error.localizedMessage ?: "扫码登录失败") }
+                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = if (it.nickname != null) "已登录，云端歌单加载失败"
+                    else error.localizedMessage ?: "扫码登录失败") }
             } finally {
                 if (isActive) updateProviderAccount(provider) { it.copy(working = false) }
             }
@@ -434,7 +441,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         when (provider) {
             MusicProvider.QQ -> QQMusic.credentials = credentials
             MusicProvider.Bodian -> Bodian.credentials = credentials
-            MusicProvider.Kugou -> Kugou.credentials = credentials
+            MusicProvider.Kugou -> {
+                Kugou.credentials = credentials
+                kugouScope = credentials["userid"]?.toLongOrNull()?.takeIf { it > 0 }?.let { "kugou-$it" }
+                refreshDownloadSnapshot()
+            }
             MusicProvider.Qishui -> Qishui.credentials = credentials
             else -> Unit
         }
@@ -488,8 +499,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         account = null
                         cloudPlaylists = emptyList()
                         Netease.activeAccountID = null
-                        downloaded = emptyList()
-                        downloads = emptyMap()
+                        refreshDownloadSnapshot()
                         accountStatus = "登录已失效，请重新扫码"
                     }
                 }
@@ -548,8 +558,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private suspend fun activateProfile(profile: NeteaseAccount) {
         account = profile
         Netease.activeAccountID = profile.id
-        val records = work.getWorkInfosByTag(AudioDownloadWorker.TAG)
-        updateDownloads(withContext(Dispatchers.IO) { records.get() })
+        refreshDownloadSnapshot()
     }
 
     private suspend fun showProfile(profile: NeteaseAccount) {
@@ -598,9 +607,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 withContext(Dispatchers.IO) { vault.clear() }
                 Netease.session = emptyMap()
                 Netease.activeAccountID = null
-                downloaded = emptyList()
-                downloads = emptyMap()
                 account = null
+                refreshDownloadSnapshot()
                 cloudPlaylists = emptyList()
                 accountStatus = null
             } catch (cancelled: CancellationException) {
@@ -611,45 +619,86 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    private suspend fun updateDownloads(records: List<WorkInfo>) {
-        val scope = account?.id ?: return
-        val prefix = "${AudioDownloadWorker.TAG}:$scope:"
-        val finished = withContext(Dispatchers.IO) { offline.tracks(scope) }
-        if (account?.id != scope) return
-        downloaded = finished
-        val scoped = records.mapNotNull { info -> info.tags.firstOrNull { it.startsWith(prefix) }
-            ?.removePrefix(prefix)?.let { it to info } }
-        downloads = scoped.groupBy({ it.first }, { it.second }).mapValues { (_, info) ->
-            info.firstOrNull { !it.state.isFinished }
-                ?: info.firstOrNull { it.state == WorkInfo.State.SUCCEEDED }
-                ?: info.first()
+    private fun refreshDownloadSnapshot() {
+        val scopes = listOfNotNull(account?.id?.toString(), kugouScope)
+        if (scopes != previousDownloadScopes) {
+            downloaded = emptyList()
+            downloads = emptyMap()
+            downloadTasks = emptyList()
+            previousDownloadScopes = scopes
+        }
+        downloadRefresh?.cancel()
+        val records = downloadRecords
+        downloadRefresh = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val finished = scopes.flatMap(offline::tracks).sortedBy(Track::title)
+                val scoped = scopes.flatMap { scope ->
+                    val prefix = "${AudioDownloadWorker.TAG}:$scope:"
+                    records.mapNotNull { work ->
+                        work.tags.firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix)?.let { id ->
+                            Triple(id, scope, work)
+                        }
+                    }
+                }
+                val byID = scoped.groupBy { it.first }.mapValues { (_, jobs) ->
+                    jobs.firstOrNull { !it.third.state.isFinished } ?: jobs.last()
+                }
+                val finishedIDs = finished.map(Track::id).toSet()
+                val tasks = byID.values.mapNotNull { (id, scope, work) ->
+                    if (id in finishedIDs || work.state == WorkInfo.State.SUCCEEDED || work.state == WorkInfo.State.CANCELLED) {
+                        return@mapNotNull null
+                    }
+                    val saved = library.preferences.getString("download:${AudioDownloadWorker.name(scope, id)}", null)
+                    val track = saved?.let { runCatching { Track.fromJson(org.json.JSONObject(it)) }.getOrNull() }
+                        ?: Track(id, id, "", "", null, 0L)
+                    track to work
+                }.sortedBy { it.first.title }
+                Triple(finished, byID.mapValues { it.value.third }, tasks)
+            }
+            downloaded = result.first
+            downloads = result.second
+            downloadTasks = result.third
         }
     }
 
-    fun download(track: Track) {
-        val scope = account?.id ?: return
-        if (track.id.toLongOrNull() == null || downloaded.any { it.id == track.id }) return
-        val name = AudioDownloadWorker.name(scope, track.id)
-        val request = OneTimeWorkRequestBuilder<AudioDownloadWorker>()
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
-            .setInputData(workDataOf("account" to scope, "track" to track.toJson().toString()))
-            .addTag(AudioDownloadWorker.TAG).addTag(name).build()
-        work.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request)
+    private fun downloadScope(track: Track): String? = when {
+        track.id.toLongOrNull()?.let { it > 0 } == true -> account?.id?.toString()
+        track.id.startsWith("kugou:") -> kugouScope
+        else -> null
+    }
+
+    fun canDownload(track: Track) = downloadScope(track) != null
+
+    fun download(track: Track) = downloadAll(listOf(track))
+
+    fun downloadAll(tracks: List<Track>) {
+        val meta = library.preferences.edit()
+        val requests = tracks.distinctBy(Track::id).mapNotNull { track ->
+            val scope = downloadScope(track) ?: return@mapNotNull null
+            if (downloaded.any { it.id == track.id }) return@mapNotNull null
+            val name = AudioDownloadWorker.name(scope, track.id)
+            val json = track.toJson().toString()
+            if (json.toByteArray().size > 8_000) return@mapNotNull null
+            meta.putString("download:$name", json)
+            val request = OneTimeWorkRequestBuilder<AudioDownloadWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+                .setInputData(workDataOf("scope" to scope, "track" to json, "quality" to audioQuality.wire))
+                .addTag(AudioDownloadWorker.TAG).addTag(name).build()
+            name to request
+        }
+        meta.apply()
+        requests.forEach { (name, request) -> work.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request) }
     }
 
     fun cancelDownload(track: Track) {
-        account?.id?.let { work.cancelUniqueWork(AudioDownloadWorker.name(it, track.id)) }
+        downloadScope(track)?.let { work.cancelUniqueWork(AudioDownloadWorker.name(it, track.id)) }
     }
 
     fun removeDownload(track: Track) {
-        val scope = account?.id ?: return
-        val id = track.id.toLongOrNull() ?: return
+        val scope = downloadScope(track) ?: return
         viewModelScope.launch {
-            val remaining = withContext(Dispatchers.IO) {
-                offline.remove(scope, id)
-                offline.tracks(scope)
-            }
-            if (account?.id == scope) downloaded = remaining
+            withContext(Dispatchers.IO) { offline.remove(scope, track.id) }
+            refreshDownloadSnapshot()
         }
     }
 

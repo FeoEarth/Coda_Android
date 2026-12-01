@@ -9,6 +9,58 @@ import org.junit.Test
 
 class CompatibilityTest {
     @Test
+    fun offlineResumesAtVerifiedHttpOffsetAndChecksEntireAudio() = kotlinx.coroutines.runBlocking {
+        val audio = "Coda test audio".toByteArray()
+        val checksum = java.security.MessageDigest.getInstance("MD5").digest(audio)
+            .joinToString("") { "%02x".format(it) }
+        val captures = java.util.concurrent.LinkedBlockingQueue<String>()
+        val server = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 5_000
+        val reply = Thread {
+            server.accept().use { socket ->
+                socket.soTimeout = 5_000
+                val input = socket.getInputStream().bufferedReader()
+                val headers = generateSequence(input::readLine).takeWhile(String::isNotEmpty).toList()
+                captures.offer(headers.firstOrNull { it.startsWith("Range:", ignoreCase = true) }
+                    ?.substringAfter(':')?.trim().orEmpty())
+                val output = socket.getOutputStream()
+                output.write(("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-${audio.lastIndex}/${audio.size}\r\n" +
+                    "Content-Length: ${audio.size - 4}\r\nConnection: close\r\n\r\n").toByteArray())
+                output.write(audio, 4, audio.size - 4)
+            }
+        }.apply { start() }
+        val file = java.io.File.createTempFile("coda-audio-", ".part")
+        try {
+            file.writeBytes(audio.copyOf(4))
+            val resource = DownloadResource(java.net.URI("http://127.0.0.1:${server.localPort}/audio"), audio.size.toLong(), checksum)
+            val progress = mutableListOf<Int>()
+            AudioTransfer(resource, file).download { progress.add(it) }
+            assertEquals("bytes=4-", captures.poll())
+            assertEquals(100, progress.last())
+            assertArrayEquals(audio, file.readBytes())
+            assertEquals(false, AudioTransfer.matchesRange("bytes 3-${audio.lastIndex}/${audio.size}", 4, audio.size.toLong()))
+        } finally {
+            file.delete()
+            server.close()
+            reply.join(5_000)
+        }
+    }
+
+    @Test
+    fun kugouOfflineResourceRejectsPreviewsAndMissingIntegrityMetadata() {
+        val track = Track("kugou:${"c".repeat(32)}", "Title", "Artist", "Album", null, 180_000)
+        val asset = JSONObject("""{"status":1,"error_code":0,"data":{"play_url":"https://example.org/song.flac","extName":"flac","timeLength":180,"fileSize":4096,"fileHash":"${"a".repeat(32)}"}}""")
+        assertEquals(4096L, Kugou.downloadResource(asset, track)?.bytes)
+        val data = asset.getJSONObject("data")
+        data.put("isFreePart", 1)
+        assertNull(Kugou.downloadResource(asset, track))
+        data.put("isFreePart", 0).put("timeLength", 30)
+        assertNull(Kugou.downloadResource(asset, track))
+        data.put("timeLength", 180).remove("fileHash")
+        assertNull(Kugou.downloadResource(asset, track))
+    }
+
+    @Test
     fun kugouKrcKeepsLineAndWordTimingAndTranslationIndices() {
         val language = java.util.Base64.getEncoder().encodeToString(
             """{"content":[{"type":1,"lyricContent":[["//"],["Translation"]]}]}""".toByteArray()

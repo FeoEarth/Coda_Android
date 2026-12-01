@@ -132,7 +132,7 @@ class PlaybackService : MediaLibraryService() {
                 when (request.uri.scheme) {
                     NETEASE_SCHEME -> {
                         val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
-                        val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it, id) }
+                        val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it.toString(), id.toString()) }
                         if (local != null) request.withUri(Uri.fromFile(local))
                         else request.withUri(Uri.parse(Netease.stream(id, quality).toASCIIString()))
                             .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
@@ -149,9 +149,16 @@ class PlaybackService : MediaLibraryService() {
                     }
                     KUGOU_SCHEME -> {
                         val hash = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                        val target = Kugou.stream(hash, request.uri.getQueryParameter("albumAudio"),
-                            request.uri.getQueryParameter("album"), quality)
-                        request.withUri(Uri.parse(target.toASCIIString())).withAdditionalHeaders(mapOf("Referer" to "https://www.kugou.com/"))
+                        if (!hash.matches(Regex("[0-9a-f]{32}"))) throw TrackUnavailable()
+                        val local = Kugou.credentials["userid"]?.toLongOrNull()?.let {
+                            OfflineLibrary(this).playableFile("kugou-$it", "kugou:$hash")
+                        }
+                        if (local != null) request.withUri(Uri.fromFile(local)) else {
+                            val target = Kugou.stream(hash, request.uri.getQueryParameter("albumAudio"),
+                                request.uri.getQueryParameter("album"), quality)
+                            request.withUri(Uri.parse(target.toASCIIString()))
+                                .withAdditionalHeaders(mapOf("Referer" to "https://www.kugou.com/"))
+                        }
                     }
                     QISHUI_SCHEME -> {
                         val id = request.uri.lastPathSegment ?: throw TrackUnavailable()

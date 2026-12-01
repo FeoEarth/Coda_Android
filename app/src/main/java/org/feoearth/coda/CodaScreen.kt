@@ -200,6 +200,10 @@ fun CodaScreen(model: CodaModel) {
                             FilterChip(localPanel == tab, { localPanel = tab }, label = { Text(tab) })
                         }
                     }
+                    if (localPanel == "下载") {
+                        DownloadsScreen(model)
+                        return@Column
+                    }
                     if (localPanel == "文件") {
                         Button(
                             onClick = { picker.launch(arrayOf("audio/*")) },
@@ -230,7 +234,7 @@ fun CodaScreen(model: CodaModel) {
                     Destination.Search -> model.results
                     Destination.Charts, Destination.Discovery -> emptyList()
                     Destination.Favorites -> if (favoritesPanel == "最近播放") model.history else model.favorites
-                    Destination.Local -> if (localPanel == "下载") model.downloaded else model.local
+                    Destination.Local -> model.local
                 }
                 when {
                     destination == Destination.Search && model.searching ->
@@ -600,6 +604,21 @@ private fun CatalogList(entries: List<CatalogEntry>, model: CodaModel) {
 private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
     val entry = model.collection ?: return
     var confirmDelete by remember(entry) { mutableStateOf(false) }
+    var batchDownload by remember(entry) { mutableStateOf(false) }
+    if (batchDownload) {
+        val tracks = model.collectionTracks.filter(model::canDownload)
+            .filterNot { track -> model.downloaded.any { it.id == track.id } }
+        AlertDialog(
+            onDismissRequest = { batchDownload = false },
+            title = { Text("下载 ${tracks.size} 首歌曲？") },
+            text = { Text("下载将在非计量网络上进行。") },
+            confirmButton = { TextButton(enabled = tracks.isNotEmpty(), onClick = {
+                batchDownload = false
+                model.downloadAll(tracks)
+            }) { Text("下载") } },
+            dismissButton = { TextButton(onClick = { batchDownload = false }) { Text("取消") } },
+        )
+    }
     val editable = model.account != null && entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList
     if (confirmDelete) AlertDialog(
         onDismissRequest = { confirmDelete = false },
@@ -634,7 +653,12 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
             }
             model.collectionTracks.isEmpty() -> CenterMessage { Text("暂无歌曲") }
             else -> {
-                Button(onClick = { model.play(model.collectionTracks, 0) }) { Text("播放全部") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { model.play(model.collectionTracks, 0) }) { Text("播放全部") }
+                    if (model.collectionTracks.any(model::canDownload)) {
+                        OutlinedButton(onClick = { batchDownload = true }) { Text("下载全部") }
+                    }
+                }
                 LazyColumn {
                     itemsIndexed(model.collectionTracks, key = { _, track -> track.id }) { index, track ->
                         TrackRow(track, model, { model.play(model.collectionTracks, index) },
@@ -642,6 +666,41 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
                             removeLabel = "从歌单移除")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadsScreen(model: CodaModel) {
+    if (model.downloadTasks.isEmpty() && model.downloaded.isEmpty()) {
+        CenterMessage { Text("暂无下载") }
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+        if (model.downloadTasks.isNotEmpty()) {
+            item { Text("下载任务", style = MaterialTheme.typography.titleMedium) }
+            itemsIndexed(model.downloadTasks, key = { _, (track, _) -> "task:${track.id}" }) { _, (track, work) ->
+                val failed = work.state == WorkInfo.State.FAILED
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(when (work.state) {
+                            WorkInfo.State.RUNNING -> "下载中 ${work.progress.getInt("percent", 0)}%"
+                            WorkInfo.State.FAILED -> work.outputData.getString("message") ?: "下载失败"
+                            else -> "等待网络与下载排期"
+                        }, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { if (failed) model.download(track) else model.cancelDownload(track) }) {
+                        Text(if (failed) "重试" else "取消")
+                    }
+                }
+            }
+        }
+        if (model.downloaded.isNotEmpty()) {
+            item { Text("已下载", style = MaterialTheme.typography.titleMedium) }
+            itemsIndexed(model.downloaded, key = { _, track -> track.id }) { index, track ->
+                TrackRow(track, model, { model.play(model.downloaded, index) })
             }
         }
     }
@@ -718,6 +777,8 @@ private fun TrackRow(
                         actions = false
                         choosePlaylist = true
                     })
+                }
+                if (model.canDownload(track)) {
                     val work = model.downloads[track.id]
                     val downloaded = model.downloaded.any { it.id == track.id }
                     val active = work?.state?.isFinished == false
