@@ -2,6 +2,7 @@ package org.feoearth.coda
 
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -23,6 +24,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import androidx.media3.session.SessionCommand
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -68,11 +70,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+data class DiscoveryState(
+    val entries: List<CatalogEntry> = emptyList(), val tracks: List<Track> = emptyList(),
+    val loading: Boolean = false, val error: String? = null,
+)
+
+data class ProviderAccountState(
+    val nickname: String? = null, val playlists: List<CatalogEntry> = emptyList(), val qr: String? = null,
+    val qrImage: ByteArray? = null,
+    val status: String? = null, val working: Boolean = false,
+)
+
 @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
 class CodaModel(private val app: android.app.Application) : AndroidViewModel(app) {
     private val library = Library(app)
     private val vault = AccountVault(app)
     private val offline = OfflineLibrary(app)
+    private val lx = LxSource(app)
     private val work = WorkManager.getInstance(app)
     private val controllerFuture = MediaController.Builder(
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
@@ -80,6 +94,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var searchJob: Job? = null
     private var lyricJob: Job? = null
     private var chartJob: Job? = null
+    private var discoveryJob: Job? = null
+    private var libraryUpdateJob: Job? = null
+    private var chartProvider: MusicProvider? = null
+    private val providerJobs = mutableMapOf<MusicProvider, Job>()
     private var accountJob: Job? = null
     private var collectionJob: Job? = null
     private var lyricTrack: String? = null
@@ -92,6 +110,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var account by mutableStateOf<NeteaseAccount?>(null)
         private set
     var cloudPlaylists by mutableStateOf<List<CatalogEntry>>(emptyList())
+        private set
+    var providerAccounts by mutableStateOf<Map<MusicProvider, ProviderAccountState>>(emptyMap())
         private set
     var loginUrl by mutableStateOf<String?>(null)
         private set
@@ -117,7 +137,33 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var loadingCollection by mutableStateOf(false)
         private set
+    var discovery by mutableStateOf<DiscoveryState>(DiscoveryState())
+        private set
+    var cloudLibraryStatus by mutableStateOf<String?>(null)
+        private set
+    var cloudLibraryUpdating by mutableStateOf(false)
+        private set
+    var cloudLikedIDs by mutableStateOf<Set<Long>>(emptySet())
+        private set
     var favorites by mutableStateOf(library.tracks(Library.FAVORITES))
+        private set
+    var history by mutableStateOf(library.tracks(Library.HISTORY))
+        private set
+    var alternateStreams by mutableStateOf(library.preferences.getBoolean("alternate-streams", true))
+        private set
+    var customAvailable by mutableStateOf(lx.available())
+        private set
+    var customEnabled by mutableStateOf(lx.enabled())
+        private set
+    var customError by mutableStateOf<String?>(null)
+        private set
+    var customWorking by mutableStateOf(false)
+        private set
+    var stayAwake by mutableStateOf(library.preferences.getBoolean("stay-awake", false))
+        private set
+    var mixAudio by mutableStateOf(library.preferences.getBoolean(MIX_AUDIO, false))
+        private set
+    var sleepDeadline by mutableStateOf(library.preferences.getLong("sleep-deadline", 0L))
         private set
     var local by mutableStateOf(library.tracks(Library.LOCAL))
         private set
@@ -156,8 +202,21 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var libraryError by mutableStateOf<String?>(null)
         private set
 
+    private val libraryObserver = SharedPreferences.OnSharedPreferenceChangeListener { preferences, key ->
+        when (key) {
+            Library.HISTORY -> history = library.tracks(Library.HISTORY)
+            "sleep-deadline" -> sleepDeadline = preferences.getLong("sleep-deadline", 0L)
+            MIX_AUDIO -> mixAudio = preferences.getBoolean(MIX_AUDIO, false)
+        }
+    }
+
     init {
+        library.preferences.registerOnSharedPreferenceChangeListener(libraryObserver)
         refreshAccount()
+        refreshProviderAccount(MusicProvider.QQ)
+        refreshProviderAccount(MusicProvider.Bodian)
+        refreshProviderAccount(MusicProvider.Kugou)
+        refreshProviderAccount(MusicProvider.Qishui)
         viewModelScope.launch {
             work.getWorkInfosByTagFlow(AudioDownloadWorker.TAG).collect { records ->
                 updateDownloads(records)
@@ -200,7 +259,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         duration = player.duration.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
     }
 
-    fun search(raw: String, kind: CatalogKind, qq: Boolean = false) {
+    fun search(raw: String, kind: CatalogKind, provider: MusicProvider = MusicProvider.Netease) {
         val keyword = raw.trim()
         if (keyword.isEmpty()) return
         searchJob?.cancel()
@@ -212,7 +271,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         searchJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    if (qq) CatalogResults(tracks = QQMusic.search(keyword)) else Netease.search(keyword, kind)
+                    when (provider) {
+                        MusicProvider.Netease -> Netease.search(keyword, kind)
+                        MusicProvider.QQ -> CatalogResults(tracks = QQMusic.search(keyword))
+                        MusicProvider.Bodian -> Bodian.search(keyword, kind)
+                        MusicProvider.Kugou -> CatalogResults(tracks = Kugou.search(keyword))
+                        MusicProvider.Qishui -> CatalogResults()
+                    }
                 }
                 results = result.tracks
                 entries = result.entries
@@ -222,6 +287,146 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 searchError = error.localizedMessage ?: "搜索失败，请重试"
             } finally {
                 if (isActive) searching = false
+            }
+        }
+    }
+
+    fun refreshProviderAccount(provider: MusicProvider) {
+        if (providerJobs[provider]?.isActive == true) return
+        providerJobs[provider] = viewModelScope.launch {
+            try {
+                val stored = withContext(Dispatchers.IO) { vault.providerSession(provider) }
+                if (stored.isNotEmpty()) loadProviderAccount(provider, stored)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateProviderAccount(provider) { it.copy(status = "${provider.label}歌单加载失败") }
+            }
+        }
+    }
+
+    private suspend fun loadProviderAccount(
+        provider: MusicProvider, credentials: Map<String, String>, save: Boolean = false,
+    ) {
+        val playlists = withContext(Dispatchers.IO) {
+            when (provider) {
+                MusicProvider.QQ -> try {
+                    QQMusic.playlists(credentials)
+                } catch (error: java.io.IOException) {
+                    emptyList()
+                }
+                MusicProvider.Bodian -> Bodian.playlists(credentials)
+                MusicProvider.Kugou -> Kugou.playlists(credentials)
+                MusicProvider.Qishui -> Qishui.playlists(credentials)
+                else -> emptyList()
+            }
+        }
+        if (save) vault.storeProvider(provider, credentials)
+        applyProviderCredentials(provider, credentials)
+        updateProviderAccount(provider) {
+            it.copy(qr = null, qrImage = null, nickname = credentials["nickname"].orEmpty().ifBlank { "${provider.label}账号" },
+                playlists = playlists, status = if (playlists.isEmpty()) "暂无云端歌单" else null)
+        }
+    }
+
+    fun startProviderLogin(provider: MusicProvider) {
+        if (provider !in listOf(MusicProvider.Bodian, MusicProvider.Kugou, MusicProvider.QQ)) return
+        providerJobs[provider]?.cancel()
+        updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, working = true, status = "正在生成二维码") }
+        providerJobs[provider] = viewModelScope.launch {
+            try {
+                val bodian = provider == MusicProvider.Bodian
+                val qq = if (provider == MusicProvider.QQ) QQLogin() else null
+                val key: String?
+                if (qq != null) {
+                    val image = withContext(Dispatchers.IO) { qq.qrImage() }
+                    key = null
+                    updateProviderAccount(provider) { it.copy(qrImage = image, status = "请用 QQ App 扫码") }
+                } else {
+                    key = withContext(Dispatchers.IO) { if (bodian) Bodian.qrKey() else Kugou.qrKey() }
+                    updateProviderAccount(provider) {
+                        it.copy(qr = if (bodian) Bodian.qrUrl(key) else Kugou.qrUrl(key), status = "请用${provider.label} App 扫码")
+                    }
+                }
+                val deadline = android.os.SystemClock.elapsedRealtime() + if (bodian) 300_000 else 180_000
+                while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                    val poll = withContext(Dispatchers.IO) {
+                        if (qq != null) qq.poll()
+                        else if (bodian) Bodian.poll(requireNotNull(key)) else Kugou.poll(requireNotNull(key))
+                    }
+                    when (poll.code) {
+                        800 -> break
+                        802 -> updateProviderAccount(provider) { it.copy(status = "请在${provider.label} App 内确认") }
+                        803 -> {
+                            loadProviderAccount(provider, poll.cookies, save = true)
+                            return@launch
+                        }
+                    }
+                    delay(2_000)
+                }
+                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = "二维码已过期，请重新生成") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = error.localizedMessage ?: "扫码登录失败") }
+            } finally {
+                if (isActive) updateProviderAccount(provider) { it.copy(working = false) }
+            }
+        }
+    }
+
+    fun cancelProviderLogin(provider: MusicProvider) {
+        if (providerAccounts[provider]?.working != true) return
+        providerJobs[provider]?.cancel()
+        updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, working = false, status = null) }
+    }
+
+    fun signOutProvider(provider: MusicProvider) {
+        providerJobs[provider]?.cancel()
+        if (runCatching { vault.clear(provider) }.isFailure) {
+            updateProviderAccount(provider) { it.copy(status = "清除登录数据失败") }
+            return
+        }
+        applyProviderCredentials(provider, emptyMap())
+        providerAccounts = providerAccounts - provider
+    }
+
+    private fun applyProviderCredentials(provider: MusicProvider, credentials: Map<String, String>) {
+        when (provider) {
+            MusicProvider.QQ -> QQMusic.credentials = credentials
+            MusicProvider.Bodian -> Bodian.credentials = credentials
+            MusicProvider.Kugou -> Kugou.credentials = credentials
+            MusicProvider.Qishui -> Qishui.credentials = credentials
+            else -> Unit
+        }
+    }
+
+    private fun updateProviderAccount(provider: MusicProvider, update: (ProviderAccountState) -> ProviderAccountState) {
+        providerAccounts = providerAccounts + (provider to update(providerAccounts[provider] ?: ProviderAccountState()))
+    }
+
+    fun importQishuiTransfer(text: CharSequence?) {
+        val provider = MusicProvider.Qishui
+        if (providerJobs[provider]?.isActive == true || providerAccounts[provider]?.nickname != null) return
+        updateProviderAccount(provider) { it.copy(working = true, status = "正在验证汽水账号") }
+        providerJobs[provider] = viewModelScope.launch {
+            try {
+                val session = withContext(Dispatchers.IO) {
+                    val transfer = readQishuiTransfer(text)
+                    Qishui.account(transfer)
+                }
+                vault.storeProvider(provider, session.first)
+                applyProviderCredentials(provider, session.first)
+                updateProviderAccount(provider) {
+                    it.copy(nickname = session.first["nickname"], playlists = session.second,
+                        status = if (session.second.isEmpty()) "暂无云端歌单" else null)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateProviderAccount(provider) { it.copy(status = error.localizedMessage ?: "汽水登录数据导入失败") }
+            } finally {
+                if (isActive) updateProviderAccount(provider) { it.copy(working = false) }
             }
         }
     }
@@ -311,8 +516,19 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private suspend fun showProfile(profile: NeteaseAccount) {
         activateProfile(profile)
         accountStatus = "正在载入我的歌单"
-        cloudPlaylists = withContext(Dispatchers.IO) { Netease.userPlaylists(profile.id) }
+        val cookies = Netease.session
+        val playlists = withContext(Dispatchers.IO) { Netease.userPlaylists(profile.id, cookies) }
+        if (account?.id != profile.id || Netease.session != cookies) return
+        cloudPlaylists = playlists
         accountStatus = if (cloudPlaylists.isEmpty()) "暂无云端歌单" else null
+        try {
+            val liked = withContext(Dispatchers.IO) { Netease.likedTrackIDs(profile.id, cookies) }
+            if (account?.id == profile.id && Netease.session == cookies) cloudLikedIDs = liked
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            cloudLibraryStatus = "网易云喜欢列表加载失败"
+        }
     }
 
     fun cancelLogin() {
@@ -329,6 +545,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun signOut() {
         accountJob?.cancel()
+        libraryUpdateJob?.cancel()
+        cloudLibraryUpdating = false
+        cloudLibraryStatus = null
+        cloudLikedIDs = emptySet()
         accountJob = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { vault.clear() }
@@ -389,13 +609,126 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun loadCharts() {
-        if (charts.isNotEmpty() || chartJob?.isActive == true) return
+    fun loadDiscovery(mode: String) {
+        discoveryJob?.cancel()
+        discovery = DiscoveryState(loading = true)
+        discoveryJob = viewModelScope.launch {
+            try {
+                discovery = withContext(Dispatchers.IO) {
+                    when (mode) {
+                        "每日推荐" -> DiscoveryState(tracks = Netease.dailySongs())
+                        "私人 FM" -> DiscoveryState(tracks = Netease.personalRadio())
+                        else -> DiscoveryState(entries = Netease.recommended())
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                discovery = DiscoveryState(error = error.localizedMessage ?: "推荐加载失败")
+            }
+        }
+    }
+
+    fun toggleCloudLike(track: Track) {
+        val id = track.id.toLongOrNull() ?: return
+        val liked = id !in cloudLikedIDs
+        updateCloudLibrary("已更新网易云喜欢列表") { _, cookies ->
+            Netease.likeTrack(id, liked, cookies)
+            val apply: () -> Unit = { if (liked) cloudLikedIDs = cloudLikedIDs + id else cloudLikedIDs = cloudLikedIDs - id }
+            apply
+        }
+    }
+
+    fun createCloudPlaylist(name: String, isPrivate: Boolean) {
+        val title = name.trim()
+        if (title.isEmpty() || title.length > 100) return
+        updateCloudLibrary("已创建歌单") { profile, cookies ->
+            Netease.createPlaylist(title, isPrivate, cookies)
+            val entries = Netease.userPlaylists(profile.id, cookies)
+            val apply: () -> Unit = { cloudPlaylists = entries }
+            apply
+        }
+    }
+
+    fun deleteCloudPlaylist(entry: CatalogEntry) {
+        if (!canEdit(entry)) return
+        updateCloudLibrary("已删除歌单") { profile, cookies ->
+            Netease.deletePlaylist(entry.id, cookies)
+            val entries = Netease.userPlaylists(profile.id, cookies)
+            val apply: () -> Unit = {
+                cloudPlaylists = entries
+                if (collection == entry) closeCollection()
+            }
+            apply
+        }
+    }
+
+    fun changeCloudPlaylist(entry: CatalogEntry, track: Track, add: Boolean) {
+        val id = track.id.toLongOrNull() ?: return
+        if (!canEdit(entry)) return
+        updateCloudLibrary(if (add) "已加入歌单" else "已移除歌曲") { _, cookies ->
+            Netease.playlistTrack(entry.id, id, add, cookies)
+            val apply: () -> Unit = {
+                if (collection?.id == entry.id && collection?.provider == entry.provider) openCollection(entry)
+            }
+            apply
+        }
+    }
+
+    private fun canEdit(entry: CatalogEntry) =
+        entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList &&
+            cloudPlaylists.any { it.id == entry.id && it.owned }
+
+    private fun updateCloudLibrary(
+        success: String, operation: (NeteaseAccount, Map<String, String>) -> (() -> Unit),
+    ) {
+        val profile = account ?: return
+        val cookies = Netease.session
+        if (cookies.isEmpty() || cloudLibraryUpdating) return
+        cloudLibraryStatus = null
+        cloudLibraryUpdating = true
+        libraryUpdateJob = viewModelScope.launch {
+            try {
+                val apply = withContext(Dispatchers.IO) { operation(profile, cookies) }
+                if (account?.id == profile.id && Netease.session == cookies) {
+                    apply()
+                    cloudLibraryStatus = success
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                cloudLibraryStatus = error.localizedMessage ?: "操作失败"
+            } finally {
+                if (isActive) cloudLibraryUpdating = false
+            }
+        }
+    }
+
+    fun loadCharts(provider: MusicProvider) {
+        if (!provider.hasCharts) {
+            chartJob?.cancel()
+            charts = emptyList()
+            loadingCharts = false
+            chartError = false
+            chartProvider = null
+            return
+        }
+        if (chartProvider == provider && (charts.isNotEmpty() || chartJob?.isActive == true)) return
+        chartJob?.cancel()
+        chartProvider = provider
+        charts = emptyList()
         chartError = false
         loadingCharts = true
         chartJob = viewModelScope.launch {
             try {
-                charts = withContext(Dispatchers.IO) { Netease.charts() }
+                charts = withContext(Dispatchers.IO) {
+                    when (provider) {
+                        MusicProvider.Netease -> Netease.charts()
+                        MusicProvider.Bodian -> Bodian.charts()
+                        MusicProvider.Qishui -> Qishui.charts()
+                        MusicProvider.QQ, MusicProvider.Kugou -> emptyList()
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -414,7 +747,15 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         loadingCollection = true
         collectionJob = viewModelScope.launch {
             try {
-                collectionTracks = withContext(Dispatchers.IO) { Netease.collection(entry) }
+                collectionTracks = withContext(Dispatchers.IO) {
+                    when (entry.provider) {
+                        MusicProvider.Netease -> Netease.collection(entry)
+                        MusicProvider.Bodian -> Bodian.collection(entry)
+                        MusicProvider.Kugou -> Kugou.collection(entry)
+                        MusicProvider.Qishui -> Qishui.collection(entry)
+                        MusicProvider.QQ -> QQMusic.collection(entry)
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -537,8 +878,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         lyricJob = viewModelScope.launch {
             try {
                 lyrics = withContext(Dispatchers.IO) {
-                    val payload = if (id.startsWith("qq:")) QQMusic.lyrics(id.removePrefix("qq:"))
-                    else Netease.lyrics(id.toLong())
+                    val payload = when {
+                        id.startsWith("qq:") -> QQMusic.lyrics(id.removePrefix("qq:"))
+                        id.startsWith("bodian:") -> Bodian.lyrics(id.removePrefix("bodian:"))
+                        id.startsWith("qishui:") -> Qishui.lyrics(id.removePrefix("qishui:"))
+                        id.startsWith("kugou:") -> Kugou.lyrics(id.removePrefix("kugou:"), track.mediaMid,
+                            track.duration, "${track.title} ${track.artist}")
+                        else -> Netease.lyrics(id.toLong())
+                    }
                     Lyrics.parse(payload.original, payload.translation, payload.timed, payload.romanization)
                 }
             } catch (cancelled: CancellationException) {
@@ -551,7 +898,73 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    fun changeAlternateStreams(enabled: Boolean) {
+        alternateStreams = enabled
+        library.preferences.edit().putBoolean("alternate-streams", enabled).apply()
+    }
+
+    fun importCustomFile(uri: Uri?) {
+        if (uri != null) importCustom { lx.importFile(uri) }
+    }
+
+    fun importCustomUrl(url: String) {
+        importCustom { lx.importUrl(url) }
+    }
+
+    private fun importCustom(action: () -> Unit) {
+        if (customWorking) return
+        customWorking = true
+        customError = null
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                customAvailable = lx.available()
+                customEnabled = lx.enabled()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                customError = "音源导入失败，请检查文件或 HTTPS 链接"
+            } finally {
+                if (isActive) customWorking = false
+            }
+        }
+    }
+
+    fun changeCustomSource(enabled: Boolean) {
+        if (!customAvailable || customWorking) return
+        lx.setEnabled(enabled)
+        customEnabled = enabled
+    }
+
+    fun removeCustomSource() {
+        if (customWorking) return
+        lx.remove()
+        customAvailable = false
+        customEnabled = false
+        customError = null
+    }
+
+    fun changeStayAwake(enabled: Boolean) {
+        stayAwake = enabled
+        library.preferences.edit().putBoolean("stay-awake", enabled).apply()
+    }
+
+    fun changeMixAudio(enabled: Boolean) {
+        val player = controller ?: return
+        player.sendCustomCommand(SessionCommand(MIX_AUDIO, Bundle.EMPTY), Bundle().apply { putBoolean("enabled", enabled) })
+    }
+
+    fun setSleepTimer(minutes: Int) {
+        val player = controller ?: return
+        player.sendCustomCommand(SessionCommand(SLEEP_TIMER, Bundle.EMPTY), Bundle().apply { putInt("minutes", minutes) })
+    }
+
+    fun clearHistory() {
+        library.update(Library.HISTORY, emptyList())
+    }
+
     override fun onCleared() {
+        library.preferences.unregisterOnSharedPreferenceChangeListener(libraryObserver)
         MediaController.releaseFuture(controllerFuture)
     }
 }

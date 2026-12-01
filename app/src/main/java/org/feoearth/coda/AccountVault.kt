@@ -25,8 +25,8 @@ internal class AccountVault(context: Context) {
         return NeteaseAccount(id, json.optString("coda_nickname"))
     }
 
-    private fun read(): JSONObject? {
-        val value = preferences.getString("netease", null) ?: return null
+    private fun read(name: String = "netease"): JSONObject? {
+        val value = preferences.getString(name, null) ?: return null
         return runCatching {
             val bytes = Base64.decode(value, Base64.NO_WRAP)
             require(bytes.size > 12)
@@ -37,15 +37,28 @@ internal class AccountVault(context: Context) {
     }
 
     fun store(cookies: Map<String, String>, profile: NeteaseAccount) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val payload = JSONObject(cookies).put("coda_uid", profile.id).put("coda_nickname", profile.nickname)
-        val encrypted = cipher.doFinal(payload.toString().toByteArray())
-        check(preferences.edit().putString("netease", Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
+        storePayload("netease", JSONObject(cookies).put("coda_uid", profile.id).put("coda_nickname", profile.nickname))
     }
 
-    fun clear() {
-        check(preferences.edit().remove("netease").commit())
+    fun providerSession(provider: MusicProvider): Map<String, String> {
+        val json = read(provider.name) ?: return emptyMap()
+        return buildMap { json.keys().forEach { put(it, json.getString(it)) } }
+    }
+
+    fun storeProvider(provider: MusicProvider, credentials: Map<String, String>) {
+        storePayload(provider.name, JSONObject(credentials))
+    }
+
+    private fun storePayload(name: String, payload: JSONObject) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val encrypted = cipher.doFinal(payload.toString().toByteArray())
+        check(preferences.edit().putString(name, Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
+    }
+
+    fun clear(provider: MusicProvider = MusicProvider.Netease) {
+        val name = if (provider == MusicProvider.Netease) "netease" else provider.name
+        check(preferences.edit().remove(name).commit())
     }
 
     private fun key(): SecretKey = synchronized(ACCOUNT_KEY) {

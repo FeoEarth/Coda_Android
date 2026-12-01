@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -12,7 +15,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -22,6 +25,8 @@ import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -30,14 +35,29 @@ import org.json.JSONObject
 
 private const val NETEASE_SCHEME = "coda-netease"
 private const val QQ_SCHEME = "coda-qq"
+private const val QISHUI_SCHEME = "coda-qishui"
+private const val KUGOU_SCHEME = "coda-kugou"
+private const val BODIAN_SCHEME = "coda-bodian"
 private const val TRACK_KEY = "coda.track"
 private const val LIBRARY_ROOT = "coda.library"
+internal const val SLEEP_TIMER = "coda.sleep.timer"
+internal const val MIX_AUDIO = "coda.audio.mix"
 
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal fun Track.mediaItem(): MediaItem {
     val source = when {
         localUri != null -> Uri.parse(localUri)
         id.startsWith("qq:") -> Uri.Builder().scheme(QQ_SCHEME).authority("song").appendPath(id.removePrefix("qq:"))
             .apply { mediaMid?.let { appendQueryParameter("mediaMid", it) } }.build()
+        id.startsWith("bodian:") -> Uri.Builder().scheme(BODIAN_SCHEME).authority("song")
+            .appendPath(id.removePrefix("bodian:"))
+            .apply { providerToken?.let { appendQueryParameter("freeSign", it) } }.build()
+        id.startsWith("kugou:") -> Uri.Builder().scheme(KUGOU_SCHEME).authority("song")
+            .appendPath(id.removePrefix("kugou:")).apply {
+                mediaMid?.let { appendQueryParameter("albumAudio", it) }
+                providerToken?.let { appendQueryParameter("album", it) }
+            }.build()
+        id.startsWith("qishui:") -> Uri.parse("$QISHUI_SCHEME://song/${id.removePrefix("qishui:")}")
         else -> Uri.parse("$NETEASE_SCHEME://song/$id")
     }
     val metadata = MediaMetadata.Builder().setTitle(title).setArtist(artist).setAlbumTitle(album)
@@ -46,7 +66,7 @@ internal fun Track.mediaItem(): MediaItem {
         .setArtworkUri(artwork?.let(Uri::parse))
         .setExtras(Bundle().apply { putString(TRACK_KEY, toJson().toString()) })
         .build()
-    return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata).build()
+    return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata).setCustomCacheKey(toJson().toString()).build()
 }
 
 internal fun MediaItem.track(): Track? = mediaMetadata.extras?.getString(TRACK_KEY)
@@ -69,6 +89,7 @@ internal class Library(context: Context) {
     companion object {
         const val FAVORITES = "favorites"
         const val LOCAL = "local"
+        const val HISTORY = "history"
     }
 }
 
@@ -79,29 +100,76 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var player: ExoPlayer
     private lateinit var library: Library
     private var session: MediaLibrarySession? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val sleepAction = Runnable {
+        player.pause()
+        library.preferences.edit().remove("sleep-deadline").apply()
+    }
 
     override fun onCreate() {
         super.onCreate()
         library = Library(this)
         val vault = AccountVault(this)
+        val device = library.preferences.getString("bodian-device", null) ?: Bodian.deviceID.also {
+            library.preferences.edit().putString("bodian-device", it).commit()
+        }
+        Bodian.deviceID = device
+        Bodian.credentials = vault.providerSession(MusicProvider.Bodian)
+        Kugou.mid = library.preferences.getString("kugou-mid", null) ?: Kugou.mid.also {
+            library.preferences.edit().putString("kugou-mid", it).commit()
+        }
+        Kugou.credentials = vault.providerSession(MusicProvider.Kugou)
+        Qishui.credentials = vault.providerSession(MusicProvider.Qishui)
+        QQMusic.credentials = vault.providerSession(MusicProvider.QQ)
         Netease.session = vault.load()
         Netease.activeAccountID = vault.profile()?.id
-        val http = DefaultHttpDataSource.Factory().setUserAgent("Coda Android")
+        val lx = LxSource(this)
+        val qishuiAudio = QishuiAudioCache(cacheDir)
+        val http = OkHttpDataSource.Factory(LxSource.mediaHttpClient).setUserAgent("Coda Android")
         val source = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, http)) { request ->
-            when (request.uri.scheme) {
-                NETEASE_SCHEME -> {
-                    val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
-                    val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it, id) }
-                    if (local != null) request.withUri(Uri.fromFile(local))
-                    else request.withUri(Uri.parse(Netease.stream(id).toASCIIString()))
-                        .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
+            try {
+                when (request.uri.scheme) {
+                    NETEASE_SCHEME -> {
+                        val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
+                        val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it, id) }
+                        if (local != null) request.withUri(Uri.fromFile(local))
+                        else request.withUri(Uri.parse(Netease.stream(id).toASCIIString()))
+                            .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
+                    }
+                    QQ_SCHEME -> {
+                        val mid = request.uri.lastPathSegment ?: throw TrackUnavailable()
+                        request.withUri(Uri.parse(QQMusic.stream(mid, request.uri.getQueryParameter("mediaMid")).toASCIIString()))
+                            .withAdditionalHeaders(mapOf("Referer" to "https://y.qq.com/"))
+                    }
+                    BODIAN_SCHEME -> {
+                        val id = request.uri.lastPathSegment ?: throw TrackUnavailable()
+                        request.withUri(Uri.parse(Bodian.stream(id, request.uri.getQueryParameter("freeSign")).toASCIIString()))
+                            .withAdditionalHeaders(mapOf("Referer" to "https://bodian-oia.kuwo.cn/"))
+                    }
+                    KUGOU_SCHEME -> {
+                        val hash = request.uri.lastPathSegment ?: throw TrackUnavailable()
+                        val target = Kugou.stream(hash, request.uri.getQueryParameter("albumAudio"), request.uri.getQueryParameter("album"))
+                        request.withUri(Uri.parse(target.toASCIIString())).withAdditionalHeaders(mapOf("Referer" to "https://www.kugou.com/"))
+                    }
+                    QISHUI_SCHEME -> {
+                        val id = request.uri.lastPathSegment ?: throw TrackUnavailable()
+                        request.withUri(Uri.parse(Qishui.resolveStream(id, qishuiAudio::prepare).toASCIIString()))
+                            .withAdditionalHeaders(mapOf("Referer" to "https://qishui.douyin.com/"))
+                    }
+                    else -> request
                 }
-                QQ_SCHEME -> {
-                    val mid = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                    request.withUri(Uri.parse(QQMusic.stream(mid, request.uri.getQueryParameter("mediaMid")).toASCIIString()))
-                        .withAdditionalHeaders(mapOf("Referer" to "https://y.qq.com/"))
+            } catch (error: java.io.IOException) {
+                val track = request.key?.let { runCatching { Track.fromJson(JSONObject(it)) }.getOrNull() }
+                val custom = track?.let { runCatching { lx.stream(it) }.getOrNull() }
+                if (custom != null) request.withUri(Uri.parse(custom.toASCIIString()))
+                else {
+                    val alternate = if (library.preferences.getBoolean("alternate-streams", true)) {
+                        track?.let(AlternatePlayback::resolve)
+                    } else null
+                    if (alternate == null) throw error
+                    request.withUri(Uri.parse(alternate.url.toASCIIString()))
+                        .withAdditionalHeaders(mapOf("Referer" to alternate.referer))
                 }
-                else -> request
             }
         }
         val mediaSource = DefaultMediaSourceFactory(source).setLoadErrorHandlingPolicy(
@@ -112,10 +180,8 @@ class PlaybackService : MediaLibraryService() {
             },
         )
         player = ExoPlayer.Builder(this).setMediaSourceFactory(mediaSource).build()
-        player.setAudioAttributes(
-            AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
-            true,
-        )
+        setAudioMix(library.preferences.getBoolean(MIX_AUDIO, false))
+        library.preferences.edit().remove("sleep-deadline").apply()
         player.setHandleAudioBecomingNoisy(true)
         val pending = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -135,6 +201,13 @@ class PlaybackService : MediaLibraryService() {
                         Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_POSITION_DISCONTINUITY,
                     )
                 ) saveQueue()
+                if (player.isPlaying && events.containsAny(Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                    val track = player.currentMediaItem?.track() ?: return
+                    val history = library.tracks(Library.HISTORY)
+                    if (history.firstOrNull()?.id != track.id) {
+                        library.update(Library.HISTORY, (listOf(track) + history.filterNot { it.id == track.id }).take(100))
+                    }
+                }
             }
         })
     }
@@ -142,7 +215,52 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
         session?.takeIf { controllerInfo.isTrusted || controllerInfo.packageName == packageName }
 
+    private fun setAudioMix(shareAudio: Boolean) {
+        player.setAudioAttributes(
+            AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
+            !shareAudio,
+        )
+    }
+
     private inner class SessionCallback : MediaLibrarySession.Callback {
+        override fun onConnect(
+            session: MediaSession, controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            if (controller.packageName != packageName) return super.onConnect(session, controller)
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                .add(SessionCommand(SLEEP_TIMER, Bundle.EMPTY)).add(SessionCommand(MIX_AUDIO, Bundle.EMPTY)).build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session).setAvailableSessionCommands(commands).build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession, controller: MediaSession.ControllerInfo, command: SessionCommand, args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            if (controller.packageName != packageName) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+            }
+            when (command.customAction) {
+                SLEEP_TIMER -> {
+                    val minutes = args.getInt("minutes", -1)
+                    if (minutes !in 0..180) return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+                    handler.removeCallbacks(sleepAction)
+                    val delay = minutes.toLong() * 60_000
+                    val revision = library.preferences.edit()
+                    if (delay == 0L) revision.remove("sleep-deadline") else {
+                        revision.putLong("sleep-deadline", SystemClock.elapsedRealtime() + delay)
+                        handler.postDelayed(sleepAction, delay)
+                    }
+                    revision.apply()
+                }
+                MIX_AUDIO -> {
+                    val enabled = args.getBoolean("enabled")
+                    setAudioMix(enabled)
+                    library.preferences.edit().putBoolean(MIX_AUDIO, enabled).apply()
+                }
+                else -> return super.onCustomCommand(session, controller, command, args)
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
@@ -198,6 +316,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(sleepAction)
+        library.preferences.edit().remove("sleep-deadline").apply()
         saveQueue()
         session?.release()
         session = null

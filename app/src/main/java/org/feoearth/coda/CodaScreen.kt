@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -25,7 +27,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -43,25 +47,36 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 private enum class Destination(val label: String) {
-    Search("搜索"), Charts("排行"), Favorites("收藏"), Local("本地")
+    Search("搜索"), Discovery("推荐"), Charts("排行"), Favorites("收藏"), Local("本地")
 }
 
 @Composable
 fun CodaScreen(model: CodaModel) {
     var destination by rememberSaveable { mutableStateOf(Destination.Search) }
     var kind by rememberSaveable { mutableStateOf(CatalogKind.Songs) }
+    var favoritesPanel by rememberSaveable { mutableStateOf("喜欢") }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var localPanel by rememberSaveable { mutableStateOf("文件") }
-    var qq by rememberSaveable { mutableStateOf(false) }
+    var provider by rememberSaveable { mutableStateOf(MusicProvider.Netease) }
     var showAccount by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
     val focusManager = LocalFocusManager.current
-    val submit = { focusManager.clearFocus(); model.search(search, kind, qq) }
+    val snackbar = remember { SnackbarHostState() }
+    val window = LocalView.current
+    DisposableEffect(window, expanded, model.stayAwake) {
+        if (expanded && model.stayAwake) window.keepScreenOn = true
+        onDispose { window.keepScreenOn = false }
+    }
+    LaunchedEffect(model.cloudLibraryStatus) {
+        model.cloudLibraryStatus?.let { snackbar.showSnackbar(it) }
+    }
+    val submit = { focusManager.clearFocus(); model.search(search, kind, provider) }
     BackHandler(expanded || model.collection != null) {
         if (expanded) expanded = false else model.closeCollection()
     }
-    LaunchedEffect(destination) { if (destination == Destination.Charts) model.loadCharts() }
+    LaunchedEffect(destination, provider) { if (destination == Destination.Charts) model.loadCharts(provider) }
     LaunchedEffect(model.playing, expanded) {
         while (model.playing || expanded) {
             model.updatePosition()
@@ -69,11 +84,16 @@ fun CodaScreen(model: CodaModel) {
         }
     }
 
+    if (showSettings) PlaybackSettings(model) { showSettings = false }
     if (showAccount) {
-        AccountDialog(model) { showAccount = false; model.cancelLogin() }
+        AccountDialog(model, provider) {
+            showAccount = false
+            if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
+        }
     }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (!expanded) MiniPlayer(model) { expanded = true } },
     ) { padding ->
         if (expanded) {
@@ -90,10 +110,20 @@ fun CodaScreen(model: CodaModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Coda", fontWeight = FontWeight.Bold, fontSize = 38.sp, letterSpacing = (-1.8).sp)
-                    TextButton(onClick = { showAccount = true }) { Text(model.account?.nickname ?: "网易云账号") }
+                    Spacer(Modifier.weight(1f))
+                    when (provider) {
+                        MusicProvider.Netease -> TextButton(onClick = { showAccount = true }) {
+                            Text(model.account?.nickname ?: "网易云账号", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        MusicProvider.Bodian, MusicProvider.Kugou, MusicProvider.Qishui, MusicProvider.QQ -> TextButton(onClick = { showAccount = true }) {
+                            Text(model.providerAccounts[provider]?.nickname ?: "${provider.label}账号",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "设置") }
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Destination.entries.forEach { tab ->
@@ -104,11 +134,37 @@ fun CodaScreen(model: CodaModel) {
                         )
                     }
                 }
+                if (destination == Destination.Search || destination == Destination.Charts) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        MusicProvider.entries.forEach { item ->
+                            FilterChip(
+                                selected = provider == item,
+                                onClick = {
+                                    provider = item
+                                    if (!item.hasCollections) kind = CatalogKind.Songs
+                                    val query = search.ifBlank { model.submitted }
+                                    if (query.isNotBlank() && item != MusicProvider.Qishui) model.search(query, kind, provider)
+                                },
+                                label = { Text(item.label) },
+                            )
+                        }
+                    }
+                }
+                if (destination == Destination.Search && provider == MusicProvider.Qishui) {
+                    CenterMessage {
+                        Text("从汽水音乐排行榜浏览歌曲")
+                        TextButton(onClick = { destination = Destination.Charts }) { Text("打开排行榜") }
+                    }
+                    return@Column
+                }
                 if (destination == Destination.Search) {
                     OutlinedTextField(
                         value = search, onValueChange = { search = it },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
-                        placeholder = { Text(if (qq) "搜索 QQ 音乐歌曲" else "搜索网易云音乐") },
+                        placeholder = { Text("搜索${provider.label}") },
                         leadingIcon = { IconButton(onClick = submit, enabled = search.isNotBlank()) {
                             Icon(Icons.Default.Search, "搜索")
                         } },
@@ -122,25 +178,15 @@ fun CodaScreen(model: CodaModel) {
                         singleLine = true, shape = RoundedCornerShape(18.dp),
                     )
                 }
-                if (destination == Destination.Search) {
-                    Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (isQq in listOf(false, true)) {
-                            FilterChip(selected = qq == isQq, onClick = {
-                                qq = isQq
-                                if (search.isNotBlank()) model.search(search, kind, qq)
-                            }, label = { Text(if (isQq) "QQ 音乐" else "网易云音乐") })
-                        }
-                    }
-                }
-                if (destination == Destination.Search && !qq) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                if (destination == Destination.Search && provider.hasCollections) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CatalogKind.entries.forEach { category ->
                             FilterChip(
                                 selected = kind == category,
                                 onClick = {
                                     kind = category
-                                    if (search.isNotBlank()) model.search(search, category)
+                                    if (search.isNotBlank()) model.search(search, category, provider)
                                 },
                                 label = { Text(category.label) },
                             )
@@ -164,10 +210,25 @@ fun CodaScreen(model: CodaModel) {
                         model.libraryError?.let { Text(it, Modifier.padding(horizontal = 24.dp), color = MaterialTheme.colorScheme.error) }
                     }
                 }
+                if (destination == Destination.Discovery) {
+                    DiscoveryScreen(model)
+                    return@Column
+                }
+                if (destination == Destination.Favorites) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("喜欢", "最近播放").forEach { item ->
+                            FilterChip(favoritesPanel == item, { favoritesPanel = item }, label = { Text(item) })
+                        }
+                        if (favoritesPanel == "最近播放" && model.history.isNotEmpty()) {
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = model::clearHistory) { Text("清空") }
+                        }
+                    }
+                }
                 val tracks = when (destination) {
                     Destination.Search -> model.results
-                    Destination.Charts -> emptyList()
-                    Destination.Favorites -> model.favorites
+                    Destination.Charts, Destination.Discovery -> emptyList()
+                    Destination.Favorites -> if (favoritesPanel == "最近播放") model.history else model.favorites
                     Destination.Local -> if (localPanel == "下载") model.downloaded else model.local
                 }
                 when {
@@ -175,13 +236,13 @@ fun CodaScreen(model: CodaModel) {
                         CenterMessage { CircularProgressIndicator(Modifier.size(32.dp)) }
                     destination == Destination.Search && model.searchError != null -> CenterMessage {
                         Text(model.searchError.orEmpty())
-                        TextButton(onClick = { model.search(model.submitted, kind, qq) }) { Text("重试") }
+                        TextButton(onClick = { model.search(model.submitted, kind, provider) }) { Text("重试") }
                     }
                     destination == Destination.Charts && model.loadingCharts ->
                         CenterMessage { CircularProgressIndicator(Modifier.size(32.dp)) }
                     destination == Destination.Charts && model.chartError -> CenterMessage {
                         Text("排行榜加载失败")
-                        TextButton(onClick = model::loadCharts) { Text("重试") }
+                        TextButton(onClick = { model.loadCharts(provider) }) { Text("重试") }
                     }
                     destination == Destination.Charts && model.charts.isNotEmpty() -> CatalogList(model.charts, model)
                     destination == Destination.Search && model.entries.isNotEmpty() -> CatalogList(model.entries, model)
@@ -189,7 +250,8 @@ fun CodaScreen(model: CodaModel) {
                         Text(when (destination) {
                             Destination.Search -> if (model.submitted.isBlank()) "输入歌曲或歌手名称" else "未找到相关歌曲"
                             Destination.Charts -> "暂无排行榜"
-                            Destination.Favorites -> "收藏的歌曲会出现在这里"
+                            Destination.Discovery -> "暂无推荐"
+                            Destination.Favorites -> if (favoritesPanel == "最近播放") "暂无播放记录" else "收藏的歌曲会出现在这里"
                             Destination.Local -> when {
                                 localPanel == "文件" -> "导入设备上的音频文件，随时播放"
                                 model.account == null -> "登录网易云音乐后查看下载"
@@ -212,16 +274,118 @@ fun CodaScreen(model: CodaModel) {
 }
 
 @Composable
-private fun AccountDialog(model: CodaModel, dismiss: () -> Unit) {
-    val profile = model.account
-    val qr = model.loginUrl
+private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
+    var sources by remember { mutableStateOf(false) }
+    if (sources) {
+        SourceSettings(model) { sources = false }
+        return
+    }
+    var remaining by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(model.sleepDeadline) {
+        while (true) {
+            remaining = (model.sleepDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            if (remaining == 0L) break
+            delay(1_000)
+        }
+    }
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(profile?.nickname ?: "登录网易云音乐") },
+        title = { Text("播放设置") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("播放页常亮", Modifier.weight(1f))
+                    Switch(checked = model.stayAwake, onCheckedChange = model::changeStayAwake)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("允许与其他应用同时播放", Modifier.weight(1f))
+                    Switch(checked = model.mixAudio, onCheckedChange = model::changeMixAudio)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("官方音源失败时尝试其他平台", Modifier.weight(1f))
+                    Switch(model.alternateStreams, onCheckedChange = model::changeAlternateStreams)
+                }
+                TextButton(onClick = { sources = true }) { Text("自定义音源") }
+                HorizontalDivider()
+                Text(if (remaining > 0L) "定时停止 · ${timeText(remaining)}" else "定时停止",
+                    style = MaterialTheme.typography.titleSmall)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (minutes in listOf(15, 30, 60)) {
+                        OutlinedButton(onClick = { model.setSleepTimer(minutes) }) { Text("${minutes} 分钟") }
+                    }
+                    if (remaining > 0L) TextButton(onClick = { model.setSleepTimer(0) }) { Text("取消定时") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
+    )
+}
+
+@Composable
+private fun SourceSettings(model: CodaModel, dismiss: () -> Unit) {
+    var url by rememberSaveable { mutableStateOf("") }
+    val pickSource = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::importCustomFile)
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("自定义音源") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("只启用你信任的 LX 音源。官方播放地址不可用时，启用的脚本可联网查询当前歌曲。")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("启用音源", Modifier.weight(1f))
+                    Switch(model.customEnabled, model::changeCustomSource, enabled = model.customAvailable && !model.customWorking)
+                }
+                TextButton(onClick = { pickSource.launch(arrayOf("*/*")) }, enabled = !model.customWorking) {
+                    Text("从文件导入")
+                }
+                OutlinedTextField(value = url, onValueChange = { if (it.length <= 2048) url = it },
+                    label = { Text("HTTPS 音源链接") }, singleLine = true, enabled = !model.customWorking)
+                TextButton(onClick = { model.importCustomUrl(url) }, enabled = url.isNotBlank() && !model.customWorking) {
+                    Text("从链接导入")
+                }
+                if (model.customAvailable) TextButton(onClick = model::removeCustomSource, enabled = !model.customWorking) {
+                    Text("移除音源")
+                }
+                if (model.customWorking) CircularProgressIndicator(Modifier.size(24.dp))
+                model.customError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("返回") } },
+    )
+}
+
+@Composable
+private fun AccountDialog(model: CodaModel, provider: MusicProvider, dismiss: () -> Unit) {
+    val netease = provider == MusicProvider.Netease
+    val qishui = provider == MusicProvider.Qishui
+    val context = LocalContext.current
+    val external = model.providerAccounts[provider] ?: ProviderAccountState()
+    val profile = if (netease) model.account?.nickname else external.nickname
+    val qr = if (netease) model.loginUrl else external.qr
+    val status = if (netease) model.accountStatus else external.status
+    val working = if (netease) model.loginWorking else external.working
+    val playlists = if (netease) model.cloudPlaylists else external.playlists
+    var creating by remember { mutableStateOf(false) }
+    if (creating) {
+        CreateCloudPlaylistDialog(model) { creating = false }
+        return
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(profile ?: "登录${provider.label}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                model.accountStatus?.let { Text(it) }
-                if (qr != null) {
+                status?.let { Text(it) }
+                if (qishui && profile == null && !working) {
+                    Text("可从已有 Coda 设备导出的登录数据导入汽水账号。")
+                }
+                val imageBytes = external.qrImage
+                if (imageBytes != null) {
+                    val original = remember(imageBytes) {
+                        android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.asImageBitmap()
+                    }
+                    if (original != null) Image(original, contentDescription = "QQ 登录二维码", modifier = Modifier.size(210.dp))
+                } else if (qr != null) {
                     val image = remember(qr) {
                         val side = 256
                         val matrix = QRCodeWriter().encode(qr, BarcodeFormat.QR_CODE, side, side)
@@ -232,12 +396,16 @@ private fun AccountDialog(model: CodaModel, dismiss: () -> Unit) {
                         android.graphics.Bitmap.createBitmap(pixels, side, side, android.graphics.Bitmap.Config.ARGB_8888)
                             .asImageBitmap()
                     }
-                    Image(image, contentDescription = "网易云音乐登录二维码", modifier = Modifier.size(210.dp))
+                    Image(image, contentDescription = "${provider.label}登录二维码", modifier = Modifier.size(210.dp))
                 }
-                if (profile != null && model.cloudPlaylists.isNotEmpty()) {
+                if (netease && profile != null) {
+                    model.cloudLibraryStatus?.let { Text(it) }
+                    OutlinedButton(onClick = { creating = true }, enabled = !model.cloudLibraryUpdating) { Text("新建歌单") }
+                }
+                if (profile != null && playlists.isNotEmpty()) {
                     Text("我的歌单", style = MaterialTheme.typography.titleMedium)
                     LazyColumn(Modifier.heightIn(max = 290.dp)) {
-                        itemsIndexed(model.cloudPlaylists, key = { _, entry -> entry.id }) { _, entry ->
+                        itemsIndexed(playlists, key = { _, entry -> entry.id }) { _, entry ->
                             Text(
                                 entry.title,
                                 Modifier.fillMaxWidth().clickable {
@@ -252,15 +420,86 @@ private fun AccountDialog(model: CodaModel, dismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            if (profile == null) TextButton(onClick = model::startLogin, enabled = !model.loginWorking) {
-                Text(if (qr == null) "获取二维码" else "等待扫码")
-            } else TextButton(onClick = model::refreshCloudPlaylists) { Text("刷新歌单") }
+            if (profile == null && qishui) {
+                TextButton(onClick = {
+                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                    val data = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
+                    model.importQishuiTransfer(data)
+                }, enabled = !working) { Text("从剪贴板导入") }
+            } else if (profile == null) TextButton(
+                onClick = { if (netease) model.startLogin() else model.startProviderLogin(provider) }, enabled = !working,
+            ) {
+                Text(if (qr == null && external.qrImage == null) "获取二维码" else "等待扫码")
+            } else TextButton(onClick = {
+                if (netease) model.refreshCloudPlaylists() else model.refreshProviderAccount(provider)
+            }) { Text("刷新歌单") }
         },
         dismissButton = {
             if (profile == null) TextButton(onClick = dismiss) { Text("关闭") }
-            else TextButton(onClick = { model.signOut(); dismiss() }) { Text("退出登录") }
+            else TextButton(onClick = {
+                if (netease) model.signOut() else model.signOutProvider(provider)
+                dismiss()
+            }) { Text("退出登录") }
         },
     )
+}
+
+@Composable
+private fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf("") }
+    var isPrivate by rememberSaveable { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("新建网易云歌单") },
+        text = {
+            Column {
+                OutlinedTextField(value = name, onValueChange = { if (it.length <= 100) name = it },
+                    label = { Text("名称") }, singleLine = true)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
+                    Text("设为私密歌单")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { model.createCloudPlaylist(name, isPrivate); dismiss() },
+                enabled = name.isNotBlank() && !model.cloudLibraryUpdating) { Text("创建") }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun DiscoveryScreen(model: CodaModel) {
+    var mode by rememberSaveable { mutableStateOf("歌单推荐") }
+    val loggedIn = model.account != null
+    LaunchedEffect(mode, loggedIn) {
+        if (!loggedIn && mode != "歌单推荐") mode = "歌单推荐" else model.loadDiscovery(mode)
+    }
+    val state = model.discovery
+    Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("歌单推荐", "每日推荐", "私人 FM").forEach { item ->
+            FilterChip(selected = mode == item, onClick = { mode = item }, label = { Text(item) },
+                enabled = item == "歌单推荐" || loggedIn)
+        }
+    }
+    when {
+        state.loading -> CenterMessage { CircularProgressIndicator(Modifier.size(30.dp)) }
+        state.error != null -> CenterMessage {
+            Text(state.error)
+            TextButton(onClick = { model.loadDiscovery(mode) }) { Text("重试") }
+        }
+        state.entries.isNotEmpty() -> CatalogList(state.entries, model)
+        state.tracks.isNotEmpty() -> Column(Modifier.padding(horizontal = 16.dp)) {
+            Button(onClick = { model.play(state.tracks, 0) }) { Text("播放全部") }
+            LazyColumn {
+                itemsIndexed(state.tracks, key = { _, track -> track.id }) { index, track ->
+                    TrackRow(track, model, { model.play(state.tracks, index) })
+                }
+            }
+        }
+        else -> CenterMessage { Text("暂无推荐") }
+    }
 }
 
 @Composable
@@ -283,13 +522,29 @@ private fun CatalogList(entries: List<CatalogEntry>, model: CodaModel) {
 @Composable
 private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
     val entry = model.collection ?: return
+    var confirmDelete by remember(entry) { mutableStateOf(false) }
+    val editable = model.account != null && entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList
+    if (confirmDelete) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("删除网易云歌单？") },
+        text = { Text(entry.title) },
+        confirmButton = { TextButton(onClick = {
+            confirmDelete = false
+            model.deleteCloudPlaylist(entry)
+        }) { Text("删除") } },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
+    )
     Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = model::closeCollection) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
             }
-            Text(entry.kind.label, style = MaterialTheme.typography.titleMedium)
+            Text(entry.kind.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
+                Text("删除歌单", color = MaterialTheme.colorScheme.error)
+            }
         }
+        if (editable) model.cloudLibraryStatus?.let { Text(it, Modifier.padding(horizontal = 8.dp)) }
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Artwork(entry.displayTrack(), Modifier.size(78.dp))
             SongText(entry.displayTrack(), Modifier.padding(start = 14.dp))
@@ -305,7 +560,9 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
                 Button(onClick = { model.play(model.collectionTracks, 0) }) { Text("播放全部") }
                 LazyColumn {
                     itemsIndexed(model.collectionTracks, key = { _, track -> track.id }) { index, track ->
-                        TrackRow(track, model, { model.play(model.collectionTracks, index) })
+                        TrackRow(track, model, { model.play(model.collectionTracks, index) },
+                            remove = if (editable) ({ model.changeCloudPlaylist(entry, track, add = false) }) else null,
+                            removeLabel = "从歌单移除")
                     }
                 }
             }
@@ -322,9 +579,32 @@ private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun TrackRow(track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null) {
+private fun TrackRow(
+    track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
+    removeLabel: String = "从本地列表移除",
+) {
     val selected = model.current?.id == track.id
     var actions by remember { mutableStateOf(false) }
+    var choosePlaylist by remember { mutableStateOf(false) }
+    if (choosePlaylist) {
+        val available = model.cloudPlaylists.filter { it.owned && !it.likedList }
+        AlertDialog(
+            onDismissRequest = { choosePlaylist = false },
+            title = { Text("加入网易云歌单") },
+            text = {
+                if (available.isEmpty()) Text("暂无可编辑歌单")
+                else LazyColumn(Modifier.heightIn(max = 290.dp)) {
+                    itemsIndexed(available, key = { _, item -> item.id }) { _, item ->
+                        Text(item.title, Modifier.fillMaxWidth().clickable {
+                            choosePlaylist = false
+                            model.changeCloudPlaylist(item, track, add = true)
+                        }.padding(vertical = 12.dp))
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { choosePlaylist = false }) { Text("关闭") } },
+        )
+    }
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
@@ -345,7 +625,18 @@ private fun TrackRow(track: Track, model: CodaModel, play: () -> Unit, remove: (
                     actions = false
                     model.append(track)
                 })
-                if (track.id.toLongOrNull() != null && model.account != null) {
+                val neteaseID = track.id.toLongOrNull()
+                if (neteaseID != null && model.account != null) {
+                    val liked = neteaseID in model.cloudLikedIDs
+                    DropdownMenuItem(text = { Text(if (liked) "取消网易云喜欢" else "加入网易云喜欢") },
+                        enabled = !model.cloudLibraryUpdating, onClick = {
+                            actions = false
+                            model.toggleCloudLike(track)
+                        })
+                    DropdownMenuItem(text = { Text("加入网易云歌单") }, enabled = !model.cloudLibraryUpdating, onClick = {
+                        actions = false
+                        choosePlaylist = true
+                    })
                     val work = model.downloads[track.id]
                     val downloaded = model.downloaded.any { it.id == track.id }
                     val active = work?.state?.isFinished == false
@@ -371,7 +662,7 @@ private fun TrackRow(track: Track, model: CodaModel, play: () -> Unit, remove: (
                         }
                     })
                 }
-                if (remove != null) DropdownMenuItem(text = { Text("从本地列表移除") }, onClick = {
+                if (remove != null) DropdownMenuItem(text = { Text(removeLabel) }, onClick = {
                     actions = false
                     remove()
                 })

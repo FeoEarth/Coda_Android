@@ -15,53 +15,125 @@ internal object QQMusic {
     private val midFormat = Regex("[A-Za-z0-9]{1,32}")
     private val guid = (1_000_000_000L..9_999_999_999L).random().toString()
 
+    @Volatile var credentials: Map<String, String> = emptyMap()
+
     fun search(keyword: String): List<Track> {
         val response = get("https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp",
             mapOf("format" to "json", "w" to keyword, "n" to "30", "p" to "1", "t" to "0"))
         val songs = response.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
-        return (0 until (songs?.length() ?: 0)).mapNotNull { index ->
-            val song = songs?.optJSONObject(index) ?: return@mapNotNull null
-            val mid = song.optString("songmid").takeIf(midFormat::matches) ?: return@mapNotNull null
+        return tracks(songs)
+    }
+
+    fun playlists(account: Map<String, String>): List<CatalogEntry> {
+        val uid = account["uin"] ?: return emptyList()
+        val key = account["qqmusic_key"] ?: return emptyList()
+        val gtk = QQLogin.hash5381(key).toString()
+        val cookie = cookie(account)
+        val profile = "https://y.qq.com/portal/profile.html"
+        val created = runCatching {
+            get("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss", mapOf(
+                "hostUin" to "0", "hostuin" to uid, "sin" to "0", "size" to "200", "g_tk" to gtk,
+                "loginUin" to uid, "format" to "json", "inCharset" to "utf8", "outCharset" to "utf-8",
+                "notice" to "0", "platform" to "yqq.json", "needNewCode" to "0",
+            ), cookie, profile)
+        }
+        val saved = runCatching {
+            get("https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg", mapOf("ct" to "20",
+                "cid" to "205360956", "userid" to uid, "reqtype" to "3", "sin" to "0", "ein" to "80", "g_tk" to gtk),
+                cookie, profile)
+        }
+        if (created.isFailure && saved.isFailure) throw IOException("QQ 音乐歌单读取失败")
+        fun entries(response: JSONObject?, field: String, owned: Boolean): List<CatalogEntry> {
+            val rows = response?.optJSONObject("data")?.optJSONArray(field) ?: response?.optJSONArray(field) ?: return emptyList()
+            return (0 until rows.length()).mapNotNull { index ->
+                val item = rows.optJSONObject(index) ?: return@mapNotNull null
+                val id = item.optString("tid", item.optString("dissid", item.optString("disstid"))).toLongOrNull()
+                    ?.takeIf { it > 0 } ?: return@mapNotNull null
+                val title = item.optString("diss_name", item.optString("dissname", item.optString("title"))).takeIf(String::isNotBlank)
+                    ?: return@mapNotNull null
+                val art = item.optString("diss_cover", item.optString("logo")).takeIf { it.startsWith("https://") }
+                CatalogEntry(id, title, "", art, CatalogKind.Playlists, MusicProvider.QQ, owned = owned)
+            }
+        }
+        return (entries(created.getOrNull(), "disslist", true) + entries(saved.getOrNull(), "cdlist", false))
+            .distinctBy(CatalogEntry::id)
+    }
+
+    fun collection(entry: CatalogEntry): List<Track> {
+        val session = credentials
+        val response = get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg", mapOf(
+            "type" to "1", "json" to "1", "utf8" to "1", "onlysong" to "0", "new_format" to "1",
+            "disstid" to entry.id.toString(), "loginUin" to (session["uin"] ?: "0"), "hostUin" to "0",
+            "format" to "json", "inCharset" to "utf8", "outCharset" to "utf-8", "notice" to "0",
+            "platform" to "yqq.json", "needNewCode" to "0",
+        ), cookie(session), "https://y.qq.com/n/yqq/playlist")
+        return tracks(response.optJSONArray("cdlist")?.optJSONObject(0)?.optJSONArray("songlist"))
+    }
+
+    private fun tracks(songs: JSONArray?): List<Track> =
+        (0 until (songs?.length() ?: 0)).mapNotNull { index ->
+            val row = songs?.optJSONObject(index) ?: return@mapNotNull null
+            val song = row.optJSONObject("track_info") ?: row
+            val mid = song.optString("songmid", song.optString("mid")).takeIf(midFormat::matches) ?: return@mapNotNull null
             val singers = song.optJSONArray("singer")
             val artist = (0 until (singers?.length() ?: 0)).mapNotNull {
                 singers?.optJSONObject(it)?.optString("name")?.takeIf(String::isNotBlank)
             }.joinToString(" / ")
-            val albumMid = song.optString("albummid", song.optString("albumMID")).takeIf(midFormat::matches)
+            val album = song.optJSONObject("album")
+            val albumMid = song.optString("albummid", song.optString("albumMID", album?.optString("mid").orEmpty()))
+                .takeIf(midFormat::matches)
             val mediaMid = song.optJSONObject("file")?.optString("media_mid")?.takeIf(midFormat::matches)
                 ?: song.optString("strMediaMid").takeIf(midFormat::matches)
                 ?: song.optString("media_mid").takeIf(midFormat::matches)
-            Track("qq:$mid", song.optString("songname"), artist, song.optString("albumname"),
+            Track("qq:$mid", song.optString("songname", song.optString("name")), artist,
+                song.optString("albumname", album?.optString("name").orEmpty()),
                 albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" },
                 song.optLong("interval") * 1000L, mediaMid = mediaMid)
         }.distinctBy(Track::id)
-    }
 
     fun stream(mid: String, mediaMid: String?): URI {
         if (!midFormat.matches(mid)) throw TrackUnavailable()
         val preferred = mediaMid?.takeIf(midFormat::matches) ?: mid
         val names = listOf("M500$mid$preferred.mp3", "M500$preferred.mp3", "M500$mid$mid.mp3", "M500$mid.mp3").distinct()
-        val comm = JSONObject().put("uin", 0).put("format", "json").put("ct", 24).put("cv", 0).put("g_tk", 5381)
+        val account = credentials
+        val uin = account["uin"] ?: "0"
+        val key = account["qqmusic_key"].orEmpty()
+        val comm = JSONObject().put("uin", uin.toLongOrNull() ?: 0).put("format", "json")
+            .put("ct", if (key.isEmpty()) 24 else 19).put("cv", 0).put("g_tk", QQLogin.hash5381(key))
+        if (key.isNotEmpty()) comm.put("authst", key)
         val params = JSONObject().put("filename", JSONArray(names)).put("guid", guid)
             .put("songmid", JSONArray(List(names.size) { mid })).put("songtype", JSONArray(List(names.size) { 0 }))
-            .put("uin", "0").put("loginflag", 0).put("platform", "20")
-        val request = JSONObject().put("comm", comm).put("req_0",
-            JSONObject().put("module", "vkey.GetVkeyServer").put("method", "CgiGetVkey").put("param", params))
-        val answer = get("https://u.y.qq.com/cgi-bin/musicu.fcg", mapOf("format" to "json", "data" to request.toString()))
+            .put("uin", uin).put("loginflag", if (key.isEmpty()) 0 else 1).put("platform", "20")
+        val request = JSONObject().put("comm", comm)
+            .put("req", JSONObject().put("module", "CDN.SrfCdnDispatchServer").put("method", "GetCdnDispatch")
+                .put("param", JSONObject().put("guid", guid).put("calltype", 0).put("userip", "")))
+            .put("req_0", JSONObject().put("module", "vkey.GetVkeyServer").put("method", "CgiGetVkey").put("param", params))
+        val answer = get("https://u.y.qq.com/cgi-bin/musicu.fcg", mapOf("format" to "json", "data" to request.toString()), cookie(account))
             .optJSONObject("req_0")?.optJSONObject("data") ?: throw TrackUnavailable()
         val resources = answer.optJSONArray("midurlinfo") ?: throw TrackUnavailable()
         val hosts = answer.optJSONArray("sip")
-        val bases = (0 until (hosts?.length() ?: 0)).mapNotNull {
-            parseHttps(hosts?.optString(it).orEmpty())
-        }
+        val bases = ((0 until (hosts?.length() ?: 0)).mapNotNull { hosts?.optString(it) } + cdnFallbacks)
+            .mapNotNull { host ->
+                val address = host.trim().trimEnd('/') + "/"
+                parseHttps(address.replaceFirst("http://", "https://"))
+            }.distinct()
+        val candidates = linkedSetOf<URI>()
         for (index in 0 until resources.length()) {
             val path = resources.optJSONObject(index)?.optString("purl").orEmpty()
             if (path.isEmpty()) continue
-            parseHttps(path)?.let { return it }
-            if (path.startsWith("//")) continue
+            val direct = parseHttps(path)
+            if (direct != null) {
+                candidates.add(direct)
+                continue
+            }
+            if (path.startsWith("//") || path.contains("://")) continue
             for (base in bases) {
                 val uri = runCatching { base.resolve(path) }.getOrNull() ?: continue
-                if (uri.scheme == "https" && uri.host == base.host) return uri
+                if (uri.scheme == "https" && uri.host == base.host) candidates.add(uri)
             }
+        }
+        for (candidate in candidates.take(6)) {
+            if (hasAudio(candidate)) return candidate
         }
         throw TrackUnavailable()
     }
@@ -72,13 +144,48 @@ internal object QQMusic {
         return TrackLyrics(decodeLyric(response.optString("lyric")), decodeLyric(response.optString("trans")), "", "")
     }
 
+    private val cdnFallbacks = listOf(
+        "https://isure.stream.qqmusic.qq.com/", "https://dl.stream.qqmusic.qq.com/",
+        "https://ws.stream.qqmusic.qq.com/", "https://streamoc.music.tc.qq.com/",
+    )
+
+    private fun hasAudio(uri: URI): Boolean = runCatching {
+        val connection = uri.toURL().openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 2_500
+            connection.readTimeout = 2_500
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("Range", "bytes=0-127")
+            connection.setRequestProperty("Referer", "https://y.qq.com/")
+            if (connection.responseCode !in 200..299) return@runCatching false
+            val type = connection.contentType?.substringBefore(';').orEmpty()
+            if (type.startsWith("audio/")) return@runCatching true
+            if (type != "application/octet-stream") return@runCatching false
+            val header = ByteArray(4)
+            java.io.DataInputStream(connection.inputStream).use { it.readFully(header) }
+            header[0] == 'I'.code.toByte() && header[1] == 'D'.code.toByte() && header[2] == '3'.code.toByte() ||
+                (header[0].toInt() and 255) == 255 && (header[1].toInt() and 224) == 224
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
+
     private fun decodeLyric(value: String): String =
         runCatching { String(Base64.getDecoder().decode(value), Charsets.UTF_8) }.getOrDefault(value)
 
     private fun parseHttps(raw: String): URI? =
         runCatching { URI(raw) }.getOrNull()?.takeIf { it.scheme.equals("https", true) && it.host != null }
 
-    private fun get(endpoint: String, parameters: Map<String, String>): JSONObject {
+    private fun cookie(account: Map<String, String>): String {
+        val user = account["uin"] ?: return "uin=0; qqmusic_fromtag=66"
+        val key = account["qqmusic_key"] ?: return "uin=0; qqmusic_fromtag=66"
+        return "uin=$user; qqmusic_key=$key; qm_keyst=$key; musickey=$key; qqmusic_fromtag=66"
+    }
+
+    private fun get(
+        endpoint: String, parameters: Map<String, String>, cookie: String = "uin=0; qqmusic_fromtag=66",
+        referer: String = PLAYER,
+    ): JSONObject {
         val query = parameters.entries.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
         val connection = URI("$endpoint?$query").toURL().openConnection() as HttpURLConnection
         try {
@@ -87,8 +194,8 @@ internal object QQMusic {
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("User-Agent",
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 QQMusic/9.0.5")
-            connection.setRequestProperty("Referer", PLAYER)
-            connection.setRequestProperty("Cookie", "uin=0; qqmusic_fromtag=66")
+            connection.setRequestProperty("Referer", referer)
+            connection.setRequestProperty("Cookie", cookie)
             if (connection.responseCode != 200) throw IOException("QQ 音乐请求失败（HTTP ${connection.responseCode}）")
             val raw = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
             val response = JSONObject(raw.substringAfter('{').substringBeforeLast('}').let { "{$it}" })

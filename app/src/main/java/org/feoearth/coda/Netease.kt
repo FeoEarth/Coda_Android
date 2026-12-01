@@ -21,15 +21,16 @@ data class Track(
     val duration: Long = 0,
     val localUri: String? = null,
     val mediaMid: String? = null,
+    val providerToken: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
-        .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid)
+        .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken)
 
     companion object {
         fun fromJson(json: JSONObject) = Track(
             json.getString("id"), json.getString("title"), json.optString("artist"),
             json.optString("album"), json.stringOrNull("artwork"), json.optLong("duration"),
-            json.stringOrNull("localUri"), json.stringOrNull("mediaMid"),
+            json.stringOrNull("localUri"), json.stringOrNull("mediaMid"), json.stringOrNull("providerToken"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -86,6 +87,14 @@ internal data class TrackLyrics(
     val romanization: String,
 )
 
+enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
+    Netease("网易云音乐", true, true),
+    QQ("QQ 音乐", false, false),
+    Kugou("酷狗音乐", false, false),
+    Qishui("汽水音乐", false, true),
+    Bodian("波点音乐", true, true),
+}
+
 enum class CatalogKind(val label: String, val searchCode: Int, val responseKey: String) {
     Songs("歌曲", 1, "songs"),
     Artists("歌手", 100, "artists"),
@@ -93,7 +102,18 @@ enum class CatalogKind(val label: String, val searchCode: Int, val responseKey: 
     Playlists("歌单", 1000, "playlists"),
 }
 
-data class CatalogEntry(val id: Long, val title: String, val subtitle: String, val artwork: String?, val kind: CatalogKind) {
+data class CatalogEntry(
+    val id: Long,
+    val title: String,
+    val subtitle: String,
+    val artwork: String?,
+    val kind: CatalogKind,
+    val provider: MusicProvider = MusicProvider.Netease,
+    val providerSource: Int = 0,
+    val remoteKey: String? = null,
+    val owned: Boolean = false,
+    val likedList: Boolean = false,
+) {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
 }
 
@@ -128,10 +148,54 @@ internal object Netease {
         return NeteaseAccount(id, user.optString("nickname"))
     }
 
-    fun userPlaylists(id: Long): List<CatalogEntry> = entries(
-        request("/user/playlist", JSONObject().put("uid", id).put("limit", 1000)
-            .put("offset", 0).put("includeVideo", true)).optJSONArray("playlist"), CatalogKind.Playlists,
+    fun userPlaylists(id: Long, cookies: Map<String, String> = session): List<CatalogEntry> {
+        val response = request("/user/playlist", JSONObject().put("uid", id).put("limit", 1000)
+            .put("offset", 0).put("includeVideo", true), cookies)
+        return entries(response.optJSONArray("playlist"), CatalogKind.Playlists, ownerID = id)
+    }
+
+    fun likedTrackIDs(uid: Long, cookies: Map<String, String>): Set<Long> {
+        val items = request("/song/like/get", JSONObject().put("uid", uid), cookies).optJSONArray("ids")
+            ?: return emptySet()
+        return (0 until items.length()).map { items.optLong(it) }.filter { it > 0 }.toSet()
+    }
+
+    fun likeTrack(id: Long, liked: Boolean, cookies: Map<String, String>) {
+        request("/radio/like", JSONObject().put("alg", "itembased").put("trackId", id.toString())
+            .put("like", liked.toString()).put("time", "3"), cookies)
+    }
+
+    fun createPlaylist(name: String, isPrivate: Boolean, cookies: Map<String, String>) {
+        request("/playlist/create", JSONObject().put("name", name).put("privacy", if (isPrivate) 10 else 0)
+            .put("type", "NORMAL"), cookies)
+    }
+
+    fun deletePlaylist(id: Long, cookies: Map<String, String>) {
+        request("/playlist/remove", JSONObject().put("ids", "[$id]"), cookies)
+    }
+
+    fun playlistTrack(playlistID: Long, trackID: Long, add: Boolean, cookies: Map<String, String>) {
+        val path = "/playlist/manipulate/tracks"
+        val body = JSONObject().put("op", if (add) "add" else "del").put("pid", playlistID)
+            .put("trackIds", "[$trackID]").put("imme", "true")
+        try {
+            request(path, body, cookies)
+        } catch (error: NeteaseServiceError) {
+            if (!add || error.code != 512) throw error
+            request(path, body.put("trackIds", "[$trackID,$trackID]"), cookies)
+        }
+    }
+
+    fun recommended(): List<CatalogEntry> = entries(
+        request("/personalized/playlist", JSONObject().put("limit", 30).put("total", true).put("n", 1000))
+            .optJSONArray("result"), CatalogKind.Playlists,
     )
+
+    fun dailySongs(): List<Track> = tracks(
+        request("/v3/discovery/recommend/songs", JSONObject()).optJSONObject("data")?.optJSONArray("dailySongs"),
+    )
+
+    fun personalRadio(): List<Track> = tracks(request("/v1/radio/get", JSONObject()).optJSONArray("data"))
 
     private fun authCookies(headers: Map<String?, List<String>>): Map<String, String> =
         headers.entries.filter { it.key.equals("Set-Cookie", ignoreCase = true) }
@@ -170,7 +234,9 @@ internal object Netease {
             items?.optJSONObject(index)?.takeIf { it.optLong("id") > 0 }?.let(Track::fromNetease)
         }.distinctBy(Track::id)
 
-    private fun entries(items: JSONArray?, kind: CatalogKind): List<CatalogEntry> =
+    private fun entries(
+        items: JSONArray?, kind: CatalogKind, ownerID: Long? = null,
+    ): List<CatalogEntry> =
         (0 until (items?.length() ?: 0)).mapNotNull { index ->
             val item = items?.optJSONObject(index) ?: return@mapNotNull null
             val id = item.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
@@ -179,7 +245,10 @@ internal object Netease {
             val subtitle = item.optJSONObject("artist")?.optString("name")
                 ?: item.optJSONObject("creator")?.optString("nickname")
                 ?: item.stringOrNull("updateFrequency").orEmpty()
-            CatalogEntry(id, title, subtitle, cover?.replaceFirst("http://", "https://"), kind)
+            val creatorID = item.optLong("userId", item.optJSONObject("creator")?.optLong("userId") ?: 0L)
+            CatalogEntry(id, title, subtitle, cover?.replaceFirst("http://", "https://"), kind,
+                owned = ownerID != null && creatorID == ownerID,
+                likedList = item.optInt("specialType") == 5)
         }.distinctBy(CatalogEntry::id)
 
     fun stream(id: Long): URI {

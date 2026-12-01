@@ -2,7 +2,9 @@ package org.feoearth.coda
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CompatibilityTest {
@@ -48,6 +50,83 @@ class CompatibilityTest {
         assertEquals("Translation", lines.single().translation)
         assertEquals("dai ichi", lines.single().romanization)
         assertEquals(listOf(1100L, 1400L), lines.single().syllables.map(LyricSyllable::time))
+    }
+
+    @Test
+    fun qishuiKeepsLongIdentifiersAndRejectsMismatchedTransferAccounts() {
+        val valid = """{"format":"coda-login","version":1,"accounts":[{"provider":"qishui","id":"qishui:7707574371884632065","userID":"7707574371884632065","credentials":{"userid":"7707574371884632065","sessionid":"fictional-example"}}]}"""
+        assertEquals("7707574371884632065", readQishuiTransfer(valid)["userid"])
+        assertThrows(java.io.IOException::class.java) {
+            readQishuiTransfer(valid.replace("qishui:7707574371884632065", "qishui:8000"))
+        }
+        assertEquals("[1000,2000](1250,500,0)词", Qishui.adaptLyrics("[1000,2000]<250,500,0>词", "").timed)
+    }
+
+    @Test
+    fun bodianKeepsDuplicateTimestampAsTranslation() {
+        val lyrics = Bodian.decodeLyrics("[kuwo:13]\n[00:03.200]<100,0>首<200,0>句\n[00:03.200]Translation")
+        assertEquals("[00:03.200]首句", lyrics.original)
+        assertEquals("[00:03.200]Translation", lyrics.translation)
+        assertEquals("[3200,200](3250,50,0)首(3300,100,0)句", lyrics.timed)
+    }
+
+    @Test
+    fun qqReadsCallbacksAsDataAndLimitsRedirectsToQq() {
+        val answer = "ptuiCB('0','0','https://graph.qq.com/oauth2.0/login_jump','','已扫码','示例');"
+        assertEquals("https://graph.qq.com/oauth2.0/login_jump", QQLogin.parseCallback(answer)[2])
+        assertEquals(emptyList<String>(), QQLogin.parseCallback("alert('0')"))
+        assertEquals(false, QQLogin.qqURL(java.net.URI("https://qq.com.example.org/oauth")))
+        assertEquals(true, QQLogin.qqURL(java.net.URI("https://graph.qq.com/oauth2.0/login_jump")))
+    }
+
+    @Test
+    fun lxUsesUpstreamPreludeAndResolvesThroughMusicUrlEvent() {
+        val prelude = java.io.File("src/main/assets/lx-host.js").readText()
+        val script = """
+            lx.on(lx.EVENT_NAMES.request, command => command.info.musicInfo.songmid === '139774'
+              ? 'https://audio.example.com/sample.mp3' : null)
+            lx.send(lx.EVENT_NAMES.inited, { sources: { wy: {
+              type: 'music', actions: ['musicUrl'], qualitys: ['128k']
+            } } })
+        """.trimIndent()
+        val musicInfo = JSONObject().put("songmid", "139774")
+        assertEquals("https://audio.example.com/sample.mp3",
+            LxRuntime(prelude, script, "wy", musicInfo).resolve()?.toString())
+    }
+
+    @Test
+    fun qishuiMp4RestoresAnAuthorizedAudioSample() {
+        fun number(value: Int) = java.nio.ByteBuffer.allocate(4).putInt(value).array()
+        fun box(type: String, data: ByteArray) = number(data.size + 8) + type.toByteArray() + data
+        val key = ByteArray(16) { it.toByte() }
+        val iv = ByteArray(8) { (32 + it).toByte() }
+        val plaintext = "test audio sample".toByteArray()
+        val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.IvParameterSpec(iv + ByteArray(8)))
+        val encrypted = cipher.doFinal(plaintext)
+        val entry = box("enca", ByteArray(28))
+        val table = box("stbl", box("stsz", number(0) + number(encrypted.size) + number(1)) +
+            box("stsd", number(0) + number(1) + entry) + box("senc", number(0) + number(1) + iv))
+        val file = box("moov", box("trak", box("mdia", box("minf", table)))) + box("mdat", encrypted)
+        val output = java.io.ByteArrayOutputStream()
+        QishuiAudio.decrypt(file, output, key)
+        val restored = output.toByteArray()
+        assertArrayEquals(plaintext, restored.takeLast(plaintext.size).toByteArray())
+        assertEquals(true, String(restored, Charsets.ISO_8859_1).contains("mp4a"))
+        assertThrows(java.io.IOException::class.java) {
+            QishuiAudio.decrypt(file.dropLast(1).toByteArray(), java.io.ByteArrayOutputStream(), key)
+        }
+    }
+
+    @Test
+    fun alternateSourcesOnlyMatchTheSameRecording() {
+        val original = Track("1", "ONE", "甲 / 乙", duration = 181_000)
+        val live = Track("qq:1", "ONE (Live)", "甲 / 乙", duration = 181_000)
+        val differentPerformer = Track("qq:2", "ONE", "甲", duration = 181_000)
+        val same = Track("qq:3", "ＯＮＥ", "乙、甲", duration = 180_000)
+        assertEquals(same, TrackMatch.find(original, listOf(live, differentPerformer, same)))
+        assertNull(TrackMatch.find(original, listOf(same.copy(duration = 120_000))))
     }
 
     private companion object {
