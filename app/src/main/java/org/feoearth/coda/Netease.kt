@@ -106,8 +106,8 @@ internal data class TrackLyrics(
 
 enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
     Netease("网易云音乐", true, true),
-    QQ("QQ 音乐", false, false),
-    Kugou("酷狗音乐", false, false),
+    QQ("QQ 音乐", false, true),
+    Kugou("酷狗音乐", false, true),
     Qishui("汽水音乐", false, true),
     Bodian("波点音乐", true, true),
 }
@@ -130,6 +130,7 @@ data class CatalogEntry(
     val remoteKey: String? = null,
     val owned: Boolean = false,
     val likedList: Boolean = false,
+    val isChart: Boolean = false,
 ) {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
 }
@@ -294,6 +295,7 @@ internal object Netease {
     }
 
     fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
+        .map { it.copy(isChart = true) }
 
     fun collection(entry: CatalogEntry): List<Track> {
         val id = entry.id

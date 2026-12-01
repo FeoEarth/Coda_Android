@@ -12,6 +12,7 @@ import java.util.Base64
 
 internal object QQMusic {
     private const val PLAYER = "https://y.qq.com/portal/player.html"
+    private const val CHART_SIZE = 100
     private val midFormat = Regex("[A-Za-z0-9]{1,32}")
     private val guid = (1_000_000_000L..9_999_999_999L).random().toString()
 
@@ -22,6 +23,76 @@ internal object QQMusic {
             mapOf("format" to "json", "w" to keyword, "n" to "30", "p" to "1", "t" to "0"))
         val songs = response.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
         return tracks(songs)
+    }
+
+    fun charts(): List<CatalogEntry> = chartEntries(get("https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg",
+        mapOf("format" to "json")))
+
+    internal fun chartEntries(response: JSONObject): List<CatalogEntry> {
+        val list = (response.optJSONObject("data") ?: response).optJSONArray("topList")
+            ?: throw IOException("QQ 音乐排行榜列表格式异常")
+        return list.objects().mapNotNull { item ->
+            val id = item.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
+            val title = item.string("topTitle", "title") ?: return@mapNotNull null
+            if (id == 201L || id == 75L || title.contains("MV", ignoreCase = true) ||
+                title.contains("有声") || title.contains("电台")) return@mapNotNull null
+            val subtitle = item.string("subTitle") ?: item.optJSONArray("songList").objects()
+                .mapNotNull { it.string("songname") }.take(3).joinToString(" · ")
+            val cover = item.string("picUrl")?.replaceFirst("http://", "https://")?.let(::parseHttps)
+            CatalogEntry(id, title, subtitle, cover?.toASCIIString(), CatalogKind.Playlists, MusicProvider.QQ, isChart = true)
+        }.distinctBy(CatalogEntry::id)
+    }
+
+    private fun chartSongs(id: Long): List<Track> {
+        val params = JSONObject().put("topid", id).put("offset", 0).put("num", CHART_SIZE)
+        val request = JSONObject().put("comm", JSONObject().put("ct", 24).put("cv", 0).put("format", "json"))
+            .put("req_0", JSONObject().put("module", "musicToplist.ToplistInfoServer").put("method", "GetDetail").put("param", params))
+        val songs = try {
+            val reply = get("https://u.y.qq.com/cgi-bin/musicu.fcg", mapOf("format" to "json", "data" to request.toString()))
+            val block = reply.getJSONObject("req_0")
+            if (block.optInt("code") != 0) throw IOException("QQ 音乐排行榜读取失败")
+            rankedTracks(block.getJSONObject("data"))
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (songs.isNotEmpty()) return songs
+
+        return legacyRankedTracks { offset, pageSize ->
+            get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg", mapOf(
+                "format" to "json", "page" to "detail", "type" to "top", "topid" to id.toString(),
+                "song_begin" to offset.toString(), "song_num" to pageSize.toString(),
+            ))
+        }
+    }
+
+    internal fun legacyRankedTracks(loadPage: (offset: Int, pageSize: Int) -> JSONObject): List<Track> {
+        val result = linkedMapOf<String, Track>()
+        var offset = 0
+        while (offset < CHART_SIZE) {
+            val pageSize = minOf(50, CHART_SIZE - offset)
+            val page = try {
+                loadPage(offset, pageSize)
+            } catch (error: Exception) {
+                if (result.isEmpty()) throw error
+                break
+            }
+            val rows = page.getJSONArray("songlist")
+            val before = result.size
+            tracks(rows).forEach { result.putIfAbsent(it.id, it) }
+            offset += rows.length()
+            val total = page.optInt("total_song_num")
+            val lastPage = if (total > 0) offset >= total else rows.length() < pageSize
+            if (lastPage || result.size == before) break
+        }
+        return result.values.take(CHART_SIZE)
+    }
+
+    internal fun rankedTracks(payload: JSONObject): List<Track> {
+        if (payload.optInt("retCode") != 0) throw IOException("QQ 音乐排行榜读取失败")
+        val songs = tracks(payload.getJSONArray("songInfoList")).distinctBy(Track::providerSongID).associateBy(Track::providerSongID)
+        return payload.getJSONObject("data").getJSONArray("song").objects().mapNotNull { rank ->
+            rank.string("songId")?.let(songs::get)
+        }.distinctBy(Track::id).take(CHART_SIZE)
     }
 
     fun playlists(account: Map<String, String>): List<CatalogEntry> {
@@ -60,6 +131,7 @@ internal object QQMusic {
     }
 
     fun collection(entry: CatalogEntry): List<Track> {
+        if (entry.isChart) return chartSongs(entry.id)
         val session = credentials
         val response = get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg", mapOf(
             "type" to "1", "json" to "1", "utf8" to "1", "onlysong" to "0", "new_format" to "1",
@@ -73,8 +145,8 @@ internal object QQMusic {
     private fun tracks(songs: JSONArray?): List<Track> =
         (0 until (songs?.length() ?: 0)).mapNotNull { index ->
             val row = songs?.optJSONObject(index) ?: return@mapNotNull null
-            val song = row.optJSONObject("track_info") ?: row
-            val mid = song.optString("songmid", song.optString("mid")).takeIf(midFormat::matches) ?: return@mapNotNull null
+            val song = row.optJSONObject("track_info") ?: row.optJSONObject("data") ?: row
+            val mid = song.string("songmid", "mid")?.takeIf(midFormat::matches) ?: return@mapNotNull null
             val singers = song.optJSONArray("singer")
             val artist = (0 until (singers?.length() ?: 0)).mapNotNull {
                 singers?.optJSONObject(it)?.optString("name")?.takeIf(String::isNotBlank)

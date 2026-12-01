@@ -2,7 +2,9 @@
 // Adapted from Coda's KugouMusicAPI.swift and the Beans-Music MIT reference.
 package org.feoearth.coda
 
+import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
@@ -19,6 +21,11 @@ internal object Kugou {
     private const val mobileUA = "Android15-1070-11440-46-0-DiscoveryDRADProtocol-wifi"
     private const val webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
     private val hashFormat = Regex("[A-Fa-f0-9]{32}")
+    private const val chartSize = 100
+    private val chartLink = Regex(
+        """<a\s+title="([^"]+)"[^>]*\bhref="https?://www\.kugou\.com/yy/rank/home/1-(\d+)\.html\?from=rank"[^>]*>(?:\s*<span[^>]*?background-image:url\(([^)]+)\))?""",
+    )
+    private val chartFeatures = Regex("""\bglobal\.features\s*=\s*(?=\[)""")
 
     @Volatile var mid: String = UUID.randomUUID().toString().replace("-", "")
     @Volatile var credentials: Map<String, String> = emptyMap()
@@ -36,6 +43,95 @@ internal object Kugou {
         if (official.isNotEmpty()) return official.distinctBy(Track::id)
         return get("https://songsearch.kugou.com/song_search_v2", query, mapOf("User-Agent" to webUA))
             .optJSONObject("data")?.rows("lists", "list", "info").orEmpty().mapNotNull(::track).distinctBy(Track::id)
+    }
+
+    fun charts(): List<CatalogEntry> {
+        val entries = try {
+            chartEntries(request("/ocean/v6/rank/list", mapOf("plat" to "2", "withsong" to "1", "parentid" to "0"),
+                useStandardProfile = true, account = emptyMap()))
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (entries.isNotEmpty()) return entries
+        val html = getText("https://www.kugou.com/yy/html/rank.html", headers = mapOf("User-Agent" to webUA))
+        return webChartEntries(html).ifEmpty { throw IOException("酷狗排行榜列表读取失败") }
+    }
+
+    internal fun chartEntries(response: JSONObject): List<CatalogEntry> {
+        if (response.optInt("status") != 1) throw IOException("酷狗排行榜列表读取失败")
+        val data = response.optJSONObject("data") ?: response
+        return data.rows("info", "ranklist", "list", "rank").mapNotNull { item ->
+            val id = item.first("rankid", "rank_id", "id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            val title = item.first("rankname", "rank_name", "name", "title") ?: return@mapNotNull null
+            val art = item.first("imgurl", "img_url", "img_9", "album_img_9", "cover")?.replace("{size}", "400")
+            CatalogEntry(id, title, item.first("update_frequency", "updateFrequency").orEmpty(), https(art)?.toASCIIString(),
+                CatalogKind.Playlists, MusicProvider.Kugou, isChart = true)
+        }.distinctBy(CatalogEntry::id)
+    }
+
+    internal fun webChartEntries(html: String): List<CatalogEntry> = chartLink.findAll(html).mapNotNull { link ->
+        val id = link.groupValues[2].toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+        val title = link.groupValues[1].replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").trim()
+        if (title.isEmpty()) return@mapNotNull null
+        CatalogEntry(id, title, "", https(link.groupValues[3])?.toASCIIString(),
+            CatalogKind.Playlists, MusicProvider.Kugou, isChart = true)
+    }.distinctBy(CatalogEntry::id).toList()
+
+    private fun chartSongs(id: Long): List<Track> = rankedTracks(loadPage = { page ->
+        val body = JSONObject().put("rank_id", id).put("rank_cid", 0).put("page", page).put("pagesize", chartSize)
+            .put("show_portrait_mv", 1).put("show_type_total", 1).put("filter_original_remarks", 1)
+            .put("area_code", 1).put("type", 1)
+        request("/openapi/kmr/v2/rank/audio", emptyMap(), body, useStandardProfile = true, account = emptyMap(), kgTid = "369")
+    }, loadWeb = { page ->
+        getText("https://www.kugou.com/yy/rank/home/$page-$id.html", mapOf("from" to "rank"), mapOf("User-Agent" to webUA))
+    })
+
+    private data class ChartPage(val tracks: List<Track>, val total: Int = 0)
+
+    internal fun rankedTracks(loadPage: (Int) -> JSONObject, loadWeb: (Int) -> String): List<Track> {
+        val songs = linkedMapOf<String, Track>()
+        val complete = try {
+            appendChartPages(songs) { page ->
+                val reply = loadPage(page)
+                if (reply.optInt("status") != 1) throw IOException("酷狗排行榜曲目读取失败")
+                val data = reply.getJSONObject("data")
+                ChartPage(data.rows("songlist", "songs", "list", "info").mapNotNull(::track), data.optInt("total"))
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!complete) {
+            try {
+                appendChartPages(songs) { page ->
+                    val html = loadWeb(page)
+                    val marker = chartFeatures.find(html) ?: throw IOException("酷狗网页排行榜格式异常")
+                    val rows = JSONTokener(html.substring(marker.range.last + 1)).nextValue() as? JSONArray
+                    ChartPage(rows.objects().mapNotNull(::track))
+                }
+            } catch (error: Exception) {
+                if (songs.isEmpty()) throw error
+            }
+        }
+        if (songs.isEmpty()) throw IOException("酷狗排行榜曲目读取失败")
+        return songs.values.toList()
+    }
+
+    private fun appendChartPages(songs: MutableMap<String, Track>, load: (Int) -> ChartPage): Boolean {
+        // Both sources can cap pages at about 20 tracks or repeat page one. The web chart may
+        // also start with tracks already read from the API, so track page progress per source.
+        val seen = mutableSetOf<String>()
+        for (page in 1..6) {
+            val result = load(page)
+            val before = seen.size
+            for (track in result.tracks) {
+                seen.add(track.id)
+                songs.putIfAbsent(track.id, track)
+                if (songs.size == chartSize) return true
+            }
+            if (result.total in 1..seen.size) return true
+            if (seen.size == before) break
+        }
+        return false
     }
 
     fun qrKey(): String {
@@ -88,6 +184,7 @@ internal object Kugou {
     }
 
     fun collection(entry: CatalogEntry): List<Track> {
+        if (entry.isChart) return chartSongs(entry.id)
         val tracks = mutableListOf<JSONObject>()
         val account = credentials
         val uid = account["userid"]?.toLongOrNull() ?: throw IOException("请登录酷狗音乐")
@@ -285,19 +382,24 @@ internal object Kugou {
     }
 
     private fun track(item: JSONObject): Track? {
+        val audio = item.optJSONObject("audio_info")
+        val album = item.optJSONObject("album_info")
         val hash = item.first("hash", "Hash", "file_hash", "FileHash", "audio_hash")?.takeIf(hashFormat::matches)
+            ?: audio?.first("hash_128", "hash")?.takeIf(hashFormat::matches)
             ?: return null
         val name = item.first("filename", "FileName").orEmpty().split(" - ", limit = 2)
-        val title = item.first("songname", "song_name", "name", "title") ?: name.last().takeIf(String::isNotBlank)
+        val title = item.first("songname", "song_name", "SongName", "name", "title") ?: name.last().takeIf(String::isNotBlank)
             ?: return null
-        val artist = item.first("singername", "singer_name", "author_name", "artist", "h5_author_name")
+        val artist = item.first("singername", "singer_name", "SingerName", "author_name", "artist", "h5_author_name")
+            ?: item.rows("authors").mapNotNull { it.first("author_name", "name") }.joinToString(" / ").takeIf(String::isNotEmpty)
             ?: name.first().takeIf { name.size == 2 }.orEmpty()
-        val duration = item.first("timelength", "time_length", "duration", "interval")?.toLongOrNull() ?: 0L
+        val duration = item.first("timelength", "time_length", "timeLen", "duration", "interval")?.toLongOrNull() ?: 0L
         val artwork = item.first("pic", "img", "image", "cover", "album_sizable_cover", "sizable_cover")
-            ?.replace("{size}", "300")
+            ?: album?.first("sizable_cover", "cover") ?: item.optJSONObject("trans_param")?.first("union_cover")
         return Track("kugou:${hash.lowercase(Locale.ROOT)}", title, artist,
-            item.first("album_name", "albumname", "album").orEmpty(), https(artwork)?.toASCIIString(),
-            if (duration > 1000) duration else duration * 1000,
+            item.first("album_name", "albumname", "AlbumName", "album") ?: album?.first("album_name").orEmpty(),
+            https(artwork?.replace("{size}", "300"))?.toASCIIString(),
+            audio?.first("duration", "duration_128")?.toLongOrNull() ?: if (duration > 1000) duration else duration * 1000,
             mediaMid = item.first("album_audio_id", "AlbumAudioID", "audio_id", "mixsongid"),
             providerToken = item.first("album_id", "albumid", "AlbumID"),
             providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"))
@@ -305,9 +407,9 @@ internal object Kugou {
 
     private fun request(
         path: String, query: Map<String, String>, body: JSONObject? = null,
-        host: String = "https://gateway.kugou.com", router: String,
+        host: String = "https://gateway.kugou.com", router: String? = null,
         useStandardProfile: Boolean = false, useWebProfile: Boolean = false,
-        account: Map<String, String> = credentials,
+        account: Map<String, String> = credentials, kgTid: String? = null,
     ): JSONObject {
         val bodyText = body?.toString().orEmpty()
         val time = (System.currentTimeMillis() / 1000).toString()
@@ -318,16 +420,23 @@ internal object Kugou {
         } + query
         val salt = if (useWebProfile) webSalt else if (useStandardProfile) standardSalt else androidSalt
         val key = params.toSortedMap().entries.joinToString("") { "${it.key}=${it.value}" }
-        val headers = mapOf("User-Agent" to if (useWebProfile) webUA else mobileUA, "x-router" to router,
+        val headers = mutableMapOf("User-Agent" to if (useWebProfile) webUA else mobileUA,
             "mid" to mid, "dfid" to "-", "clienttime" to time, "kg-rc" to "1", "kg-thash" to "5d816a0", "kg-rec" to "1",
             "kg-rf" to "B9EDA08A64250DEFFBCADDEE00F8F25F")
+        if (router != null) headers["x-router"] = router
+        if (kgTid != null) headers["kg-tid"] = kgTid
         return get(host + path, params + ("signature" to md5("$salt$key$bodyText$salt")), headers, bodyText)
     }
 
     private fun get(
         endpoint: String, query: Map<String, String>, headers: Map<String, String> = emptyMap(), body: String = "",
-    ): JSONObject {
-        val connection = URI("$endpoint?${form(query)}").toURL().openConnection() as HttpURLConnection
+    ): JSONObject = JSONObject(getText(endpoint, query, headers, body))
+
+    private fun getText(
+        endpoint: String, query: Map<String, String> = emptyMap(), headers: Map<String, String> = emptyMap(), body: String = "",
+    ): String {
+        val url = if (query.isEmpty()) endpoint else "$endpoint?${form(query)}"
+        val connection = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 8_000
             connection.readTimeout = 10_000
@@ -342,7 +451,7 @@ internal object Kugou {
             }
             val status = connection.responseCode
             if (status != 200) throw IOException("酷狗音乐请求失败（HTTP $status）")
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            return connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
             connection.disconnect()
         }

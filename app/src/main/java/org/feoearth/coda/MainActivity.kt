@@ -819,7 +819,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         MusicProvider.Netease -> Netease.charts()
                         MusicProvider.Bodian -> Bodian.charts()
                         MusicProvider.Qishui -> Qishui.charts()
-                        MusicProvider.QQ, MusicProvider.Kugou -> emptyList()
+                        MusicProvider.QQ -> QQMusic.charts()
+                        MusicProvider.Kugou -> Kugou.charts()
                     }
                 }
             } catch (cancelled: CancellationException) {

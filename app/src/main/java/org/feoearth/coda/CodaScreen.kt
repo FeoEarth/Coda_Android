@@ -635,7 +635,8 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
             IconButton(onClick = model::closeCollection) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
             }
-            Text(entry.kind.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text(if (entry.isChart) "排行榜" else entry.kind.label,
+                style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
                 Text("删除歌单", color = MaterialTheme.colorScheme.error)
             }

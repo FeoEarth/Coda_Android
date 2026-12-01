@@ -49,7 +49,7 @@ internal object Bodian {
 
     fun charts(): List<CatalogEntry> =
         call("/api/service/home/bangNew").rows("data").flatMap { it.rows("bangList") }
-            .mapNotNull { entry(it, CatalogKind.Playlists, source = 0) }.distinctBy(CatalogEntry::id)
+            .mapNotNull { entry(it, CatalogKind.Playlists, source = 0)?.copy(isChart = true) }.distinctBy(CatalogEntry::id)
 
     fun collection(entry: CatalogEntry): List<Track> {
         val id = entry.id

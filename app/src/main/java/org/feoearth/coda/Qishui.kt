@@ -26,7 +26,7 @@ internal object Qishui {
         Triple(7415959718721494311L, "音乐人歌曲榜", "tos-cn-v-2774c002/o8FQKiQQBxHWa2hzsBNAgYOX6iEHEAibADAbfB"),
     ).map { (id, title, cover) ->
         CatalogEntry(id, title, "", "https://p3-luna.douyinpic.com/img/$cover~tplv-b829550vbb-resize:960:960.png",
-            CatalogKind.Playlists, MusicProvider.Qishui)
+            CatalogKind.Playlists, MusicProvider.Qishui, isChart = true)
     }
 
     @Volatile var credentials: Map<String, String> = emptyMap()
@@ -38,7 +38,7 @@ internal object Qishui {
                 val id = item.text("inner_block_id")?.toLongOrNull() ?: return@mapNotNull null
                 val title = item.text("title") ?: return@mapNotNull null
                 val art = knownCharts.firstOrNull { it.id == id }?.artwork
-                CatalogEntry(id, title, "", art, CatalogKind.Playlists, MusicProvider.Qishui)
+                CatalogEntry(id, title, "", art, CatalogKind.Playlists, MusicProvider.Qishui, isChart = true)
             }
         return (discovered + knownCharts).distinctBy(CatalogEntry::id)
     }
