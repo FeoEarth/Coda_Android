@@ -129,6 +129,26 @@ class CompatibilityTest {
         assertNull(TrackMatch.find(original, listOf(same.copy(duration = 120_000))))
     }
 
+    @Test
+    fun handoffUsesUpstreamQueueReferencesAndRejectsAnotherAccount() {
+        val first = Track("139774", "测试音频", "歌手", duration = 190_000)
+        val second = first.copy(id = "3448545613", title = "第二首")
+        val tracks = listOf(first, second, first)
+        val device = "C65858A0-887D-4D95-BCB3-0E71B997C226"
+        val revision = "64EE58A0-887D-4D95-BCB3-0E71B997C225"
+        val raw = HandoffCodec.offer(tracks, 1, 10100, "all", 12, device, "Android", revision, 6)
+        val queue = HandoffCodec.encodeQueue(tracks, 12)
+        assertEquals(2, queue.getJSONArray("tracks").length())
+        val offer = requireNotNull(HandoffCodec.parseOffer(raw, device, 12))
+        assertEquals(10100L, offer.position)
+        assertEquals(1, HandoffCodec.decodeQueue(queue, offer).currentIndex)
+        assertEquals(tracks, HandoffCodec.decodeQueue(queue, offer).tracks)
+        assertNull(HandoffCodec.parseOffer(raw, device, 13))
+        assertThrows(java.io.IOException::class.java) {
+            HandoffCodec.decodeQueue(queue.put("orderedQueue", org.json.JSONArray("[0,0,0]")), offer)
+        }
+    }
+
     private companion object {
         const val REFERENCE = "FA90B329E9614F79E79598F37DC2EDB487F00D1BC4C9B24CD57E6C318B9073569338432CD7D98D1A3626E997A2C531214C79C30C0AA0F89BAFA9B47720A7DC63B83D00D24CECA2C01F229A64E4D80CBBDF5733349487145214CE210535112FD14131CD238AE23876A0C9FFEE59E2F58620FD04CD2D7877C7F10705777D8978A41A7B7E3852C3745F09274ED8F07EC3A2ADDC322B9AACC5FDD2C4A334AE0CF578"
     }

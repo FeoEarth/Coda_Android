@@ -106,17 +106,27 @@ internal object Bodian {
             collected.mapNotNull { entry(it, CatalogKind.Playlists) }).distinctBy(CatalogEntry::id)
     }
 
-    fun stream(id: String, freeSign: String?): URI {
+    fun stream(id: String, freeSign: String?): URI = stream(id, freeSign, AudioQuality.Standard)
+
+    fun stream(id: String, freeSign: String?, quality: AudioQuality): URI {
         require(numericID.matches(id))
         val allowed = mapOf("musicId" to id, "freeSign" to freeSign.orEmpty().take(4096))
         val account = credentials
         val right = data("play/music/v2/checkRight", allowed, account, signed = true).optInt("status", -1)
         if (right == 3 || right == 7 || right == -1) throw TrackUnavailable()
-        val audio = data("play/music/v2/audioUrl", allowed + mapOf(
-            "devId" to deviceID, "format" to "mp3", "br" to "128kmp3",
-        ), account, signed = true)
-        val uri = audio.text("audioHttpsUrl") ?: audio.text("audioUrl") ?: throw TrackUnavailable()
-        return safeHttps(uri) ?: throw TrackUnavailable()
+        val tiers = when {
+            quality >= AudioQuality.Lossless -> listOf("flac" to "2000kflac", "mp3" to "320kmp3", "mp3" to "128kmp3")
+            quality >= AudioQuality.Extra -> listOf("mp3" to "320kmp3", "mp3" to "128kmp3")
+            else -> listOf("mp3" to "128kmp3")
+        }
+        for ((format, rate) in tiers) {
+            val audio = data("play/music/v2/audioUrl", allowed + mapOf(
+                "devId" to deviceID, "format" to format, "br" to rate,
+            ), account, signed = true)
+            val uri = audio.text("audioHttpsUrl") ?: audio.text("audioUrl") ?: continue
+            safeHttps(uri)?.let { return it }
+        }
+        throw TrackUnavailable()
     }
 
     fun lyrics(id: String): TrackLyrics {

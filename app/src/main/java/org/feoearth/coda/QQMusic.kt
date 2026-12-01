@@ -91,10 +91,19 @@ internal object QQMusic {
                 song.optLong("interval") * 1000L, mediaMid = mediaMid)
         }.distinctBy(Track::id)
 
-    fun stream(mid: String, mediaMid: String?): URI {
+    fun stream(mid: String, mediaMid: String?): URI = stream(mid, mediaMid, AudioQuality.Standard)
+
+    fun stream(mid: String, mediaMid: String?, quality: AudioQuality): URI {
         if (!midFormat.matches(mid)) throw TrackUnavailable()
         val preferred = mediaMid?.takeIf(midFormat::matches) ?: mid
-        val names = listOf("M500$mid$preferred.mp3", "M500$preferred.mp3", "M500$mid$mid.mp3", "M500$mid.mp3").distinct()
+        val tiers = when {
+            quality >= AudioQuality.Lossless -> listOf("F000" to "flac", "M800" to "mp3", "M500" to "mp3")
+            quality >= AudioQuality.Extra -> listOf("M800" to "mp3", "M500" to "mp3")
+            else -> listOf("M500" to "mp3")
+        }
+        val names = tiers.flatMap { (prefix, ext) ->
+            listOf("$prefix$mid$preferred.$ext", "$prefix$preferred.$ext", "$prefix$mid$mid.$ext", "$prefix$mid.$ext")
+        }.distinct()
         val account = credentials
         val uin = account["uin"] ?: "0"
         val key = account["qqmusic_key"].orEmpty()
@@ -163,7 +172,7 @@ internal object QQMusic {
             if (type != "application/octet-stream") return@runCatching false
             val header = ByteArray(4)
             java.io.DataInputStream(connection.inputStream).use { it.readFully(header) }
-            header[0] == 'I'.code.toByte() && header[1] == 'D'.code.toByte() && header[2] == '3'.code.toByte() ||
+            header.contentEquals("fLaC".toByteArray()) || header[0] == 'I'.code.toByte() && header[1] == 'D'.code.toByte() && header[2] == '3'.code.toByte() ||
                 (header[0].toInt() and 255) == 255 && (header[1].toInt() and 224) == 224
         } finally {
             connection.disconnect()

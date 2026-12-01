@@ -117,7 +117,10 @@ internal object Kugou {
             .mapNotNull(::track).distinctBy(Track::id)
     }
 
-    fun stream(hash: String, albumAudio: String?, album: String?): URI {
+    fun stream(hash: String, albumAudio: String?, album: String?): URI =
+        stream(hash, albumAudio, album, AudioQuality.Standard)
+
+    fun stream(hash: String, albumAudio: String?, album: String?, quality: AudioQuality): URI {
         if (!hashFormat.matches(hash)) throw TrackUnavailable()
         val account = credentials
         val concept = account["token"] != null
@@ -135,10 +138,19 @@ internal object Kugou {
             "key" to md5("$file$keySalt$appID$mid$user"),
             "album_audio_id" to (albumAudio?.toLongOrNull() ?: 0).toString(),
         )
-        val mobile = runCatching {
-            request("/v5/url", params, router = "trackercdngz.kugou.com", account = account, useStandardProfile = !concept)
-        }.getOrNull()
-        playable(mobile)?.let { return it }
+        val tiers = when {
+            quality >= AudioQuality.HiRes -> listOf("high", "flac", "320", "128")
+            quality == AudioQuality.Lossless -> listOf("flac", "320", "128")
+            quality >= AudioQuality.Higher -> listOf("320", "128")
+            else -> listOf("128")
+        }
+        for (tier in tiers) {
+            val mobile = runCatching {
+                request("/v5/url", params + ("quality" to tier), router = "trackercdngz.kugou.com",
+                    account = account, useStandardProfile = !concept)
+            }.getOrNull()
+            playable(mobile)?.let { return it }
+        }
         val web = get("https://wwwapi.kugou.com/yy/index.php", mapOf(
             "r" to "play/getdata", "hash" to hash.uppercase(Locale.ROOT), "appid" to "1014", "platid" to "4",
             "mid" to mid, "dfid" to "-", "userid" to user, "token" to account["token"].orEmpty(),

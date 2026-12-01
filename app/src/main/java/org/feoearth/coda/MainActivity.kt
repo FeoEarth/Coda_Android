@@ -87,6 +87,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val vault = AccountVault(app)
     private val offline = OfflineLibrary(app)
     private val lx = LxSource(app)
+    private val handoff = PlaybackSync(app)
+    private var handoffJob: Job? = null
     private val work = WorkManager.getInstance(app)
     private val controllerFuture = MediaController.Builder(
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
@@ -149,6 +151,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var history by mutableStateOf(library.tracks(Library.HISTORY))
         private set
+    var handoffConnected by mutableStateOf(handoff.connected)
+        private set
+    var handoffOffers by mutableStateOf<List<PlaybackOffer>>(emptyList())
+        private set
+    var handoffStatus by mutableStateOf<String?>(null)
+        private set
+    var handoffWorking by mutableStateOf(false)
+        private set
     var alternateStreams by mutableStateOf(library.preferences.getBoolean("alternate-streams", true))
         private set
     var customAvailable by mutableStateOf(lx.available())
@@ -158,6 +168,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var customError by mutableStateOf<String?>(null)
         private set
     var customWorking by mutableStateOf(false)
+        private set
+    var audioQuality by mutableStateOf(AudioQuality.fromWire(library.preferences.getString("audio-quality", null)))
         private set
     var stayAwake by mutableStateOf(library.preferences.getBoolean("stay-awake", false))
         private set
@@ -546,6 +558,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     fun signOut() {
         accountJob?.cancel()
         libraryUpdateJob?.cancel()
+        handoffJob?.cancel()
+        handoffOffers = emptyList()
+        handoffWorking = false
         cloudLibraryUpdating = false
         cloudLibraryStatus = null
         cloudLikedIDs = emptySet()
@@ -898,6 +913,88 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    fun connectHandoff(uri: Uri?) {
+        if (uri == null) return
+        syncOperation {
+            withContext(Dispatchers.IO) { handoff.connect(uri) }
+            handoffConnected = handoff.connected
+            readHandoffOffers()
+        }
+    }
+
+    fun disconnectHandoff() {
+        syncOperation {
+            withContext(Dispatchers.IO) { handoff.disconnect() }
+            handoffConnected = false
+            handoffOffers = emptyList()
+        }
+    }
+
+    fun refreshHandoff() {
+        if (handoffConnected) syncOperation { readHandoffOffers() }
+    }
+
+    private suspend fun readHandoffOffers() {
+        val uid = account?.id ?: return
+        val offers = withContext(Dispatchers.IO) { handoff.offers(uid) }
+        if (account?.id == uid) handoffOffers = offers
+    }
+
+    fun publishHandoff() {
+        val uid = account?.id ?: return
+        val player = controller ?: return
+        val index = player.currentMediaItemIndex
+        val tracks = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).track() }
+        val offset = player.currentPosition.coerceAtLeast(0L)
+        val mode = when (player.repeatMode) {
+            Player.REPEAT_MODE_ALL -> "all"
+            Player.REPEAT_MODE_ONE -> "one"
+            else -> "off"
+        }
+        syncOperation {
+            withContext(Dispatchers.IO) { handoff.publish(uid, tracks, index, offset, mode) }
+            handoffStatus = "已共享当前播放进度"
+            readHandoffOffers()
+        }
+    }
+
+    fun continueHandoff(offer: PlaybackOffer) {
+        if (account?.id != offer.account) return
+        val player = controller ?: return
+        syncOperation {
+            val incoming = withContext(Dispatchers.IO) { handoff.load(offer) }
+            if (account?.id != offer.account || Netease.activeAccountID != offer.account) return@syncOperation
+            player.setMediaItems(incoming.tracks.map(Track::mediaItem), incoming.currentIndex, offer.position)
+            player.repeatMode = when (offer.repeat) {
+                "all" -> Player.REPEAT_MODE_ALL
+                "one" -> Player.REPEAT_MODE_ONE
+                else -> Player.REPEAT_MODE_OFF
+            }
+            // A shared shuffled queue already carries its order.
+            player.shuffleModeEnabled = false
+            player.prepare()
+            player.play()
+            handoffStatus = "正在接续 ${offer.track.title}"
+        }
+    }
+
+    private fun syncOperation(operation: suspend () -> Unit) {
+        if (handoffWorking) return
+        handoffStatus = null
+        handoffWorking = true
+        handoffJob = viewModelScope.launch {
+            try {
+                operation()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                handoffStatus = error.localizedMessage ?: "同步操作失败"
+            } finally {
+                if (isActive) handoffWorking = false
+            }
+        }
+    }
+
     fun changeAlternateStreams(enabled: Boolean) {
         alternateStreams = enabled
         library.preferences.edit().putBoolean("alternate-streams", enabled).apply()
@@ -942,6 +1039,20 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         customAvailable = false
         customEnabled = false
         customError = null
+    }
+
+    fun changeAudioQuality(quality: AudioQuality) {
+        if (audioQuality == quality) return
+        audioQuality = quality
+        library.preferences.edit().putString("audio-quality", quality.wire).apply()
+        val player = controller ?: return
+        if (player.currentMediaItem?.track()?.localUri != null || player.mediaItemCount == 0) return
+        val resume = player.playWhenReady
+        val position = player.currentPosition.coerceAtLeast(0)
+        player.stop()
+        player.seekTo(position)
+        player.prepare()
+        if (resume) player.play()
     }
 
     fun changeStayAwake(enabled: Boolean) {

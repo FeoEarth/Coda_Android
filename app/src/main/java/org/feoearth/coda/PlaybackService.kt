@@ -127,28 +127,30 @@ class PlaybackService : MediaLibraryService() {
         val qishuiAudio = QishuiAudioCache(cacheDir)
         val http = OkHttpDataSource.Factory(LxSource.mediaHttpClient).setUserAgent("Coda Android")
         val source = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, http)) { request ->
+            val quality = AudioQuality.fromWire(library.preferences.getString("audio-quality", null))
             try {
                 when (request.uri.scheme) {
                     NETEASE_SCHEME -> {
                         val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
                         val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it, id) }
                         if (local != null) request.withUri(Uri.fromFile(local))
-                        else request.withUri(Uri.parse(Netease.stream(id).toASCIIString()))
+                        else request.withUri(Uri.parse(Netease.stream(id, quality).toASCIIString()))
                             .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
                     }
                     QQ_SCHEME -> {
                         val mid = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                        request.withUri(Uri.parse(QQMusic.stream(mid, request.uri.getQueryParameter("mediaMid")).toASCIIString()))
+                        request.withUri(Uri.parse(QQMusic.stream(mid, request.uri.getQueryParameter("mediaMid"), quality).toASCIIString()))
                             .withAdditionalHeaders(mapOf("Referer" to "https://y.qq.com/"))
                     }
                     BODIAN_SCHEME -> {
                         val id = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                        request.withUri(Uri.parse(Bodian.stream(id, request.uri.getQueryParameter("freeSign")).toASCIIString()))
+                        request.withUri(Uri.parse(Bodian.stream(id, request.uri.getQueryParameter("freeSign"), quality).toASCIIString()))
                             .withAdditionalHeaders(mapOf("Referer" to "https://bodian-oia.kuwo.cn/"))
                     }
                     KUGOU_SCHEME -> {
                         val hash = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                        val target = Kugou.stream(hash, request.uri.getQueryParameter("albumAudio"), request.uri.getQueryParameter("album"))
+                        val target = Kugou.stream(hash, request.uri.getQueryParameter("albumAudio"),
+                            request.uri.getQueryParameter("album"), quality)
                         request.withUri(Uri.parse(target.toASCIIString())).withAdditionalHeaders(mapOf("Referer" to "https://www.kugou.com/"))
                     }
                     QISHUI_SCHEME -> {

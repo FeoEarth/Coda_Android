@@ -276,6 +276,11 @@ fun CodaScreen(model: CodaModel) {
 @Composable
 private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
     var sources by remember { mutableStateOf(false) }
+    var sync by remember { mutableStateOf(false) }
+    if (sync) {
+        HandoffSettings(model) { sync = false }
+        return
+    }
     if (sources) {
         SourceSettings(model) { sources = false }
         return
@@ -293,6 +298,21 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
         title = { Text("播放设置") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                var qualityMenu by remember { mutableStateOf(false) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("播放音质偏好", Modifier.weight(1f))
+                    Box {
+                        TextButton(onClick = { qualityMenu = true }) { Text(model.audioQuality.label) }
+                        DropdownMenu(expanded = qualityMenu, onDismissRequest = { qualityMenu = false }) {
+                            AudioQuality.entries.forEach { quality ->
+                                DropdownMenuItem(text = { Text(quality.label) }, onClick = {
+                                    qualityMenu = false
+                                    model.changeAudioQuality(quality)
+                                })
+                            }
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("播放页常亮", Modifier.weight(1f))
                     Switch(checked = model.stayAwake, onCheckedChange = model::changeStayAwake)
@@ -305,7 +325,10 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
                     Text("官方音源失败时尝试其他平台", Modifier.weight(1f))
                     Switch(model.alternateStreams, onCheckedChange = model::changeAlternateStreams)
                 }
-                TextButton(onClick = { sources = true }) { Text("自定义音源") }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(onClick = { sources = true }) { Text("自定义音源") }
+                    TextButton(onClick = { sync = true }) { Text("跨设备接续") }
+                }
                 HorizontalDivider()
                 Text(if (remaining > 0L) "定时停止 · ${timeText(remaining)}" else "定时停止",
                     style = MaterialTheme.typography.titleSmall)
@@ -315,6 +338,48 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
                     }
                     if (remaining > 0L) TextButton(onClick = { model.setSleepTimer(0) }) { Text("取消定时") }
                 }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
+    )
+}
+
+@Composable
+private fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
+    val select = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::connectHandoff)
+    LaunchedEffect(model.handoffConnected, model.account?.id) { model.refreshHandoff() }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("跨设备接续") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("选择其他设备也能访问的 Coda 同步文件夹，使用同一网易云账号接续播放。")
+                if (!model.handoffConnected) {
+                    OutlinedButton(onClick = { select.launch(null) }, enabled = !model.handoffWorking) { Text("选择同步文件夹") }
+                } else {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = model::publishHandoff,
+                            enabled = !model.handoffWorking && model.account != null && model.current != null) {
+                            Text("共享进度")
+                        }
+                        TextButton(onClick = model::refreshHandoff,
+                            enabled = !model.handoffWorking && model.account != null) { Text("刷新") }
+                        TextButton(onClick = model::disconnectHandoff, enabled = !model.handoffWorking) { Text("断开") }
+                    }
+                    if (model.account == null) Text("请先登录网易云音乐")
+                    LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                        itemsIndexed(model.handoffOffers, key = { _, offer -> offer.deviceID }) { _, offer ->
+                            Column(Modifier.fillMaxWidth().clickable(enabled = !model.handoffWorking) {
+                                model.continueHandoff(offer)
+                            }.padding(vertical = 8.dp)) {
+                                Text(offer.track.title, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Text("${offer.device} · ${timeText(offer.position)}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+                if (model.handoffWorking) CircularProgressIndicator(Modifier.size(26.dp))
+                model.handoffStatus?.let { Text(it) }
             }
         },
         confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },

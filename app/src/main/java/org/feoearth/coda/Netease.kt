@@ -251,9 +251,24 @@ internal object Netease {
                 likedList = item.optInt("specialType") == 5)
         }.distinctBy(CatalogEntry::id)
 
-    fun stream(id: Long): URI {
+    fun stream(id: Long): URI = stream(id, AudioQuality.Standard)
+
+    fun stream(id: Long, quality: AudioQuality): URI {
+        for (tier in quality.tiers()) {
+            try {
+                return requestStream(id, tier)
+            } catch (error: TrackUnavailable) {
+                if (tier == AudioQuality.Standard) throw error
+            }
+        }
+        throw TrackUnavailable()
+    }
+
+    private fun requestStream(id: Long, quality: AudioQuality): URI {
         val path = "/song/enhance/player/url/v1"
-        val payload = JSONObject().put("ids", "[$id]").put("level", "standard").put("encodeType", "mp3")
+        val payload = JSONObject().put("ids", "[$id]").put("level", quality.wire)
+            .put("encodeType", if (quality >= AudioQuality.Lossless) "flac" else "mp3")
+        if (quality == AudioQuality.Spatial) payload.put("immerseType", "c51")
         val cookies = session
         val response = try {
             request(path, payload, cookies, profile = IOS)
