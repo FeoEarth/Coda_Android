@@ -172,6 +172,57 @@ internal object Netease {
         return entries(response.optJSONArray("playlist"), CatalogKind.Playlists, ownerID = id)
     }
 
+    internal fun subscriptions(kind: CatalogKind, cookies: Map<String, String>): List<CatalogEntry> {
+        val resource = subscriptionResource(kind)
+        return fetchSubscriptionPages(kind) { offset, limit ->
+            request("/$resource/sublist", JSONObject().put("limit", limit).put("offset", offset)
+                .put("total", true), cookies)
+        }
+    }
+
+    internal fun setSubscription(entry: CatalogEntry, saved: Boolean, cookies: Map<String, String>) {
+        require(entry.id > 0 && entry.provider == MusicProvider.Netease && !cookies["MUSIC_U"].isNullOrBlank())
+        val resource = subscriptionResource(entry.kind)
+        val path = "/$resource/${if (saved) "sub" else "unsub"}"
+        if (entry.kind == CatalogKind.Artists) {
+            // The follow API takes a plain web form and rejects desktop EAPI.
+            val form = mapOf("artistId" to entry.id.toString(), "artistIds" to "[${entry.id}]")
+            postWebForm("/api$path", form, cookies + ("os" to "web"),
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
+        } else {
+            val code = request(path, JSONObject().put("id", entry.id), cookies).optInt("code", -1)
+            if (code != 200) throw NeteaseServiceError(code)
+        }
+    }
+
+    private fun subscriptionResource(kind: CatalogKind): String = when (kind) {
+        CatalogKind.Albums -> "album"
+        CatalogKind.Artists -> "artist"
+        else -> error("Unsupported NetEase subscription kind: $kind")
+    }
+
+    internal fun fetchSubscriptionPages(
+        kind: CatalogKind, fetch: (offset: Int, limit: Int) -> JSONObject,
+    ): List<CatalogEntry> {
+        val limit = 100
+        val collected = linkedMapOf<Long, CatalogEntry>()
+        var offset = 0
+        while (true) {
+            val response = fetch(offset, limit)
+            val items = response.optJSONArray("data") ?: throw IOException("网易云收藏列表响应缺少数据")
+            val previousSize = collected.size
+            entries(items, kind).forEach { collected.putIfAbsent(it.id, it) }
+            offset += items.length()
+            val more = when {
+                response.has("hasMore") && !response.isNull("hasMore") -> response.optBoolean("hasMore")
+                response.has("count") -> offset < response.optInt("count")
+                else -> items.length() >= limit
+            }
+            if (!more) return collected.values.toList()
+            if (collected.size == previousSize) throw IOException("网易云收藏列表分页没有返回新条目")
+        }
+    }
+
     fun likedTrackIDs(uid: Long, cookies: Map<String, String>): Set<Long> {
         val items = request("/song/like/get", JSONObject().put("uid", uid), cookies).optJSONArray("ids")
             ?: return emptySet()
@@ -238,19 +289,26 @@ internal object Netease {
         val csrf = cookies["__csrf"].orEmpty()
         payload.put("csrf_token", csrf)
         val extra = if (csrf.isEmpty()) "" else "?csrf_token=${URLEncoder.encode(csrf, "UTF-8")}"
-        val connection = URI("https://music.163.com/weapi$path$extra").toURL().openConnection() as HttpURLConnection
+        return postWebForm("/weapi$path$extra", NeteaseCrypto.weapi(payload.toString()),
+            mapOf("os" to "pc", "appver" to "3.1.17") + cookies)
+    }
+
+    private fun postWebForm(
+        path: String, form: Map<String, String>, cookies: Map<String, String>,
+        userAgent: String = "Mozilla/5.0",
+    ): JSONObject {
+        val connection = URI("https://music.163.com$path").toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 8_000
             connection.readTimeout = 10_000
             connection.instanceFollowRedirects = false
             connection.doOutput = true
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            connection.setRequestProperty("User-Agent", userAgent)
             connection.setRequestProperty("Referer", "https://music.163.com/")
             connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            val header = mapOf("os" to "pc", "appver" to "3.1.17") + cookies
-            connection.setRequestProperty("Cookie", header.entries.joinToString("; ") { "${it.key}=${it.value}" })
-            val body = NeteaseCrypto.weapi(payload.toString()).entries.joinToString("&") {
+            connection.setRequestProperty("Cookie", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            val body = form.entries.joinToString("&") {
                 "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}"
             }
             connection.outputStream.use { it.write(body.toByteArray()) }
@@ -341,8 +399,12 @@ internal object Netease {
             val item = items?.optJSONObject(index) ?: return@mapNotNull null
             val id = item.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
             val title = item.stringOrNull("name") ?: return@mapNotNull null
-            val cover = item.stringOrNull("coverImgUrl") ?: item.stringOrNull("picUrl") ?: item.stringOrNull("img1v1Url")
-            val subtitle = item.optJSONObject("artist")?.optString("name")
+            val cover = item.stringOrNull("coverImgUrl") ?: item.stringOrNull("picUrl") ?: item.stringOrNull("cover") ?: item.stringOrNull("avatar") ?: item.stringOrNull("img1v1Url")
+            val artists = item.optJSONArray("artists")
+            val subtitle = item.optJSONObject("artist")?.stringOrNull("name")
+                ?: (0 until (artists?.length() ?: 0)).mapNotNull {
+                    artists?.optJSONObject(it)?.stringOrNull("name")
+                }.joinToString(" / ").takeIf(String::isNotBlank)
                 ?: item.optJSONObject("creator")?.optString("nickname")
                 ?: item.stringOrNull("updateFrequency").orEmpty()
             val creatorID = item.optLong("userId", item.optJSONObject("creator")?.optLong("userId") ?: 0L)

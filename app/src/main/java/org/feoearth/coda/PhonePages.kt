@@ -43,7 +43,13 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), Daily("每日推荐"), Radio("私人漫游"),
-    Favorites("我喜欢的音乐"), History("最近播放"), Files("本地音乐"), Downloads("下载管理")
+    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), Files("本地音乐"), Downloads("下载管理");
+
+    val subscriptionKind: CatalogKind? get() = when (this) {
+        SavedAlbums -> CatalogKind.Albums
+        FollowedArtists -> CatalogKind.Artists
+        else -> null
+    }
 }
 
 @Composable
@@ -53,6 +59,10 @@ internal fun PhonePages(
     onSubmit: () -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
 ) {
     val provider = model.selectedProvider
+    val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease }
+    LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
+        if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
     val trending = remember(model.charts) {
         model.charts.firstOrNull { it.title.contains("热歌") || it.title.contains("TOP500", ignoreCase = true) }
@@ -74,6 +84,11 @@ internal fun PhonePages(
                     val title = page?.title ?: if (tab == PhoneTab.Explore && query.isNotBlank()) "搜索：${query.trim()}" else tab.title
                     PageTitle(title, root = page == null) {
                         when {
+                            subscriptionKind != null && model.account != null ->
+                                IconButton(onClick = { model.loadSubscriptions(subscriptionKind, refresh = true) },
+                                    enabled = !model.subscriptionContent(subscriptionKind).loading) {
+                                    Icon(Icons.Default.Refresh, "刷新收藏")
+                                }
                             page == PhonePage.Files -> IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) {
                                 Icon(Icons.Default.Add, "导入音频")
                             }
@@ -85,6 +100,22 @@ internal fun PhonePages(
                     }
                 }
                 when {
+                    subscriptionKind != null -> {
+                        val savedItems = model.subscriptionContent(subscriptionKind)
+                        if (model.account == null) {
+                            item { TextButton(onClick = onAccount) { Text("登录网易云音乐后查看") } }
+                        } else {
+                            if (savedItems.entries.isNotEmpty() && savedItems.error != null) {
+                                item { FeedStatus(false, true, "") { model.loadSubscriptions(subscriptionKind, refresh = true) } }
+                            }
+                            catalogRows(savedItems.entries, onCollection) {
+                                val empty = if (subscriptionKind == CatalogKind.Albums) "暂无收藏的专辑" else "暂无关注的歌手"
+                                FeedStatus(savedItems.loading, savedItems.error != null, empty) {
+                                    model.loadSubscriptions(subscriptionKind, refresh = true)
+                                }
+                            }
+                        }
+                    }
                     page == PhonePage.Charts -> catalogRows(model.charts, onCollection) {
                         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                     }
@@ -240,8 +271,16 @@ private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Uni
         }
         SectionTitle("资料库")
     }
-    val pages = listOf(PhonePage.Favorites to Icons.Default.Favorite, PhonePage.History to Icons.AutoMirrored.Filled.List,
-        PhonePage.Files to Icons.Default.Phone, PhonePage.Downloads to Icons.Default.KeyboardArrowDown)
+    val pages = buildList {
+        add(PhonePage.Favorites to Icons.Default.Favorite)
+        if (provider == MusicProvider.Netease) {
+            add(PhonePage.SavedAlbums to Icons.Default.FavoriteBorder)
+            add(PhonePage.FollowedArtists to Icons.Default.Person)
+        }
+        add(PhonePage.History to Icons.AutoMirrored.Filled.List)
+        add(PhonePage.Files to Icons.Default.Phone)
+        add(PhonePage.Downloads to Icons.Default.KeyboardArrowDown)
+    }
     itemsIndexed(pages) { _, (page, icon) ->
         Row(Modifier.fillMaxWidth().clickable { open(page) }.padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, null, Modifier.size(23.dp), tint = MaterialTheme.colorScheme.primary)

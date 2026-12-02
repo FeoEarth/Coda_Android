@@ -213,7 +213,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                         } else destination.tab.title
                         pageStates.SaveableStateProvider(requireNotNull(destination.collectionStateKey)) {
                             CollectionScreen(model, entry, semanticVisibility.fillMaxSize(), bottom, origin, back,
-                                onDeleted = { navigation = navigation.remove(it) })
+                                onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) })
                         }
                     } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
                         .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
@@ -517,8 +517,14 @@ private fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
 @Composable
 private fun CollectionScreen(
     model: CodaModel, entry: CatalogEntry, modifier: Modifier, bottom: androidx.compose.ui.unit.Dp,
-    origin: String, back: () -> Unit, onDeleted: (CatalogEntry) -> Unit,
+    origin: String, back: () -> Unit, onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit,
 ) {
+    val subscriptionKind = entry.kind.takeIf {
+        entry.provider == MusicProvider.Netease && (it == CatalogKind.Albums || it == CatalogKind.Artists)
+    }
+    LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
+        if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
+    }
     val content = model.collectionContent(entry)
     var confirmDelete by remember(entry) { mutableStateOf(false) }
     var batchDownload by remember(entry) { mutableStateOf(false) }
@@ -562,6 +568,25 @@ private fun CollectionScreen(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         BackLabel(origin, back)
                         Spacer(Modifier.weight(1f))
+                        if (subscriptionKind != null) {
+                            val savedItems = model.subscriptionContent(subscriptionKind)
+                            val saved = savedItems.entries.any { it.id == entry.id }
+                            val action = if (subscriptionKind == CatalogKind.Albums) "收藏专辑" else "关注歌手"
+                            val label = when {
+                                model.account == null -> "登录后$action"
+                                savedItems.loading -> "正在查询…"
+                                savedItems.error != null -> "重试查询"
+                                saved -> "取消$action"
+                                else -> action
+                            }
+                            TextButton(enabled = !savedItems.loading && !model.cloudLibraryUpdating, onClick = {
+                                when {
+                                    model.account == null -> onAccount()
+                                    savedItems.error != null -> model.loadSubscriptions(subscriptionKind, refresh = true)
+                                    else -> model.toggleSubscription(entry)
+                                }
+                            }) { Text(label) }
+                        }
                         if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
                             Text("删除歌单")
                         }

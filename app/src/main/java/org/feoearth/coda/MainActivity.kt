@@ -106,6 +106,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var chartJob: Job? = null
     private var discoveryJob: Job? = null
     private var libraryUpdateJob: Job? = null
+    private val subscriptionJobs = mutableMapOf<CatalogKind, Job>()
+    private val subscriptions = mutableStateMapOf<CatalogKind, DiscoveryState>()
+    private var subscriptionSession: Pair<Long, Map<String, String>>? = null
+    internal var subscriptionSessionVersion by mutableIntStateOf(0)
+        private set
     private var chartProvider: MusicProvider? = null
     private var previewJob: Job? = null
     private var previewEntry: CatalogEntry? = null
@@ -535,6 +540,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     }
                     else {
                         account = null
+                        resetSubscriptions(null)
                         cloudPlaylists = emptyList()
                         Netease.activeAccountID = null
                         refreshDownloadSnapshot()
@@ -594,6 +600,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private suspend fun activateProfile(profile: NeteaseAccount) {
+        val scope = profile.id to Netease.session
+        if (subscriptionSession != scope) resetSubscriptions(scope)
         account = profile
         Netease.activeAccountID = profile.id
         refreshDownloadSnapshot()
@@ -646,6 +654,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 Netease.session = emptyMap()
                 Netease.activeAccountID = null
                 account = null
+                resetSubscriptions(null)
                 refreshDownloadSnapshot()
                 cloudPlaylists = emptyList()
                 accountStatus = null
@@ -760,6 +769,59 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             } catch (error: Exception) {
                 discovery = DiscoveryState(error = error.localizedMessage ?: "推荐加载失败")
             }
+        }
+    }
+
+    internal fun subscriptionContent(kind: CatalogKind): DiscoveryState =
+        subscriptions[kind] ?: DiscoveryState(loading = account != null)
+
+    private fun resetSubscriptions(session: Pair<Long, Map<String, String>>?) {
+        subscriptionJobs.values.forEach { it.cancel() }
+        subscriptionJobs.clear()
+        subscriptions.clear()
+        subscriptionSession = session
+        subscriptionSessionVersion += 1
+    }
+
+    internal fun loadSubscriptions(kind: CatalogKind, refresh: Boolean = false) {
+        val scope = subscriptionSession ?: return
+        val current = subscriptions[kind]
+        if (current != null && (current.loading || (!refresh && current.error == null))) return
+        val cached = current?.entries.orEmpty()
+        subscriptions[kind] = DiscoveryState(entries = cached, loading = true)
+        subscriptionJobs[kind] = viewModelScope.launch {
+            try {
+                val entries = withContext(Dispatchers.IO) { Netease.subscriptions(kind, scope.second) }
+                if (subscriptionSession == scope) subscriptions[kind] = DiscoveryState(entries = entries)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (subscriptionSession == scope) {
+                    subscriptions[kind] = DiscoveryState(entries = cached, error = "网易云收藏列表加载失败")
+                }
+            }
+        }
+    }
+
+    internal fun toggleSubscription(entry: CatalogEntry) {
+        if (account == null || cloudLibraryUpdating || entry.provider != MusicProvider.Netease) return
+        val current = subscriptions[entry.kind]?.takeIf { !it.loading && it.error == null } ?: return
+        val saved = current.entries.none { it.id == entry.id }
+        val success = when (entry.kind) {
+            CatalogKind.Albums -> if (saved) "已收藏专辑" else "已取消收藏专辑"
+            CatalogKind.Artists -> if (saved) "已关注歌手" else "已取消关注歌手"
+            else -> return
+        }
+        updateCloudLibrary(success) { _, cookies ->
+            Netease.setSubscription(entry, saved, cookies)
+            val apply: () -> Unit = {
+                // A concurrent refresh could contain an older server snapshot.
+                subscriptionJobs.remove(entry.kind)?.cancel()
+                val entries = subscriptions[entry.kind]?.entries ?: current.entries
+                val remaining = entries.filterNot { it.id == entry.id }
+                subscriptions[entry.kind] = DiscoveryState(entries = if (saved) listOf(entry) + remaining else remaining)
+            }
+            apply
         }
     }
 
