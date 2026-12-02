@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -43,7 +44,8 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), Daily("每日推荐"), Radio("私人漫游"),
-    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), Files("本地音乐"), Downloads("下载管理");
+    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), Cloud("音乐云盘"),
+    Files("本地音乐"), Downloads("下载管理");
 
     val subscriptionKind: CatalogKind? get() = when (this) {
         SavedAlbums -> CatalogKind.Albums
@@ -64,6 +66,26 @@ internal fun PhonePages(
         if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
+    val upload = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::uploadMusicCloud)
+    val context = LocalContext.current
+    var pendingDeletion by remember(model.subscriptionSessionVersion, page) { mutableStateOf<CloudSong?>(null) }
+    LaunchedEffect(page, model.subscriptionSessionVersion) {
+        if (page == PhonePage.Cloud && provider == MusicProvider.Netease) model.loadMusicCloud()
+    }
+    if (page == PhonePage.Cloud) pendingDeletion?.let { song ->
+        AlertDialog(
+            onDismissRequest = { pendingDeletion = null },
+            title = { Text("从云盘删除歌曲？") },
+            text = { Text("「${song.track.title}」将从网易云盘删除。此操作无法撤销。") },
+            dismissButton = { TextButton(onClick = { pendingDeletion = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(enabled = !model.cloudLibraryUpdating, onClick = {
+                    pendingDeletion = null
+                    model.deleteMusicCloudSong(song)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+        )
+    }
     val trending = remember(model.charts) {
         model.charts.firstOrNull { it.title.contains("热歌") || it.title.contains("TOP500", ignoreCase = true) }
             ?: model.charts.firstOrNull()
@@ -89,6 +111,12 @@ internal fun PhonePages(
                                     enabled = !model.subscriptionContent(subscriptionKind).loading) {
                                     Icon(Icons.Default.Refresh, "刷新收藏")
                                 }
+                            page == PhonePage.Cloud && model.account != null -> Row {
+                                IconButton(onClick = { model.loadMusicCloud(refresh = true) },
+                                    enabled = !model.musicCloud.loading) { Icon(Icons.Default.Refresh, "刷新云盘") }
+                                IconButton(onClick = { upload.launch(arrayOf("audio/*")) },
+                                    enabled = !model.cloudLibraryUpdating) { Icon(Icons.Default.Add, "上传到云盘") }
+                            }
                             page == PhonePage.Files -> IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) {
                                 Icon(Icons.Default.Add, "导入音频")
                             }
@@ -112,6 +140,36 @@ internal fun PhonePages(
                                 val empty = if (subscriptionKind == CatalogKind.Albums) "暂无收藏的专辑" else "暂无关注的歌手"
                                 FeedStatus(savedItems.loading, savedItems.error != null, empty) {
                                     model.loadSubscriptions(subscriptionKind, refresh = true)
+                                }
+                            }
+                        }
+                    }
+                    page == PhonePage.Cloud -> {
+                        val cloud = model.musicCloud
+                        val snapshot = cloud.snapshot
+                        when {
+                            model.account == null -> item { TextButton(onClick = onAccount) { Text("登录网易云音乐后查看") } }
+                            else -> {
+                                if (snapshot?.size != null && snapshot.capacity != null) item {
+                                    val used = android.text.format.Formatter.formatShortFileSize(context, snapshot.size)
+                                    val total = android.text.format.Formatter.formatShortFileSize(context, snapshot.capacity)
+                                    MutedText("已用 $used / $total")
+                                }
+                                if (model.cloudLibraryUpdating) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                                val songs = snapshot?.songs.orEmpty()
+                                if (cloud.loading || cloud.error || songs.isEmpty()) item {
+                                    FeedStatus(cloud.loading, cloud.error, if (songs.isEmpty()) "云盘暂无歌曲" else "") {
+                                        model.loadMusicCloud(refresh = true)
+                                    }
+                                }
+                                if (songs.isNotEmpty()) {
+                                    val tracks = songs.map(CloudSong::track)
+                                    item { TextButton(onClick = { model.play(tracks, 0) }) { Text("播放全部") } }
+                                    itemsIndexed(songs, key = { _, song -> song.cloudId }) { index, song ->
+                                        TrackRow(song.track, model, play = { model.play(tracks, index) },
+                                            remove = if (model.cloudLibraryUpdating) null else ({ pendingDeletion = song }),
+                                            removeLabel = "从云盘删除")
+                                    }
                                 }
                             }
                         }
@@ -276,6 +334,7 @@ private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Uni
         if (provider == MusicProvider.Netease) {
             add(PhonePage.SavedAlbums to Icons.Default.FavoriteBorder)
             add(PhonePage.FollowedArtists to Icons.Default.Person)
+            add(PhonePage.Cloud to Icons.Default.KeyboardArrowUp)
         }
         add(PhonePage.History to Icons.AutoMirrored.Filled.List)
         add(PhonePage.Files to Icons.Default.Phone)

@@ -285,17 +285,19 @@ internal object Netease {
         request("/resource/comments/delete", JSONObject().put("threadId", "R_SO_4_$track").put("commentId", comment), cookies)
     }
 
-    private fun webRequest(path: String, payload: JSONObject, cookies: Map<String, String> = session): JSONObject {
+    internal fun webRequest(
+        path: String, payload: JSONObject, cookies: Map<String, String> = session, allowEmpty: Boolean = false,
+    ): JSONObject {
         val csrf = cookies["__csrf"].orEmpty()
         payload.put("csrf_token", csrf)
         val extra = if (csrf.isEmpty()) "" else "?csrf_token=${URLEncoder.encode(csrf, "UTF-8")}"
         return postWebForm("/weapi$path$extra", NeteaseCrypto.weapi(payload.toString()),
-            mapOf("os" to "pc", "appver" to "3.1.17") + cookies)
+            mapOf("os" to "pc", "appver" to "3.1.17") + cookies, allowEmpty = allowEmpty)
     }
 
     private fun postWebForm(
         path: String, form: Map<String, String>, cookies: Map<String, String>,
-        userAgent: String = "Mozilla/5.0",
+        userAgent: String = "Mozilla/5.0", allowEmpty: Boolean = false,
     ): JSONObject {
         val connection = URI("https://music.163.com$path").toURL().openConnection() as HttpURLConnection
         try {
@@ -314,7 +316,9 @@ internal object Netease {
             connection.outputStream.use { it.write(body.toByteArray()) }
             val status = connection.responseCode
             if (status !in 200..299) throw IOException("网易云音乐请求失败（HTTP $status）")
-            val data = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (allowEmpty && response.isBlank()) return JSONObject()
+            val data = JSONObject(response)
             val code = data.optInt("code", -1)
             if (code != 200) throw NeteaseServiceError(code)
             return data
@@ -484,7 +488,7 @@ internal object Netease {
         )
     }
 
-    private fun request(
+    internal fun request(
         path: String,
         payload: JSONObject,
         cookies: Map<String, String> = session,

@@ -75,6 +75,12 @@ data class DiscoveryState(
     val loading: Boolean = false, val error: String? = null,
 )
 
+internal data class MusicCloudState(
+    val snapshot: NeteaseCloudSnapshot? = null,
+    val loading: Boolean = false,
+    val error: Boolean = false,
+)
+
 data class ProviderAccountState(
     val nickname: String? = null, val playlists: List<CatalogEntry> = emptyList(), val qr: String? = null,
     val qrImage: ByteArray? = null,
@@ -108,6 +114,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var libraryUpdateJob: Job? = null
     private val subscriptionJobs = mutableMapOf<CatalogKind, Job>()
     private val subscriptions = mutableStateMapOf<CatalogKind, DiscoveryState>()
+    private var musicCloudJob: Job? = null
+    internal var musicCloud by mutableStateOf(MusicCloudState())
+        private set
     private var subscriptionSession: Pair<Long, Map<String, String>>? = null
     internal var subscriptionSessionVersion by mutableIntStateOf(0)
         private set
@@ -787,8 +796,74 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         subscriptionJobs.values.forEach { it.cancel() }
         subscriptionJobs.clear()
         subscriptions.clear()
+        musicCloudJob?.cancel()
+        musicCloudJob = null
+        musicCloud = MusicCloudState()
         subscriptionSession = session
         subscriptionSessionVersion += 1
+    }
+
+    internal fun loadMusicCloud(refresh: Boolean = false) {
+        val scope = subscriptionSession ?: return
+        if (!refresh && (musicCloud.loading || musicCloud.snapshot != null && !musicCloud.error)) return
+        musicCloudJob?.cancel()
+        musicCloud = musicCloud.copy(loading = true, error = false)
+        musicCloudJob = viewModelScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) { NeteaseCloud.list(scope.first, scope.second) }
+                if (subscriptionSession == scope) musicCloud = MusicCloudState(snapshot)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (subscriptionSession == scope) musicCloud = musicCloud.copy(loading = false, error = true)
+            } finally {
+                if (isActive && subscriptionSession == scope && musicCloud.loading) {
+                    musicCloud = musicCloud.copy(loading = false)
+                }
+            }
+        }
+    }
+
+    internal fun deleteMusicCloudSong(song: CloudSong) {
+        if (musicCloud.snapshot?.songs?.contains(song) != true) return
+        updateCloudLibrary("已从网易云盘删除") { _, cookies ->
+            NeteaseCloud.delete(song.cloudId, cookies)
+            val apply: () -> Unit = {
+                val snapshot = musicCloud.snapshot
+                musicCloud = musicCloud.copy(snapshot = snapshot?.copy(
+                    songs = snapshot.songs.filterNot { it.cloudId == song.cloudId },
+                ))
+                loadMusicCloud(refresh = true)
+            }
+            apply
+        }
+    }
+
+    internal fun uploadMusicCloud(uris: List<Uri>) {
+        val files = uris.distinct()
+        if (files.isEmpty()) return
+        updateCloudLibrary(null) { profile, cookies ->
+            var uploaded = 0
+            for (file in files) {
+                try {
+                    NeteaseCloud.upload(app, file, profile.id, cookies)
+                    uploaded += 1
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Continue the other files selected in this batch.
+                }
+            }
+            val apply: () -> Unit = {
+                if (uploaded > 0) loadMusicCloud(refresh = true)
+                cloudLibraryStatus = when (uploaded) {
+                    0 -> "上传失败，请检查音频文件、云盘容量或网络后重试"
+                    files.size -> "已上传 ${uploaded} 首到网易云盘"
+                    else -> "已上传 ${uploaded} 首，${files.size - uploaded} 首上传失败"
+                }
+            }
+            apply
+        }
     }
 
     internal fun loadSubscriptions(kind: CatalogKind, refresh: Boolean = false) {
@@ -884,7 +959,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             cloudPlaylists.any { it.id == entry.id && it.owned }
 
     private fun updateCloudLibrary(
-        success: String, operation: (NeteaseAccount, Map<String, String>) -> (() -> Unit),
+        success: String?, operation: suspend (NeteaseAccount, Map<String, String>) -> (() -> Unit),
     ) {
         val profile = account ?: return
         val cookies = Netease.session
@@ -895,8 +970,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             try {
                 val apply = withContext(Dispatchers.IO) { operation(profile, cookies) }
                 if (account?.id == profile.id && Netease.session == cookies) {
-                    apply()
                     cloudLibraryStatus = success
+                    apply()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
