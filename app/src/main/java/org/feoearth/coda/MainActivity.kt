@@ -200,7 +200,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var current by mutableStateOf<Track?>(null)
         private set
-    var queue by mutableStateOf<List<Track>>(emptyList())
+    internal var playbackQueue by mutableStateOf(PlaybackQueue())
         private set
     var queueIndex by mutableStateOf(-1)
         private set
@@ -276,6 +276,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             runCatching { controllerFuture.get() }.onSuccess { connected ->
                 controller = connected
                 connected.addListener(object : Player.Listener {
+                    override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                        if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) updateQueue(connected)
+                    }
+
                     override fun onEvents(player: Player, events: Player.Events) {
                         updatePlayer(player)
                     }
@@ -286,6 +290,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         else "播放失败，请检查网络或本地文件后重试"
                     }
                 })
+                updateQueue(connected)
                 updatePlayer(connected)
             }.onFailure { playbackError = "无法连接播放器" }
         }, Executor { command -> android.os.Handler(android.os.Looper.getMainLooper()).post(command) })
@@ -298,13 +303,19 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
         current = track
         queueIndex = if (player.mediaItemCount > 0) player.currentMediaItemIndex else -1
-        queue = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).track() }
         playing = player.isPlaying
         buffering = player.playbackState == Player.STATE_BUFFERING
         repeatMode = player.repeatMode
         shuffle = player.shuffleModeEnabled
         if (player.playerError == null) playbackError = null
         updatePosition()
+    }
+
+    private fun updateQueue(player: Player) {
+        val slots = (0 until player.mediaItemCount).mapNotNull { index ->
+            player.getMediaItemAt(index).track()?.let { QueueSlot(index, it) }
+        }
+        playbackQueue = PlaybackQueue(playbackQueue.generation + 1, slots)
     }
 
     fun updatePosition() {
@@ -983,10 +994,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         else player.addMediaItem((player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount), track.mediaItem())
     }
 
-    fun moveInQueue(from: Int, to: Int) {
+    internal fun moveInQueue(snapshot: PlaybackQueue, from: Int, to: Int) {
+        val move = snapshot.move(from, to, playbackQueue.generation) ?: return
         val player = controller ?: return
-        if (from != to && from in 0 until player.mediaItemCount && to in 0 until player.mediaItemCount) {
-            player.moveMediaItem(from, to)
+        if (move.from in 0 until player.mediaItemCount && move.to in 0 until player.mediaItemCount) {
+            player.moveMediaItem(move.from, move.to)
         }
     }
 

@@ -955,41 +955,6 @@ internal fun CommentsPanel(model: CodaModel, track: Track?) {
     }
 }
 
-@Composable
-internal fun QueuePanel(model: CodaModel) {
-    LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
-        itemsIndexed(model.queue) { index, track ->
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                    .background(if (index == model.queueIndex) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
-                    .clickable { model.seekQueue(index) }.padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Artwork(track, Modifier.size(40.dp), pixels = 128)
-                SongText(track, Modifier.weight(1f).padding(start = 12.dp))
-                var menu by remember(index, track.id) { mutableStateOf(false) }
-                Box {
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "待播操作") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("上移") }, enabled = index > 0, onClick = {
-                            menu = false
-                            model.moveInQueue(index, index - 1)
-                        })
-                        DropdownMenuItem(text = { Text("下移") }, enabled = index < model.queue.lastIndex, onClick = {
-                            menu = false
-                            model.moveInQueue(index, index + 1)
-                        })
-                        DropdownMenuItem(text = { Text("移出待播") }, onClick = {
-                            menu = false
-                            model.removeFromQueue(index)
-                        })
-                    }
-                }
-            }
-        }
-    }
-}
-
 internal fun timeText(milliseconds: Long): String {
     val seconds = milliseconds / 1_000
     return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
