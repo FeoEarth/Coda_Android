@@ -49,7 +49,7 @@ internal enum class PhonePage(val title: String) {
 @Composable
 internal fun PhonePages(
     model: CodaModel, pageStates: SaveableStateHolder, tab: PhoneTab, page: PhonePage?, query: String, kind: CatalogKind, bottom: Dp,
-    onPage: (PhonePage) -> Unit, onBack: () -> Unit, onQuery: (String) -> Unit, onKind: (CatalogKind) -> Unit,
+    onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, onBack: () -> Unit, onQuery: (String) -> Unit, onKind: (CatalogKind) -> Unit,
     onSubmit: () -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
 ) {
     val provider = model.selectedProvider
@@ -85,10 +85,10 @@ internal fun PhonePages(
                     }
                 }
                 when {
-                    page == PhonePage.Charts -> catalogRows(model.charts, model::openCollection) {
+                    page == PhonePage.Charts -> catalogRows(model.charts, onCollection) {
                         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                     }
-                    page == PhonePage.Playlists -> catalogRows(model.discovery.entries, model::openCollection) {
+                    page == PhonePage.Playlists -> catalogRows(model.discovery.entries, onCollection) {
                         FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
                     }
                     page == PhonePage.Daily || page == PhonePage.Radio -> {
@@ -114,7 +114,7 @@ internal fun PhonePages(
                             else MutedText(if (page == PhonePage.History) "暂无播放记录" else "暂无收藏的歌曲")
                         } else trackRows(tracks, model, allowRemoval = page == PhonePage.Files)
                     }
-                    tab == PhoneTab.Home -> homeFeed(model, trending, onPage, onAccount)
+                    tab == PhoneTab.Home -> homeFeed(model, trending, onPage, onCollection, onAccount)
                     tab == PhoneTab.Explore -> {
                         if (provider != MusicProvider.Qishui) item {
                             SearchField(query, onQuery, if (provider.hasCollections) "搜索歌曲、歌手、专辑、歌单" else "搜索歌曲",
@@ -131,9 +131,9 @@ internal fun PhonePages(
                                     onPage(if (playlists) PhonePage.Playlists else PhonePage.Charts)
                                 }
                             }
-                            if (provider == MusicProvider.Netease) catalogRows(model.discovery.entries, model::openCollection) {
+                            if (provider == MusicProvider.Netease) catalogRows(model.discovery.entries, onCollection) {
                                 FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
-                            } else catalogRows(model.charts, model::openCollection) {
+                            } else catalogRows(model.charts, onCollection) {
                                 FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                             }
                         } else {
@@ -154,20 +154,20 @@ internal fun PhonePages(
                             when {
                                 model.searching || model.submitted != CatalogSearch(query.trim(), kind, provider) -> item { FeedStatus(true, false, "") {} }
                                 model.searchError != null -> item { FeedStatus(false, true, "") { model.search(query, kind, provider) } }
-                                model.entries.isNotEmpty() -> catalogRows(model.entries, model::openCollection) {}
+                                model.entries.isNotEmpty() -> catalogRows(model.entries, onCollection) {}
                                 model.results.isNotEmpty() -> trackRows(model.results, model)
                                 else -> item { MutedText("没有找到相关结果") }
                             }
                         }
                     }
-                    else -> libraryFeed(model, onPage, onAccount, onProvider)
+                    else -> libraryFeed(model, onPage, onCollection, onAccount, onProvider)
                 }
             }
         }
     }
 }
 
-private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, open: (PhonePage) -> Unit, account: () -> Unit) {
+private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, account: () -> Unit) {
     val netease = model.selectedProvider == MusicProvider.Netease
     val personal = netease && model.account != null
     val provider = model.selectedProvider
@@ -194,11 +194,11 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
                             1 -> FeatureTile("私人漫游", "随机探索", model.favorites.firstOrNull { it.artwork != null }?.artwork,
                                 Modifier.fillMaxWidth()) { open(PhonePage.Radio) }
                             else -> radars.getOrNull(column - 2)?.let { entry ->
-                                FeatureTile(entry.title, entry.subtitle, entry.artwork, Modifier.fillMaxWidth()) { model.openCollection(entry) }
+                                FeatureTile(entry.title, entry.subtitle, entry.artwork, Modifier.fillMaxWidth()) { onCollection(entry) }
                             }
                         }
                         radars.getOrNull(columns - 2 + column)?.let { entry ->
-                            FeatureTile(entry.title, entry.subtitle, entry.artwork, Modifier.fillMaxWidth()) { model.openCollection(entry) }
+                            FeatureTile(entry.title, entry.subtitle, entry.artwork, Modifier.fillMaxWidth()) { onCollection(entry) }
                         }
                     }
                 }
@@ -206,7 +206,7 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
         }
     }
     if (trending != null) {
-        item { SectionTitle(trending.title) { model.openCollection(trending) } }
+        item { SectionTitle(trending.title) { onCollection(trending) } }
         if (model.chartPreview.tracks.isNotEmpty()) {
             val tracks = model.chartPreview.tracks
             itemsIndexed(tracks.take(3), key = { _, t -> "preview/${t.id}" }) { i, t -> TrackRow(t, model, { model.play(tracks, i) }) }
@@ -214,17 +214,17 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
     }
     if (netease) {
         item { SectionTitle("推荐歌单") { open(PhonePage.Playlists) } }
-        catalogRows(model.discovery.entries.take(4), model::openCollection) {
+        catalogRows(model.discovery.entries.take(4), onCollection) {
             FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
         }
     }
     item { SectionTitle("排行榜") { open(PhonePage.Charts) } }
-    catalogRows(model.charts.take(4), model::openCollection) {
+    catalogRows(model.charts.take(4), onCollection) {
         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
     }
 }
 
-private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Unit, account: () -> Unit,
+private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, account: () -> Unit,
     selectProvider: (MusicProvider) -> Unit) {
     val provider = model.selectedProvider
     val nickname = if (provider == MusicProvider.Netease) model.account?.nickname else model.providerAccounts[provider]?.nickname
@@ -252,7 +252,7 @@ private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Uni
     }
     val playlists = if (provider == MusicProvider.Netease) model.cloudPlaylists else model.providerAccounts[provider]?.playlists.orEmpty()
     item { SectionTitle("我的歌单", account) }
-    catalogRows(playlists, model::openCollection) {
+    catalogRows(playlists, onCollection) {
         TextButton(onClick = account) { Text(if (nickname == null) "登录后查看歌单" else "管理歌单") }
     }
 }

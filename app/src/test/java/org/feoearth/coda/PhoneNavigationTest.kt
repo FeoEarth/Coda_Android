@@ -1,0 +1,55 @@
+package org.feoearth.coda
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class PhoneNavigationTest {
+    private val playlist = CatalogEntry(123, "歌单", "", null, CatalogKind.Playlists)
+
+    @Test
+    fun switchingTabsRestoresTheStackAndReselectingPopsOnlyThatTab() {
+        val charts = PhoneDestination(PhoneTab.Home, PhonePage.Charts)
+        val detail = charts.copy(collection = playlist)
+        val history = PhoneDestination(PhoneTab.Library, PhonePage.History)
+        val navigation = PhoneNavigation().replace(detail).select(PhoneTab.Library).replace(history)
+
+        assertEquals(history, navigation.current)
+        assertEquals(detail, navigation.select(PhoneTab.Home).current)
+        assertEquals(charts, detail.parent())
+
+        val popped = navigation.select(PhoneTab.Home).select(PhoneTab.Home)
+        assertEquals(PhoneDestination(PhoneTab.Home), popped.current)
+        assertEquals(history, popped.select(PhoneTab.Library).current)
+    }
+
+    @Test
+    fun deletingAPlaylistRemovesItFromOtherTabsWithoutTouchingOtherProviders() {
+        val spare = playlist.copy(provider = MusicProvider.QQ)
+        val source = PhoneNavigation()
+            .replace(PhoneDestination(PhoneTab.Home, PhonePage.Playlists, playlist))
+            .replace(PhoneDestination(PhoneTab.Explore, collection = playlist.copy(title = "新名称")))
+            .replace(PhoneDestination(PhoneTab.Library, collection = spare))
+
+        val after = source.remove(playlist)
+        assertEquals(PhoneDestination(PhoneTab.Home, PhonePage.Playlists), after.current)
+        assertEquals(PhoneDestination(PhoneTab.Explore), after.select(PhoneTab.Explore).current)
+        assertEquals(spare, after.select(PhoneTab.Library).current.collection)
+    }
+
+    @Test
+    fun navigationSurvivesSavedStateSerialization() {
+        val before = PhoneNavigation()
+            .replace(PhoneDestination(PhoneTab.Home, PhonePage.Charts))
+            .select(PhoneTab.Explore)
+            .replace(PhoneDestination(PhoneTab.Explore, collection = playlist.copy(artwork = "https://example.org/art", remoteKey = "key")))
+        val bytes = ByteArrayOutputStream()
+        ObjectOutputStream(bytes).use { it.writeObject(before) }
+
+        val restored = ObjectInputStream(ByteArrayInputStream(bytes.toByteArray())).use { it.readObject() }
+        assertEquals(before, restored)
+    }
+}

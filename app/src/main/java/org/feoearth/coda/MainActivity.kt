@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
@@ -114,7 +115,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var retryPersonalHome = false
     private val providerJobs = mutableMapOf<MusicProvider, Job>()
     private var accountJob: Job? = null
-    private var collectionJob: Job? = null
+    private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
+    private val collections = mutableStateMapOf<CatalogEntry, DiscoveryState>()
     private var lyricTrack: String? = null
 
     private var controller: MediaController? = null
@@ -145,14 +147,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var chartError by mutableStateOf(false)
         private set
     var loadingCharts by mutableStateOf(false)
-        private set
-    var collection by mutableStateOf<CatalogEntry?>(null)
-        private set
-    var collectionTracks by mutableStateOf<List<Track>>(emptyList())
-        private set
-    var collectionError by mutableStateOf(false)
-        private set
-    var loadingCollection by mutableStateOf(false)
         private set
     var discovery by mutableStateOf<DiscoveryState>(DiscoveryState())
         private set
@@ -779,14 +773,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun deleteCloudPlaylist(entry: CatalogEntry) {
+    fun deleteCloudPlaylist(entry: CatalogEntry, onDeleted: (CatalogEntry) -> Unit) {
         if (!canEdit(entry)) return
         updateCloudLibrary("已删除歌单") { profile, cookies ->
             Netease.deletePlaylist(entry.id, cookies)
             val entries = Netease.userPlaylists(profile.id, cookies)
             val apply: () -> Unit = {
                 cloudPlaylists = entries
-                if (collection == entry) closeCollection()
+                onDeleted(entry)
             }
             apply
         }
@@ -798,7 +792,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         updateCloudLibrary(if (add) "已加入歌单" else "已移除歌曲") { _, cookies ->
             Netease.playlistTrack(entry.id, id, add, cookies)
             val apply: () -> Unit = {
-                if (collection?.id == entry.id && collection?.provider == entry.provider) openCollection(entry)
+                collections.keys.filter { it.matches(entry) }.forEach { loadCollection(it, refresh = true) }
             }
             apply
         }
@@ -919,28 +913,33 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun openCollection(entry: CatalogEntry) {
-        collectionJob?.cancel()
-        collection = entry
-        collectionTracks = emptyList()
-        collectionError = false
-        loadingCollection = true
-        collectionJob = viewModelScope.launch {
+    internal fun collectionContent(entry: CatalogEntry): DiscoveryState =
+        collections[entry] ?: DiscoveryState(loading = true)
+
+    internal fun retainCollections(entries: Set<CatalogEntry>) {
+        (collections.keys - entries).forEach { old ->
+            collectionJobs.remove(old)?.cancel()
+            collections.remove(old)
+        }
+        entries.forEach { loadCollection(it) }
+    }
+
+    internal fun loadCollection(entry: CatalogEntry, refresh: Boolean = false) {
+        if (!refresh && entry in collections) return
+        collectionJobs.remove(entry)?.cancel()
+        val cachedTracks = collections[entry]?.tracks.orEmpty()
+        collections[entry] = DiscoveryState(tracks = cachedTracks, loading = true)
+        collectionJobs[entry] = viewModelScope.launch {
             try {
-                collectionTracks = tracksFor(entry)
+                collections[entry] = DiscoveryState(tracks = tracksFor(entry))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                collectionError = true
+                collections[entry] = DiscoveryState(tracks = cachedTracks, error = error.localizedMessage ?: "曲目加载失败")
             } finally {
-                if (isActive) loadingCollection = false
+                if (isActive) collectionJobs.remove(entry)
             }
         }
-    }
-
-    fun closeCollection() {
-        collectionJob?.cancel()
-        collection = null
     }
 
     fun play(tracks: List<Track>, index: Int) {

@@ -131,7 +131,7 @@ data class CatalogEntry(
     val owned: Boolean = false,
     val likedList: Boolean = false,
     val isChart: Boolean = false,
-) {
+) : java.io.Serializable {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
 }
 

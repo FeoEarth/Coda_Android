@@ -123,6 +123,7 @@ internal fun PhoneDock(
             }
             DockSurface(haze) {
                 val changeTab by rememberUpdatedState(onTab)
+                val activeTab by rememberUpdatedState(selected)
                 val direction = LocalLayoutDirection.current
                 var dragFraction by remember { mutableStateOf<Float?>(null) }
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp).pointerInput(direction) {
@@ -143,7 +144,8 @@ internal fun PhoneDock(
                                 val up = currentEvent.changes.firstOrNull { it.id == drag.id }
                                 if (up != null) trackDrag(up.position.x)
                                 // Lay out the destination only after releasing the glass capsule.
-                                dragFraction?.let { changeTab(PhoneTab.entries[tabIndex(it)]) }
+                                dragFraction?.let { PhoneTab.entries[tabIndex(it)] }
+                                    ?.takeIf { it != activeTab }?.let(changeTab)
                             }
                         } finally {
                             dragFraction = null
