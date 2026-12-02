@@ -31,6 +31,12 @@ class KugouCatalogTest {
     }
 
     @Test
+    fun songSearchReadsCapitalizedDurationInSeconds() {
+        val row = JSONObject("""{"FileHash":"${"b".repeat(32)}","SongName":"歌曲","Duration":1200}""")
+        assertEquals(1_200_000L, Kugou.track(row)?.duration)
+    }
+
+    @Test
     fun publicPlaylistRowsSplitArtistAndSongAndReadTheirDuration() {
         val row = JSONObject("""{"hash":"${"a".repeat(32)}","name":"歌手 - 歌曲",
             "timelen":258142,"singerinfo":[{"name":"歌手"}]}""")

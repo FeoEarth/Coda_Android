@@ -560,12 +560,15 @@ internal object Kugou {
                 .joinToString(" / ").takeIf(String::isNotEmpty)
             ?: name.first().takeIf { name.size == 2 }.orEmpty()
         val duration = item.first("timelength", "time_length", "timelen", "timeLen", "duration", "interval")?.toLongOrNull() ?: 0L
+        val durationMs = audio?.first("duration", "duration_128", "timelength")?.toLongOrNull()
+            ?: item.first("Duration")?.toLongOrNull()?.times(1000)
+            ?: if (duration > 1000) duration else duration * 1000
         val artwork = item.first("pic", "img", "image", "cover", "album_sizable_cover", "sizable_cover")
             ?: album?.first("sizable_cover", "cover") ?: item.optJSONObject("trans_param")?.first("union_cover")
         return Track("kugou:${hash.lowercase(Locale.ROOT)}", title, artist,
             item.first("album_name", "albumname", "AlbumName", "album") ?: album?.first("album_name", "name").orEmpty(),
             https(artwork?.replace("{size}", "300"))?.toASCIIString(),
-            audio?.first("duration", "duration_128", "timelength")?.toLongOrNull() ?: if (duration > 1000) duration else duration * 1000,
+            durationMs,
             mediaMid = item.first("album_audio_id", "AlbumAudioID") ?: base?.first("album_audio_id")
                 ?: item.first("audio_id", "mixsongid"),
             providerToken = item.first("album_id", "albumid", "AlbumID") ?: base?.first("album_id"),
