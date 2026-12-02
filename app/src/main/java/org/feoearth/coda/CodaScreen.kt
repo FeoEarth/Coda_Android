@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
 import com.google.zxing.BarcodeFormat
@@ -66,6 +67,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
     val pageStates = rememberSaveableStateHolder()
+    var playerSource by remember { mutableStateOf<Rect?>(null) }
     val dockHaze = rememberHazeState(blurEnabled = true)
     val view = LocalView.current
     val activity = androidx.activity.compose.LocalActivity.current
@@ -147,38 +149,41 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
     }
     val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (!expanded && !keyboardVisible) PhoneDock(model, dockHaze, tab, onTab = {
-                focus.clearFocus()
-                model.closeCollection()
-                page = null
-                tab = it
-            }, openPlayer = { if (model.current != null) expanded = true })
-        },
-    ) { padding ->
-        when {
-            expanded -> PlayerScreen(model) { expanded = false }
-            model.collection != null -> {
-                val origin = page?.title ?: if (tab == PhoneTab.Explore && query.isNotBlank()) "搜索：${query.trim()}" else tab.title
-                CollectionScreen(model, Modifier.fillMaxSize().hazeSource(dockHaze), padding.calculateBottomPadding(), origin)
-            }
-            else -> Box(Modifier.fillMaxSize().hazeSource(dockHaze).background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-                PhonePages(model, pageStates, tab, page, query, kind, padding.calculateBottomPadding(),
-                    onPage = { focus.clearFocus(); page = it }, onBack = back,
-                    onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
-                        focus.clearFocus()
-                        if (query.isNotBlank()) model.search(query, kind, provider)
-                    }, onProvider = {
-                        if (!it.hasCollections) kind = CatalogKind.Songs
-                        model.selectProvider(it)
-                    }, onAccount = { showAccount = true }, onSettings = { showSettings = true })
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                if (!keyboardVisible) PhoneDock(model, dockHaze, tab, onTab = {
+                    focus.clearFocus()
+                    model.closeCollection()
+                    page = null
+                    tab = it
+                }, openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it })
+            },
+        ) { padding ->
+            when {
+                model.collection != null -> {
+                    val origin = page?.title ?: if (tab == PhoneTab.Explore && query.isNotBlank()) "搜索：${query.trim()}" else tab.title
+                    CollectionScreen(model, Modifier.fillMaxSize().hazeSource(dockHaze), padding.calculateBottomPadding(), origin)
+                }
+                else -> Box(Modifier.fillMaxSize().hazeSource(dockHaze).background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+                    PhonePages(model, pageStates, tab, page, query, kind, padding.calculateBottomPadding(),
+                        onPage = { focus.clearFocus(); page = it }, onBack = back,
+                        onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
+                            focus.clearFocus()
+                            if (query.isNotBlank()) model.search(query, kind, provider)
+                        }, onProvider = {
+                            if (!it.hasCollections) kind = CatalogKind.Songs
+                            model.selectProvider(it)
+                        }, onAccount = { showAccount = true }, onSettings = { showSettings = true })
+                }
             }
         }
+        PlayerPresentation(model, expanded, if (keyboardVisible) null else playerSource) { expanded = false }
     }
 }
 
