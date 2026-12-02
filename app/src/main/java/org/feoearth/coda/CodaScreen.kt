@@ -680,7 +680,7 @@ private fun CollectionScreen(
                         }
                         if (entry.hasArtistDiscography && filter.isBlank()) {
                             item { ArtistDiscography(model.artistAlbumContent(entry), openRelated) {
-                                model.loadArtistAlbums(entry, refresh = true)
+                                model.loadArtistAlbums(entry, more = true)
                             } }
                         }
                         if (content.error != null) item {
@@ -746,13 +746,10 @@ private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun ArtistDiscography(state: DiscoveryState, open: (CatalogEntry) -> Unit, retry: () -> Unit) {
+private fun ArtistDiscography(state: ArtistAlbumState, open: (CatalogEntry) -> Unit, loadMore: () -> Unit) {
     SectionTitle("专辑")
-    when {
-        state.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-        state.error != null -> TextButton(onClick = retry) { Text("专辑加载失败，重试") }
-        state.entries.isEmpty() -> MutedText("暂无专辑")
-        else -> LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    if (state.entries.isNotEmpty()) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             itemsIndexed(state.entries, key = { _, entry -> entry.remoteKey ?: entry.id.toString() }) { _, album ->
                 Column(Modifier.width(120.dp).clip(RoundedCornerShape(10.dp)).clickable { open(album) }) {
                     Artwork(album.displayTrack(), Modifier.size(120.dp), 10.dp)
@@ -761,6 +758,12 @@ private fun ArtistDiscography(state: DiscoveryState, open: (CatalogEntry) -> Uni
                 }
             }
         }
+    }
+    when {
+        state.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        state.error -> TextButton(onClick = loadMore) { Text("专辑加载失败，重试") }
+        state.next != null -> TextButton(onClick = loadMore) { Text("加载更多专辑") }
+        state.entries.isEmpty() -> MutedText("暂无专辑")
     }
     SectionTitle("歌曲")
 }

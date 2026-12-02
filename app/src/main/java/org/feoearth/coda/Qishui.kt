@@ -139,16 +139,30 @@ internal object Qishui {
         return (tracks + more).distinctBy(Track::id).take(50)
     }
 
-    fun artistAlbums(entry: CatalogEntry): List<CatalogEntry> {
-        val body = get("$pc/luna/pc/artists/${entry.id}/albums", mapOf("aid" to "386088", "cursor" to "", "count" to "50"),
+    fun artistAlbumPage(entry: CatalogEntry, cursor: String): ArtistAlbumPage {
+        val body = get("$pc/luna/pc/artists/${entry.id}/albums", mapOf("aid" to "386088", "cursor" to cursor, "count" to "50"),
             agent = keywordAgent)
+        return parseArtistAlbumPage(entry, cursor, body)
+    }
+
+    internal fun parseArtistAlbumPage(entry: CatalogEntry, cursor: String, body: JSONObject): ArtistAlbumPage {
+        val returnedCursor = body.text("next_cursor")
+        val status = body.optJSONObject("status_info")
+        if (!body.has("albums") && status != null && status.optInt("status_code") == 0 && body.optInt("status_code") == 0 &&
+            !body.flag("has_more") && (returnedCursor == null || returnedCursor == "0" || returnedCursor == cursor)) {
+            return ArtistAlbumPage(emptyList())
+        }
         val albums = body.optJSONArray("albums") ?: throw IOException("汽水音乐专辑列表响应不完整")
-        return albums.objects().mapNotNull { row ->
+        val entries = albums.objects().mapNotNull { row ->
             val id = row.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
             val name = row.string("name", "title") ?: return@mapNotNull null
             CatalogEntry(id, name, entry.title, image(row.opt("url_cover") ?: row.opt("cover_url")), CatalogKind.Albums,
                 MusicProvider.Qishui, remoteKey = id.toString())
         }.distinctBy(CatalogEntry::id)
+        val next = returnedCursor?.takeIf {
+            it != "0" && it != cursor && albums.length() > 0 && (!body.has("has_more") || body.flag("has_more"))
+        }
+        return ArtistAlbumPage(entries, next)
     }
 
     fun account(session: Map<String, String>): Pair<Map<String, String>, List<CatalogEntry>> {

@@ -136,6 +136,8 @@ data class CatalogEntry(
 }
 
 internal data class CatalogResults(val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList())
+internal const val ARTIST_ALBUM_PAGE_SIZE = 20
+internal data class ArtistAlbumPage(val entries: List<CatalogEntry>, val next: String? = null)
 
 data class NeteaseAccount(val id: Long, val nickname: String)
 internal data class LoginPoll(val code: Int, val cookies: Map<String, String>)
@@ -392,22 +394,53 @@ internal object Netease {
     fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
         .map { it.copy(isChart = true) }
 
-    fun artistAlbums(id: Long): List<CatalogEntry> {
-        val body = request("/artist/albums/$id", JSONObject().put("limit", 100).put("offset", 0).put("total", true))
+    fun artistAlbumPage(id: Long, offset: Int): ArtistAlbumPage {
+        val body = request("/artist/albums/$id", JSONObject().put("limit", ARTIST_ALBUM_PAGE_SIZE)
+            .put("offset", offset).put("total", true))
         val albums = body.optJSONArray("hotAlbums") ?: throw IOException("网易云专辑列表响应不完整")
-        return entries(albums, CatalogKind.Albums)
+        val next = (offset + albums.length()).toString().takeIf { albums.length() > 0 && body.optBoolean("more") }
+        return ArtistAlbumPage(entries(albums, CatalogKind.Albums), next)
     }
 
-    fun collection(entry: CatalogEntry): List<Track> {
+    fun collection(entry: CatalogEntry, checkActive: () -> Unit): List<Track> {
         val id = entry.id
-        val items = when (entry.kind) {
-            CatalogKind.Albums -> request("/v1/album/$id", JSONObject()).optJSONArray("songs")
-            CatalogKind.Artists -> request("/v1/artist/$id", JSONObject()).optJSONArray("hotSongs")
-            CatalogKind.Playlists -> request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0))
-                .optJSONObject("playlist")?.optJSONArray("tracks")
-            CatalogKind.Songs -> null
+        return when (entry.kind) {
+            CatalogKind.Albums -> tracks(request("/v1/album/$id", JSONObject()).optJSONArray("songs"))
+            CatalogKind.Artists -> tracks(request("/v1/artist/$id", JSONObject()).optJSONArray("hotSongs"))
+            CatalogKind.Playlists -> playlistTracks(id, checkActive)
+            CatalogKind.Songs -> emptyList()
         }
-        return tracks(items)
+    }
+
+    private fun playlistTracks(id: Long, checkActive: () -> Unit): List<Track> {
+        val cookies = session
+        val playlist = request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0), cookies)
+            .optJSONObject("playlist") ?: throw IOException("网易云歌单详情响应不完整")
+        return resolvePlaylistTracks(playlist) {
+            checkActive()
+            songDetails(it, cookies)
+        }
+    }
+
+    internal fun resolvePlaylistTracks(playlist: JSONObject, load: (List<Long>) -> List<Track>): List<Track> {
+        val tracks = tracks(playlist.optJSONArray("tracks"))
+        val references = playlist.optJSONArray("trackIds")
+        val ids = (0 until (references?.length() ?: 0)).mapNotNull {
+            references?.optJSONObject(it)?.optLong("id")?.takeIf { id -> id > 0 }
+        }.distinct()
+        if (ids.isEmpty()) return tracks
+        val byId = tracks.associateByTo(mutableMapOf(), Track::id)
+        ids.filterNot { it.toString() in byId }.chunked(200).forEach { missing ->
+            load(missing).forEach { byId.putIfAbsent(it.id, it) }
+        }
+        return ids.mapNotNull { byId[it.toString()] }
+    }
+
+    fun songDetails(ids: List<Long>, cookies: Map<String, String> = session): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        val rows = JSONArray(ids.map { JSONObject().put("id", it) })
+        val body = request("/v3/song/detail", JSONObject().put("c", rows.toString()), cookies)
+        return tracks(body.optJSONArray("songs") ?: throw IOException("网易云歌曲详情响应不完整"))
     }
 
     private fun tracks(items: JSONArray?): List<Track> =

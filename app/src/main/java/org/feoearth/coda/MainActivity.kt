@@ -36,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -74,6 +75,21 @@ data class DiscoveryState(
     val entries: List<CatalogEntry> = emptyList(), val tracks: List<Track> = emptyList(),
     val loading: Boolean = false, val error: String? = null,
 )
+
+internal data class ArtistAlbumState(
+    val entries: List<CatalogEntry> = emptyList(),
+    val next: String? = null,
+    val loaded: Set<String?> = emptySet(),
+    val loading: Boolean = false,
+    val error: Boolean = false,
+) {
+    fun append(page: ArtistAlbumPage): ArtistAlbumState {
+        val visited = loaded + next
+        val merged = (entries + page.entries).distinctBy { it.remoteKey ?: it.id.toString() }
+        val nextPage = page.next?.takeIf { it !in visited && (merged.size > entries.size || page.entries.isEmpty()) }
+        return ArtistAlbumState(entries = merged, next = nextPage, loaded = visited)
+    }
+}
 
 internal data class ListeningState(
     val entries: List<ListeningEntry> = emptyList(),
@@ -147,7 +163,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
     private val collections = mutableStateMapOf<CatalogEntry, DiscoveryState>()
     private val artistAlbumJobs = mutableMapOf<CatalogEntry, Job>()
-    private val artistAlbums = mutableStateMapOf<CatalogEntry, DiscoveryState>()
+    private val artistAlbums = mutableStateMapOf<CatalogEntry, ArtistAlbumState>()
     private var lyricTrack: String? = null
 
     private var controller: MediaController? = null
@@ -1153,7 +1169,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     private suspend fun tracksFor(entry: CatalogEntry): List<Track> = withContext(Dispatchers.IO) {
         when (entry.provider) {
-            MusicProvider.Netease -> Netease.collection(entry)
+            MusicProvider.Netease -> Netease.collection(entry) { ensureActive() }
             MusicProvider.Bodian -> Bodian.collection(entry)
             MusicProvider.Kugou -> Kugou.collection(entry)
             MusicProvider.Qishui -> Qishui.collection(entry)
@@ -1179,29 +1195,32 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    internal fun artistAlbumContent(entry: CatalogEntry): DiscoveryState =
-        artistAlbums[entry] ?: DiscoveryState(loading = true)
+    internal fun artistAlbumContent(entry: CatalogEntry): ArtistAlbumState =
+        artistAlbums[entry] ?: ArtistAlbumState(loading = true)
 
-    internal fun loadArtistAlbums(entry: CatalogEntry, refresh: Boolean = false) {
-        if (!entry.hasArtistDiscography || (!refresh && entry in artistAlbums)) return
-        artistAlbumJobs.remove(entry)?.cancel()
-        artistAlbums[entry] = DiscoveryState(loading = true)
+    internal fun loadArtistAlbums(entry: CatalogEntry, more: Boolean = false) {
+        if (!entry.hasArtistDiscography) return
+        val cached = artistAlbums[entry]
+        if (cached != null && (!more || cached.loading || (!cached.error && cached.next == null))) return
+        val state = cached ?: ArtistAlbumState()
+        val next = state.next
+        artistAlbums[entry] = state.copy(loading = true, error = false)
         artistAlbumJobs[entry] = viewModelScope.launch {
             try {
-                val albums = withContext(Dispatchers.IO) {
+                val page = withContext(Dispatchers.IO) {
                     when (entry.provider) {
-                        MusicProvider.Netease -> Netease.artistAlbums(entry.id)
-                        MusicProvider.QQ -> QQMusic.artistAlbums(entry)
-                        MusicProvider.Qishui -> Qishui.artistAlbums(entry)
-                        MusicProvider.Bodian -> Bodian.artistAlbums(entry.id)
-                        MusicProvider.Kugou -> Kugou.artistAlbums(entry)
+                        MusicProvider.Netease -> Netease.artistAlbumPage(entry.id, next?.toInt() ?: 0)
+                        MusicProvider.QQ -> QQMusic.artistAlbumPage(entry, next?.toInt() ?: 0)
+                        MusicProvider.Qishui -> Qishui.artistAlbumPage(entry, next.orEmpty())
+                        MusicProvider.Bodian -> Bodian.artistAlbumPage(entry.id, next?.toInt() ?: 1)
+                        MusicProvider.Kugou -> ArtistAlbumPage(Kugou.artistAlbums(entry))
                     }
                 }
-                artistAlbums[entry] = DiscoveryState(entries = albums)
+                artistAlbums[entry] = state.append(page)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                artistAlbums[entry] = DiscoveryState(error = "专辑加载失败")
+                artistAlbums[entry] = state.copy(error = true)
             } finally {
                 if (isActive) artistAlbumJobs.remove(entry)
             }
