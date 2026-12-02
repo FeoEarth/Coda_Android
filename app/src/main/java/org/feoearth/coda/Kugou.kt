@@ -25,6 +25,9 @@ internal object Kugou {
     private val chartLink = Regex(
         """<a\s+title="([^"]+)"[^>]*\bhref="https?://www\.kugou\.com/yy/rank/home/1-(\d+)\.html\?from=rank"[^>]*>(?:\s*<span[^>]*?background-image:url\(([^)]+)\))?""",
     )
+    private const val publicSearchPlaylist = 1
+    private val collectionKeyFormat = Regex("collection_[A-Za-z0-9_]{1,120}")
+    private val specialTracks = Regex("""\b(?:var|let|const)\s+data\s*=\s*(?=\[)""")
     private val chartFeatures = Regex("""\bglobal\.features\s*=\s*(?=\[)""")
 
     @Volatile var mid: String = UUID.randomUUID().toString().replace("-", "")
@@ -58,6 +61,69 @@ internal object Kugou {
         if (official.isNotEmpty()) return official.distinctBy(Track::id)
         return get("https://songsearch.kugou.com/song_search_v2", query, mapOf("User-Agent" to webUA))
             .optJSONObject("data")?.rows("lists", "list", "info").orEmpty().mapNotNull(::track).distinctBy(Track::id)
+    }
+
+    fun searchCatalog(keyword: String, kind: CatalogKind): CatalogResults = when (kind) {
+        CatalogKind.Songs -> CatalogResults(tracks = search(keyword))
+        CatalogKind.Albums -> CatalogResults(entries = albumsFrom(search(keyword)))
+        CatalogKind.Artists, CatalogKind.Playlists -> {
+            val type = if (kind == CatalogKind.Artists) "author" else "special"
+            val data = publicCatalogRequest("/v1/search/$type", mapOf(
+                "keyword" to keyword, "page" to "1", "pagesize" to "30", "platform" to "AndroidFilter",
+                "albumhide" to "0", "iscorrection" to "1", "nocollect" to "0",
+            ), router = "complexsearch.kugou.com")
+            val rows = (data.optJSONArray("lists") ?: data.optJSONArray("list") ?: data.optJSONArray("info"))
+                ?: throw IOException("酷狗分类搜索响应不完整")
+            CatalogResults(entries = rows.objects().mapNotNull { searchEntry(it, kind) }.distinctBy(CatalogEntry::id))
+        }
+    }
+
+    internal fun searchEntry(item: JSONObject, kind: CatalogKind): CatalogEntry? = when (kind) {
+        CatalogKind.Artists -> {
+            val id = item.first("AuthorId", "author_id", "authorid", "singerid", "id")?.toLongOrNull()
+            val name = item.first("AuthorName", "author_name", "authorname", "singername", "name")?.let(::cleanCatalogText)
+            if (id == null || id <= 0 || name.isNullOrBlank()) null else CatalogEntry(
+                id, name, "", catalogCover(item.first("Avatar", "avatar", "pic", "imgurl", "img_url", "author_pic")),
+                kind, MusicProvider.Kugou,
+            )
+        }
+        CatalogKind.Playlists -> {
+            val id = item.first("specialid", "listid", "id")?.toLongOrNull()
+            val name = item.first("specialname", "name", "listname", "list_name", "title")?.let(::cleanCatalogText)
+            val key = item.first("global_collection_id", "collection_id", "gid")?.takeIf(collectionKeyFormat::matches)
+            if (id == null || id <= 0 || name.isNullOrBlank()) null else CatalogEntry(
+                id, name, item.first("nickname", "username").orEmpty(),
+                catalogCover(item.first("img", "pic", "imgurl", "cover", "sizable_cover", "list_pic")),
+                kind, MusicProvider.Kugou, providerSource = publicSearchPlaylist, remoteKey = key,
+            )
+        }
+        else -> null
+    }
+
+    internal fun albumsFrom(tracks: List<Track>): List<CatalogEntry> = tracks.mapNotNull { song ->
+        val id = song.providerToken?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+        val title = cleanCatalogText(song.album).takeIf(String::isNotBlank) ?: return@mapNotNull null
+        CatalogEntry(id, title, song.artist, song.artwork, CatalogKind.Albums, MusicProvider.Kugou)
+    }.distinctBy(CatalogEntry::id)
+
+    fun artistAlbums(artist: CatalogEntry): List<CatalogEntry> = albumsFrom(search(artist.title).filter { song ->
+        song.artist.split(" / ", "、", "／").any { it.trim().equals(artist.title, ignoreCase = true) }
+    })
+
+    private fun catalogCover(url: String?) = https(url?.replace("{size}", "400"))?.toASCIIString()
+
+    private val catalogMarkup = Regex("<[^>]+>")
+
+    private fun cleanCatalogText(text: String): String = text.replace(catalogMarkup, "").trim()
+
+    private fun publicCatalogRequest(
+        path: String, query: Map<String, String> = emptyMap(), body: JSONObject? = null,
+        router: String? = null, kgTid: String? = null,
+    ): JSONObject {
+        val response = request(path, query, body, router = router, kgTid = kgTid,
+            useStandardProfile = true, account = emptyMap())
+        if (response.optInt("status") != 1 || response.optInt("error_code") != 0) throw IOException("酷狗目录请求失败")
+        return response.optJSONObject("data") ?: throw IOException("酷狗目录响应不完整")
     }
 
     fun charts(): List<CatalogEntry> {
@@ -194,32 +260,30 @@ internal object Kugou {
             val title = item.first("name", "listname", "list_name", "specialname") ?: return@mapNotNull null
             CatalogEntry(listID, title, "", https(item.first("pic", "img", "image"))?.toString(),
                 CatalogKind.Playlists, MusicProvider.Kugou, remoteKey = item.first("create_gid", "createGid")
-                    ?.takeIf { it.matches(Regex("collection_[A-Za-z0-9_]{1,120}")) })
+                    ?.takeIf(collectionKeyFormat::matches))
         }.distinctBy(CatalogEntry::id)
     }
 
     fun collection(entry: CatalogEntry): List<Track> {
         if (entry.isChart) return chartSongs(entry.id)
+        if (entry.kind == CatalogKind.Artists) return artistTracks(entry.id)
+        if (entry.kind == CatalogKind.Albums) return albumTracks(entry.id)
+        if (entry.providerSource == publicSearchPlaylist) return searchedPlaylistTracks(entry)
         val tracks = mutableListOf<JSONObject>()
         val account = credentials
         val uid = account["userid"]?.toLongOrNull() ?: throw IOException("请登录酷狗音乐")
         val publicKey = entry.remoteKey
         for (page in 1..50) {
-            val response = if (publicKey != null) request("/pubsongs/v2/get_other_list_file_nofilt",
-                mapOf("global_collection_id" to publicKey, "begin_idx" to tracks.size.toString(), "pagesize" to "200",
-                    "area_code" to "1", "plat" to "1", "type" to "1", "mode" to "1", "personal_switch" to "1",
-                    "extend_fields" to "abtags,hot_cmt,popularization"), router = "pubsongs.service.kugou.com",
-                useStandardProfile = true, account = emptyMap())
-            else {
+            val data = if (publicKey != null) publicPlaylistPage(publicKey, tracks.size) else {
                 val body = JSONObject().put("listid", entry.id.toString()).put("page", page).put("pagesize", 200)
                     .put("area_code", 1).put("show_relate_goods", 0).put("allplatform", 1).put("show_cover", 1)
                     .put("type", 0).put("userid", uid).put("token", account["token"])
-                request("/v4/get_list_all_file", mapOf("listid" to entry.id.toString(), "page" to page.toString(),
+                val response = request("/v4/get_list_all_file", mapOf("listid" to entry.id.toString(), "page" to page.toString(),
                     "pagesize" to "200"), body, router = "cloudlist.service.kugou.com", account = account)
+                val code = response.optInt("error_code", response.optInt("code"))
+                if (code !in listOf(0, 200) || response.optInt("status") != 1) throw IOException("酷狗歌单曲目读取失败")
+                response.optJSONObject("data") ?: response
             }
-            val code = response.optInt("error_code", response.optInt("code"))
-            if (code !in listOf(0, 200) || response.optInt("status") != 1) throw IOException("酷狗歌单曲目读取失败")
-            val data = response.optJSONObject("data") ?: response
             val rows = data.rows("songs", "songlist", "list", "info", "files")
             tracks += rows
             val total = data.optInt("count")
@@ -227,6 +291,86 @@ internal object Kugou {
         }
         return tracks.sortedBy { it.optInt("fsort", it.optInt("position")) }
             .mapNotNull(::track).distinctBy(Track::id)
+    }
+
+    private fun artistTracks(id: Long): List<Track> {
+        val tracks = linkedMapOf<String, Track>()
+        try {
+            for (page in 1..2) {
+                val body = publicCatalogRequest("/openapi/kmr/v2/audio_group/author", mapOf(
+                    "author_id" to id.toString(), "area_code" to "all", "sort" to "1",
+                    "page" to page.toString(), "pagesize" to "50", "replace_api_version" to "1",
+                    "mvdata_need" to "1", "show_audio_honor" to "1", "show_audio_tag" to "1", "replace_need" to "1",
+                ), kgTid = "36")
+                val rows = body.optJSONArray("songs") ?: throw IOException("酷狗歌手曲目响应不完整")
+                val before = tracks.size
+                rows.objects().mapNotNull(::track).forEach { tracks.putIfAbsent(it.id, it) }
+                if (rows.length() < 50 || tracks.size == before || page * 50 >= body.optInt("total", Int.MAX_VALUE)) break
+            }
+        } catch (error: Exception) {
+            if (tracks.isNotEmpty()) return tracks.values.toList()
+            val mobile = get("https://mobilecdn.kugou.com/api/v3/singer/song", mapOf(
+                "format" to "json", "singerid" to id.toString(), "page" to "1", "pagesize" to "100",
+                "sorttype" to "2", "sort" to "1", "with_res_tag" to "1", "identity" to "3",
+                "plat" to "0", "area_code" to "1", "version" to "9108",
+            ), mapOf("User-Agent" to webUA)).optJSONObject("data") ?: throw error
+            return mobile.rows("info", "songs", "list").mapNotNull(::track).ifEmpty { throw error }.distinctBy(Track::id)
+        }
+        return tracks.values.toList()
+    }
+
+    private fun albumTracks(id: Long): List<Track> {
+        val tracks = linkedMapOf<String, Track>()
+        var parsed = 0
+        for (page in 1..100) {
+            val body = publicCatalogRequest("/v1/album_audio/lite",
+                body = JSONObject().put("album_id", id).put("is_buy", "").put("page", page).put("pagesize", 30),
+                router = "openapi.kugou.com", kgTid = "255")
+            val rows = body.optJSONArray("songs") ?: throw IOException("酷狗专辑曲目响应不完整")
+            val before = tracks.size
+            albumTracks(rows, id).forEach { tracks.putIfAbsent(it.id, it) }
+            parsed += rows.length()
+            if (rows.length() < 30 || parsed >= body.optInt("total", Int.MAX_VALUE)) return tracks.values.toList()
+            if (tracks.size == before) throw IOException("酷狗专辑分页未返回新曲目")
+        }
+        throw IOException("酷狗专辑曲目超出分页范围")
+    }
+
+    internal fun albumTracks(rows: JSONArray, albumId: Long): List<Track> = rows.objects()
+        .filter { it.optJSONObject("base")?.first("album_id")?.toLongOrNull() == albumId }
+        .mapNotNull(::track)
+
+    private fun searchedPlaylistTracks(entry: CatalogEntry): List<Track> {
+        val key = entry.remoteKey?.takeIf(collectionKeyFormat::matches)
+        if (key != null) {
+            runCatching { publicPlaylistTracks(key) }.getOrNull()?.let { return it }
+        }
+        val html = getText("https://www.kugou.com/yy/special/single/${entry.id}.html", headers = mapOf("User-Agent" to webUA))
+        val marker = specialTracks.find(html) ?: throw IOException("酷狗网页歌单曲目格式异常")
+        val rows = JSONTokener(html.substring(marker.range.last + 1)).nextValue() as? JSONArray
+        return rows.objects().mapNotNull(::track).distinctBy(Track::id)
+    }
+
+    private fun publicPlaylistPage(key: String, offset: Int): JSONObject =
+        publicCatalogRequest("/pubsongs/v2/get_other_list_file_nofilt",
+            mapOf("global_collection_id" to key, "begin_idx" to offset.toString(), "pagesize" to "200",
+                "area_code" to "1", "plat" to "1", "type" to "1", "mode" to "1", "personal_switch" to "1",
+                "extend_fields" to "abtags,hot_cmt,popularization"))
+
+    private fun publicPlaylistTracks(key: String): List<Track> {
+        val tracks = linkedMapOf<String, Track>()
+        var offset = 0
+        repeat(50) {
+            val body = publicPlaylistPage(key, offset)
+            val rows = body.optJSONArray("songs") ?: throw IOException("酷狗公开歌单曲目响应不完整")
+            val before = tracks.size
+            rows.objects().mapNotNull(::track).forEach { tracks.putIfAbsent(it.id, it) }
+            offset += rows.length()
+            val total = body.optInt("count", -1)
+            if (if (total >= 0) offset >= total else rows.length() < 200) return tracks.values.toList()
+            if (tracks.size == before) throw IOException("酷狗歌单分页未返回新曲目")
+        }
+        return tracks.values.toList()
     }
 
     fun stream(hash: String, albumAudio: String?, album: String?): URI =
@@ -396,27 +540,35 @@ internal object Kugou {
         return null
     }
 
-    private fun track(item: JSONObject): Track? {
+    internal fun track(item: JSONObject): Track? {
         val audio = item.optJSONObject("audio_info")
-        val album = item.optJSONObject("album_info")
-        val hash = item.first("hash", "Hash", "file_hash", "FileHash", "audio_hash")?.takeIf(hashFormat::matches)
+        val base = item.optJSONObject("base")
+        val album = item.optJSONObject("album_info") ?: item.optJSONObject("albuminfo")
+        val hash = item.first("hash", "Hash", "file_hash", "FileHash", "audio_hash", "hash_128")?.takeIf(hashFormat::matches)
             ?: audio?.first("hash_128", "hash")?.takeIf(hashFormat::matches)
             ?: return null
-        val name = item.first("filename", "FileName").orEmpty().split(" - ", limit = 2)
-        val title = item.first("songname", "song_name", "SongName", "name", "title") ?: name.last().takeIf(String::isNotBlank)
+        val catalogName = item.first("name")
+        val collectionFilename = catalogName?.takeIf { item.has("singerinfo") && " - " in it }
+        val name = (item.first("filename", "FileName") ?: collectionFilename).orEmpty().split(" - ", limit = 2)
+        val title = item.first("songname", "song_name", "SongName", "OriSongName", "title", "audio_name")
+            ?: catalogName?.takeUnless { it == collectionFilename }
+            ?: base?.first("audio_name") ?: name.last().takeIf(String::isNotBlank)
             ?: return null
         val artist = item.first("singername", "singer_name", "SingerName", "author_name", "artist", "h5_author_name")
-            ?: item.rows("authors").mapNotNull { it.first("author_name", "name") }.joinToString(" / ").takeIf(String::isNotEmpty)
+            ?: base?.first("author_name")
+            ?: item.rows("authors", "singerinfo").mapNotNull { it.first("author_name", "name", "singername") }
+                .joinToString(" / ").takeIf(String::isNotEmpty)
             ?: name.first().takeIf { name.size == 2 }.orEmpty()
-        val duration = item.first("timelength", "time_length", "timeLen", "duration", "interval")?.toLongOrNull() ?: 0L
+        val duration = item.first("timelength", "time_length", "timelen", "timeLen", "duration", "interval")?.toLongOrNull() ?: 0L
         val artwork = item.first("pic", "img", "image", "cover", "album_sizable_cover", "sizable_cover")
             ?: album?.first("sizable_cover", "cover") ?: item.optJSONObject("trans_param")?.first("union_cover")
         return Track("kugou:${hash.lowercase(Locale.ROOT)}", title, artist,
-            item.first("album_name", "albumname", "AlbumName", "album") ?: album?.first("album_name").orEmpty(),
+            item.first("album_name", "albumname", "AlbumName", "album") ?: album?.first("album_name", "name").orEmpty(),
             https(artwork?.replace("{size}", "300"))?.toASCIIString(),
-            audio?.first("duration", "duration_128")?.toLongOrNull() ?: if (duration > 1000) duration else duration * 1000,
-            mediaMid = item.first("album_audio_id", "AlbumAudioID", "audio_id", "mixsongid"),
-            providerToken = item.first("album_id", "albumid", "AlbumID"),
+            audio?.first("duration", "duration_128", "timelength")?.toLongOrNull() ?: if (duration > 1000) duration else duration * 1000,
+            mediaMid = item.first("album_audio_id", "AlbumAudioID") ?: base?.first("album_audio_id")
+                ?: item.first("audio_id", "mixsongid"),
+            providerToken = item.first("album_id", "albumid", "AlbumID") ?: base?.first("album_id"),
             providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"))
     }
 

@@ -107,7 +107,7 @@ internal data class TrackLyrics(
 enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
     Netease("网易云音乐", true, true),
     QQ("QQ 音乐", true, true),
-    Kugou("酷狗音乐", false, true),
+    Kugou("酷狗音乐", true, true),
     Qishui("汽水音乐", false, true),
     Bodian("波点音乐", true, true),
 }

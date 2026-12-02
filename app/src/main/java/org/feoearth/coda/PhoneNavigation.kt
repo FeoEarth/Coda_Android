@@ -65,4 +65,4 @@ internal fun CatalogEntry.matches(other: CatalogEntry): Boolean =
 
 
 internal val CatalogEntry.hasArtistDiscography: Boolean
-    get() = kind == CatalogKind.Artists && provider != MusicProvider.Kugou
+    get() = kind == CatalogKind.Artists

@@ -398,7 +398,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         MusicProvider.Netease -> Netease.search(keyword, kind)
                         MusicProvider.QQ -> QQMusic.searchCatalog(keyword, kind)
                         MusicProvider.Bodian -> Bodian.search(keyword, kind)
-                        MusicProvider.Kugou -> CatalogResults(tracks = Kugou.search(keyword))
+                        MusicProvider.Kugou -> Kugou.searchCatalog(keyword, kind)
                         MusicProvider.Qishui -> CatalogResults()
                     }
                 }
@@ -1194,7 +1194,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         MusicProvider.QQ -> QQMusic.artistAlbums(entry)
                         MusicProvider.Qishui -> Qishui.artistAlbums(entry)
                         MusicProvider.Bodian -> Bodian.artistAlbums(entry.id)
-                        MusicProvider.Kugou -> emptyList()
+                        MusicProvider.Kugou -> Kugou.artistAlbums(entry)
                     }
                 }
                 artistAlbums[entry] = DiscoveryState(entries = albums)
