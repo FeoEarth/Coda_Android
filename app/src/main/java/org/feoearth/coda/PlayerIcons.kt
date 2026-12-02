@@ -1,0 +1,26 @@
+package org.feoearth.coda
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.unit.dp
+
+// Compact transport and player controls drawn on the same 24-unit grid.
+internal object PlayerIcons {
+    val Play = glyph("Play", "M6,3 Q5,2.6 5,4 L5,20 Q5,21.4 6.3,20.7 L20,12.9 Q21.4,12 20,11.1 Z")
+    val Pause = glyph("Pause", "M6,3 H9 Q10,3 10,4 V20 Q10,21 9,21 H6 Q5,21 5,20 V4 Q5,3 6,3 Z M15,3 H18 Q19,3 19,4 V20 Q19,21 18,21 H15 Q14,21 14,20 V4 Q14,3 15,3 Z")
+    val Next = glyph("Next", "M2,5 L12,11.3 V5.6 Q12,4.4 13.3,5.2 L23,11.4 Q24,12 23,12.7 L13.3,18.9 Q12,19.6 12,18.4 V12.7 L2,19 Q1,19.6 1,18.3 V5.7 Q1,4.4 2,5 Z")
+    val Previous = glyph("Previous", "M22,5 L12,11.3 V5.6 Q12,4.4 10.7,5.2 L1,11.4 Q0,12 1,12.7 L10.7,18.9 Q12,19.6 12,18.4 V12.7 L22,19 Q23,19.6 23,18.3 V5.7 Q23,4.4 22,5 Z")
+    val Shuffle = glyph("Shuffle", "M16,3 L22,7 L16,11 V8 H15 Q13.8,8 12.6,9.8 L8.5,16.1 Q6.8,19 3,19 H2 V17 H3 Q5.6,17 7,14.9 L11,8.7 Q12.7,6 15,6 H16 Z M2,6 H3 Q6.5,6 8.2,8.7 L9.3,10.3 L8,12.2 L6.5,9.8 Q5.3,8 3,8 H2 Z M13,14.5 Q14,16.9 16,17 V14 L22,18 L16,22 V19 Q13.1,19 11.7,16.5 Z")
+    val Repeat = glyph("Repeat", "M16,2 L21,6 L16,10 V7 H7 Q4,7 4,10 V13 H2 V10 Q2,5 7,5 H16 Z M8,22 L3,18 L8,14 V17 H17 Q20,17 20,14 V11 H22 V14 Q22,19 17,19 H8 Z")
+    val Note = glyph("Note", "M9,5 L21,2.5 V16.8 C21,20.5 14,21.6 14,18 C14,15.6 17,14.5 19,15 V7 L11,8.8 V19 C11,22.7 4,23.5 4,20 C4,17.6 7,16.5 9,17 Z")
+    val Lyrics = glyph("Lyrics", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H12 L7,22 V18 H4 Q2,18 2,16 V5 Q2,3 4,3 Z M5,5 V15.8 H9 V18 L11.4,15.8 H19.8 V5 Z M7,8 H11 L9,12 H7.4 L8.3,10 H7 Z M13,8 H17 L15,12 H13.4 L14.3,10 H13 Z")
+    val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
+    val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")
+    val Volume = glyph("Volume", "M2,9 H6 L12,4 V20 L6,15 H2 Z M15,7 Q21,12 15,17 L14,15.5 Q18.5,12 14,8.5 Z M17,4 Q26,12 17,20 L16,18.5 Q23,12 16,5.5 Z")
+
+    private fun glyph(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+        addPath(PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black))
+    }.build()
+}

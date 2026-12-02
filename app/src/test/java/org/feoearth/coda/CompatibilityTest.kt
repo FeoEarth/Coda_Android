@@ -9,6 +9,21 @@ import org.junit.Test
 
 class CompatibilityTest {
     @Test
+    fun radarTilesKeepTheProvidersOrderAndOnlyLinkToValidPlaylists() {
+        fun item(id: String, title: String, valid: Boolean = true) = JSONObject()
+            .put("resources", org.json.JSONArray().put(JSONObject().put("resourceId", id).put("resourceType", "playlist").put("valid", valid)))
+            .put("uiElement", JSONObject().put("mainTitle", JSONObject().put("title", title)))
+        val items = org.json.JSONArray().put(item("2", "一首歌 | 私人雷达")).put(item("4", "风格雷达 | 推荐歌曲"))
+            .put(item("0", "缺少歌单")).put(item("2", "重复")).put(item("8", "已下架", false))
+        val blocks = org.json.JSONArray().put(JSONObject().put("code", "ANOTHER_MODULE").put("creatives", items))
+            .put(JSONObject().put("code", "CUSTOMIZE_PLAYLIST_MGC").put("creatives", items))
+        val radars = Netease.radarEntries(JSONObject().put("data", JSONObject().put("blocks", blocks)))
+        assertEquals(listOf(2L, 4L), radars.map { it.id })
+        assertEquals(listOf("私人雷达", "风格雷达"), radars.map { it.title })
+        assertEquals(listOf("一首歌", "推荐歌曲"), radars.map { it.subtitle })
+    }
+
+    @Test
     fun offlineResumesAtVerifiedHttpOffsetAndChecksEntireAudio() = kotlinx.coroutines.runBlocking {
         val audio = "Coda test audio".toByteArray()
         val checksum = java.security.MessageDigest.getInstance("MD5").digest(audio)

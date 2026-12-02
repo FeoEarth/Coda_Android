@@ -3,6 +3,7 @@ package org.feoearth.coda
 import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -11,13 +12,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
@@ -34,6 +32,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
@@ -44,18 +43,15 @@ import java.util.concurrent.Executor
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<CodaModel>()
+    private var pendingSearch by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         enableEdgeToEdge()
-        acceptMediaSearch(intent)
+        if (savedInstanceState == null) acceptMediaSearch(intent)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Color(0xFFFFA5AC), onPrimary = Color(0xFF541724),
-                background = Color(0xFF141115), surface = Color(0xFF201A21),
-                surfaceVariant = Color(0xFF302631), onSurface = Color(0xFFF8EFF6),
-                secondaryContainer = Color(0xFF492F3A), onSecondaryContainer = Color(0xFFFFDAE2),
-            )) { CodaScreen(model) }
+            CodaTheme { CodaScreen(model, pendingSearch) { pendingSearch = null } }
         }
     }
 
@@ -67,9 +63,11 @@ class MainActivity : ComponentActivity() {
     private fun acceptMediaSearch(intent: Intent) {
         if (intent.action != android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
         val query = intent.getStringExtra(android.app.SearchManager.QUERY)?.take(250) ?: return
-        model.search(query, CatalogKind.Songs)
+        pendingSearch = query.trim().takeIf(String::isNotEmpty)
     }
 }
+
+data class CatalogSearch(val keyword: String, val kind: CatalogKind, val provider: MusicProvider)
 
 data class DiscoveryState(
     val entries: List<CatalogEntry> = emptyList(), val tracks: List<Track> = emptyList(),
@@ -108,6 +106,12 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var discoveryJob: Job? = null
     private var libraryUpdateJob: Job? = null
     private var chartProvider: MusicProvider? = null
+    private var previewJob: Job? = null
+    private var previewEntry: CatalogEntry? = null
+    private var discoveryKey: Pair<String, Long?>? = null
+    private var personalHomeJob: Job? = null
+    private var personalHomeKey: Pair<Long, java.time.LocalDate>? = null
+    private var retryPersonalHome = false
     private val providerJobs = mutableMapOf<MusicProvider, Job>()
     private var accountJob: Job? = null
     private var collectionJob: Job? = null
@@ -151,6 +155,16 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var loadingCollection by mutableStateOf(false)
         private set
     var discovery by mutableStateOf<DiscoveryState>(DiscoveryState())
+        private set
+    var chartPreview by mutableStateOf(DiscoveryState())
+        private set
+    var radarPlaylists by mutableStateOf<List<CatalogEntry>>(emptyList())
+        private set
+    var dailyCover by mutableStateOf<String?>(null)
+        private set
+    var selectedProvider by mutableStateOf(MusicProvider.entries.firstOrNull {
+        it.name == library.preferences.getString("browse-provider", null)
+    } ?: MusicProvider.Netease)
         private set
     var cloudLibraryStatus by mutableStateOf<String?>(null)
         private set
@@ -234,7 +248,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var searching by mutableStateOf(false)
         private set
-    var submitted by mutableStateOf("")
+    var submitted by mutableStateOf<CatalogSearch?>(null)
         private set
     var searchError by mutableStateOf<String?>(null)
         private set
@@ -305,11 +319,30 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         duration = player.duration.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
     }
 
+    fun selectProvider(provider: MusicProvider) {
+        if (selectedProvider == provider) return
+        selectedProvider = provider
+        library.preferences.edit().putString("browse-provider", provider.name).apply()
+        clearSearch()
+        loadCharts(provider)
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        submitted = null
+        results = emptyList()
+        entries = emptyList()
+        searchError = null
+        searching = false
+    }
+
     fun search(raw: String, kind: CatalogKind, provider: MusicProvider = MusicProvider.Netease) {
         val keyword = raw.trim()
         if (keyword.isEmpty()) return
+        val request = CatalogSearch(keyword, kind, provider)
+        if (request == submitted && searchError == null) return
         searchJob?.cancel()
-        submitted = keyword
+        submitted = request
         results = emptyList()
         entries = emptyList()
         searchError = null
@@ -702,7 +735,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun loadDiscovery(mode: String) {
+    fun loadDiscovery(mode: String, force: Boolean = false) {
+        val key = mode to account?.id
+        if (!force && discoveryKey == key && discovery.error == null) return
+        discoveryKey = key
         discoveryJob?.cancel()
         discovery = DiscoveryState(loading = true)
         discoveryJob = viewModelScope.launch {
@@ -808,6 +844,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
         if (chartProvider == provider && (charts.isNotEmpty() || chartJob?.isActive == true)) return
         chartJob?.cancel()
+        previewJob?.cancel()
+        previewEntry = null
+        chartPreview = DiscoveryState()
         chartProvider = provider
         charts = emptyList()
         chartError = false
@@ -833,6 +872,53 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    fun loadPersonalHome() {
+        val profile = account?.takeIf { selectedProvider == MusicProvider.Netease }
+        val key = profile?.id?.let { it to java.time.LocalDate.now() }
+        if (personalHomeKey == key && !retryPersonalHome) return
+        personalHomeJob?.cancel()
+        personalHomeKey = key
+        retryPersonalHome = false
+        radarPlaylists = emptyList()
+        dailyCover = null
+        if (key == null) return
+        personalHomeJob = viewModelScope.launch {
+            val radar = async(Dispatchers.IO) { runCatching { Netease.radarPlaylists() } }
+            val daily = async(Dispatchers.IO) { runCatching { Netease.dailySongs().firstOrNull()?.artwork } }
+            val radarResult = radar.await()
+            val dailyResult = daily.await()
+            radarPlaylists = radarResult.getOrDefault(emptyList())
+            dailyCover = dailyResult.getOrNull()
+            retryPersonalHome = radarResult.isFailure || dailyResult.isFailure
+        }
+    }
+
+    fun loadChartPreview(entry: CatalogEntry) {
+        if (entry == previewEntry && chartPreview.error == null) return
+        previewJob?.cancel()
+        previewEntry = entry
+        chartPreview = DiscoveryState(loading = true)
+        previewJob = viewModelScope.launch {
+            try {
+                chartPreview = DiscoveryState(tracks = tracksFor(entry))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                chartPreview = DiscoveryState(error = "曲目加载失败")
+            }
+        }
+    }
+
+    private suspend fun tracksFor(entry: CatalogEntry): List<Track> = withContext(Dispatchers.IO) {
+        when (entry.provider) {
+            MusicProvider.Netease -> Netease.collection(entry)
+            MusicProvider.Bodian -> Bodian.collection(entry)
+            MusicProvider.Kugou -> Kugou.collection(entry)
+            MusicProvider.Qishui -> Qishui.collection(entry)
+            MusicProvider.QQ -> QQMusic.collection(entry)
+        }
+    }
+
     fun openCollection(entry: CatalogEntry) {
         collectionJob?.cancel()
         collection = entry
@@ -841,15 +927,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         loadingCollection = true
         collectionJob = viewModelScope.launch {
             try {
-                collectionTracks = withContext(Dispatchers.IO) {
-                    when (entry.provider) {
-                        MusicProvider.Netease -> Netease.collection(entry)
-                        MusicProvider.Bodian -> Bodian.collection(entry)
-                        MusicProvider.Kugou -> Kugou.collection(entry)
-                        MusicProvider.Qishui -> Qishui.collection(entry)
-                        MusicProvider.QQ -> QQMusic.collection(entry)
-                    }
-                }
+                collectionTracks = tracksFor(entry)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

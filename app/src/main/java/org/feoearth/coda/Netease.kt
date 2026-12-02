@@ -270,6 +270,26 @@ internal object Netease {
             .optJSONArray("result"), CatalogKind.Playlists,
     )
 
+    fun radarPlaylists(): List<CatalogEntry> = radarEntries(request("/pc/customize/block/page", JSONObject().put("newStyle", true)))
+
+    internal fun radarEntries(response: JSONObject): List<CatalogEntry> =
+        response.optJSONObject("data")?.optJSONArray("blocks").objects()
+            .filter { it.optString("code") == "CUSTOMIZE_PLAYLIST_MGC" }
+            .flatMap { it.optJSONArray("creatives").objects() }
+            .mapNotNull { creative ->
+                val entry = creative.optJSONArray("resources").objects().firstOrNull {
+                    it.optString("resourceType") in listOf("playlist", "list") && it.optBoolean("valid", true) && it.optLong("resourceId") > 0
+                } ?: return@mapNotNull null
+                val ui = creative.optJSONObject("uiElement")
+                val name = ui?.optJSONObject("mainTitle")?.stringOrNull("title") ?: "雷达歌单"
+                val left = name.substringBeforeLast('|').trim()
+                val right = name.substringAfterLast('|', "").trim()
+                val useRight = right.contains("雷达") || right.endsWith("歌单")
+                val cover = ui?.optJSONArray("images")?.optJSONObject(0)?.stringOrNull("imageUrl")?.replaceFirst("http://", "https://")
+                CatalogEntry(entry.getLong("resourceId"), if (useRight) right else left, if (useRight) left else right,
+                    cover, CatalogKind.Playlists)
+            }.distinctBy { it.id }
+
     fun dailySongs(): List<Track> = tracks(
         request("/v3/discovery/recommend/songs", JSONObject()).optJSONObject("data")?.optJSONArray("dailySongs"),
     )

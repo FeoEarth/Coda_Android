@@ -14,19 +14,24 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -35,244 +40,143 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.media3.common.Player
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
-private enum class Destination(val label: String) {
-    Search("搜索"), Discovery("推荐"), Charts("排行"), Favorites("收藏"), Local("本地")
-}
-
 @Composable
-fun CodaScreen(model: CodaModel) {
-    var destination by rememberSaveable { mutableStateOf(Destination.Search) }
+fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Unit) {
+    var tab by rememberSaveable { mutableStateOf(PhoneTab.Home) }
+    var page by rememberSaveable { mutableStateOf<PhonePage?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableStateOf(CatalogKind.Songs) }
-    var favoritesPanel by rememberSaveable { mutableStateOf("喜欢") }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-    var localPanel by rememberSaveable { mutableStateOf("文件") }
-    var provider by rememberSaveable { mutableStateOf(MusicProvider.Netease) }
-    var showAccount by rememberSaveable { mutableStateOf(false) }
-    var search by rememberSaveable { mutableStateOf("") }
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
-    val focusManager = LocalFocusManager.current
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showAccount by rememberSaveable { mutableStateOf(false) }
+    val provider = model.selectedProvider
+    val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
-    val window = LocalView.current
-    DisposableEffect(window, expanded, model.stayAwake) {
-        if (expanded && model.stayAwake) window.keepScreenOn = true
-        onDispose { window.keepScreenOn = false }
+    val pageStates = rememberSaveableStateHolder()
+    val dockHaze = rememberHazeState(blurEnabled = true)
+    val view = LocalView.current
+    val activity = androidx.activity.compose.LocalActivity.current
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val immersive = expanded || model.collection != null
+    SideEffect {
+        activity?.window?.let { window ->
+            val bars = androidx.core.view.WindowCompat.getInsetsController(window, view)
+            bars.isAppearanceLightStatusBars = !dark && !immersive
+            bars.isAppearanceLightNavigationBars = !dark && !immersive
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = !immersive
+            } else {
+                window.navigationBarColor = when {
+                    immersive -> android.graphics.Color.TRANSPARENT
+                    dark -> 0xB31B1B1B.toInt()
+                    else -> 0xE6FFFFFF.toInt()
+                }
+            }
+        }
     }
-    LaunchedEffect(model.cloudLibraryStatus) {
-        model.cloudLibraryStatus?.let { snackbar.showSnackbar(it) }
+    DisposableEffect(view, expanded, model.stayAwake) {
+        view.keepScreenOn = expanded && model.stayAwake
+        onDispose { view.keepScreenOn = false }
     }
-    val submit = { focusManager.clearFocus(); model.search(search, kind, provider) }
-    BackHandler(expanded || model.collection != null) {
-        if (expanded) expanded = false else model.closeCollection()
+    LaunchedEffect(pendingSearch) {
+        if (pendingSearch != null) {
+            expanded = false
+            model.closeCollection()
+            page = null
+            tab = PhoneTab.Explore
+            model.selectProvider(MusicProvider.Netease)
+            kind = CatalogKind.Songs
+            query = pendingSearch
+            consumeSearch()
+        }
     }
-    LaunchedEffect(destination, provider) { if (destination == Destination.Charts) model.loadCharts(provider) }
+    LaunchedEffect(tab, page, provider, model.account?.id) {
+        if (tab == PhoneTab.Home || model.account == null || provider != MusicProvider.Netease) model.loadPersonalHome()
+        if (tab == PhoneTab.Home || tab == PhoneTab.Explore || page == PhonePage.Charts) model.loadCharts(provider)
+        if (provider == MusicProvider.Netease && tab != PhoneTab.Library) {
+            model.loadDiscovery(when (page) {
+                PhonePage.Daily -> "每日推荐"
+                PhonePage.Radio -> "私人 FM"
+                else -> "歌单推荐"
+            })
+        }
+    }
+    LaunchedEffect(tab, query, kind, provider) {
+        if (tab == PhoneTab.Explore) {
+            if (query.isBlank() || provider == MusicProvider.Qishui) model.clearSearch() else {
+                delay(400)
+                model.search(query, kind, provider)
+            }
+        }
+    }
     LaunchedEffect(model.playing, expanded) {
         while (model.playing || expanded) {
             model.updatePosition()
             delay(if (expanded) 200 else 500)
         }
     }
+    LaunchedEffect(model.cloudLibraryStatus) { model.cloudLibraryStatus?.let { snackbar.showSnackbar(it) } }
+    LaunchedEffect(model.playbackError) { model.playbackError?.let { snackbar.showSnackbar(it) } }
 
-    if (showSettings) PlaybackSettings(model) { showSettings = false }
-    if (showAccount) {
-        AccountDialog(model, provider) {
-            showAccount = false
-            if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
+    val back = {
+        when {
+            expanded -> expanded = false
+            model.collection != null -> model.closeCollection()
+            page != null -> page = null
+            tab == PhoneTab.Explore && query.isNotEmpty() -> { query = ""; focus.clearFocus() }
+            else -> tab = PhoneTab.Home
         }
     }
+    BackHandler(immersive || page != null || tab != PhoneTab.Home, onBack = back)
+    if (showSettings) PlaybackSettings(model) { showSettings = false }
+    if (showAccount) AccountDialog(model, provider) {
+        showAccount = false
+        if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
+    }
+    val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = { if (!expanded) MiniPlayer(model) { expanded = true } },
+        bottomBar = {
+            if (!expanded && !keyboardVisible) PhoneDock(model, dockHaze, tab, onTab = {
+                focus.clearFocus()
+                model.closeCollection()
+                page = null
+                tab = it
+            }, openPlayer = { if (model.current != null) expanded = true })
+        },
     ) { padding ->
-        if (expanded) {
-            PlayerScreen(model, Modifier.padding(padding)) { expanded = false }
-        } else if (model.collection != null) {
-            CollectionScreen(model, Modifier.padding(padding))
-        } else {
-            Column(
-                Modifier.padding(padding).fillMaxSize(),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 22.dp, bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("Coda", fontWeight = FontWeight.Bold, fontSize = 38.sp, letterSpacing = (-1.8).sp)
-                    Spacer(Modifier.weight(1f))
-                    when (provider) {
-                        MusicProvider.Netease -> TextButton(onClick = { showAccount = true }) {
-                            Text(model.account?.nickname ?: "网易云账号", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        MusicProvider.Bodian, MusicProvider.Kugou, MusicProvider.Qishui, MusicProvider.QQ -> TextButton(onClick = { showAccount = true }) {
-                            Text(model.providerAccounts[provider]?.nickname ?: "${provider.label}账号",
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "设置") }
-                }
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Destination.entries.forEach { tab ->
-                        FilterChip(
-                            selected = destination == tab,
-                            onClick = { focusManager.clearFocus(); destination = tab },
-                            label = { Text(tab.label) },
-                        )
-                    }
-                }
-                if (destination == Destination.Search || destination == Destination.Charts) {
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        MusicProvider.entries.forEach { item ->
-                            FilterChip(
-                                selected = provider == item,
-                                onClick = {
-                                    provider = item
-                                    if (!item.hasCollections) kind = CatalogKind.Songs
-                                    val query = search.ifBlank { model.submitted }
-                                    if (query.isNotBlank() && item != MusicProvider.Qishui) model.search(query, kind, provider)
-                                },
-                                label = { Text(item.label) },
-                            )
-                        }
-                    }
-                }
-                if (destination == Destination.Search && provider == MusicProvider.Qishui) {
-                    CenterMessage {
-                        Text("从汽水音乐排行榜浏览歌曲")
-                        TextButton(onClick = { destination = Destination.Charts }) { Text("打开排行榜") }
-                    }
-                    return@Column
-                }
-                if (destination == Destination.Search) {
-                    OutlinedTextField(
-                        value = search, onValueChange = { search = it },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
-                        placeholder = { Text("搜索${provider.label}") },
-                        leadingIcon = { IconButton(onClick = submit, enabled = search.isNotBlank()) {
-                            Icon(Icons.Default.Search, "搜索")
-                        } },
-                        trailingIcon = {
-                            if (search.isNotEmpty()) IconButton(onClick = { search = "" }) {
-                                Icon(Icons.Default.Close, "清空搜索框")
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submit() }),
-                        singleLine = true, shape = RoundedCornerShape(18.dp),
-                    )
-                }
-                if (destination == Destination.Search && provider.hasCollections) {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CatalogKind.entries.forEach { category ->
-                            FilterChip(
-                                selected = kind == category,
-                                onClick = {
-                                    kind = category
-                                    if (search.isNotBlank()) model.search(search, category, provider)
-                                },
-                                label = { Text(category.label) },
-                            )
-                        }
-                    }
-                }
-                if (destination == Destination.Local) {
-                    Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        listOf("文件", "下载").forEach { tab ->
-                            FilterChip(localPanel == tab, { localPanel = tab }, label = { Text(tab) })
-                        }
-                    }
-                    if (localPanel == "下载") {
-                        DownloadsScreen(model)
-                        return@Column
-                    }
-                    if (localPanel == "文件") {
-                        Button(
-                            onClick = { picker.launch(arrayOf("audio/*")) },
-                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Default.Add, null, Modifier.size(18.dp))
-                            Text("导入音频", Modifier.padding(start = 6.dp))
-                        }
-                        model.libraryError?.let { Text(it, Modifier.padding(horizontal = 24.dp), color = MaterialTheme.colorScheme.error) }
-                    }
-                }
-                if (destination == Destination.Discovery) {
-                    DiscoveryScreen(model)
-                    return@Column
-                }
-                if (destination == Destination.Favorites) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("喜欢", "最近播放").forEach { item ->
-                            FilterChip(favoritesPanel == item, { favoritesPanel = item }, label = { Text(item) })
-                        }
-                        if (favoritesPanel == "最近播放" && model.history.isNotEmpty()) {
-                            Spacer(Modifier.weight(1f))
-                            TextButton(onClick = model::clearHistory) { Text("清空") }
-                        }
-                    }
-                }
-                val tracks = when (destination) {
-                    Destination.Search -> model.results
-                    Destination.Charts, Destination.Discovery -> emptyList()
-                    Destination.Favorites -> if (favoritesPanel == "最近播放") model.history else model.favorites
-                    Destination.Local -> model.local
-                }
-                when {
-                    destination == Destination.Search && model.searching ->
-                        CenterMessage { CircularProgressIndicator(Modifier.size(32.dp)) }
-                    destination == Destination.Search && model.searchError != null -> CenterMessage {
-                        Text(model.searchError.orEmpty())
-                        TextButton(onClick = { model.search(model.submitted, kind, provider) }) { Text("重试") }
-                    }
-                    destination == Destination.Charts && model.loadingCharts ->
-                        CenterMessage { CircularProgressIndicator(Modifier.size(32.dp)) }
-                    destination == Destination.Charts && model.chartError -> CenterMessage {
-                        Text("排行榜加载失败")
-                        TextButton(onClick = { model.loadCharts(provider) }) { Text("重试") }
-                    }
-                    destination == Destination.Charts && model.charts.isNotEmpty() -> CatalogList(model.charts, model)
-                    destination == Destination.Search && model.entries.isNotEmpty() -> CatalogList(model.entries, model)
-                    tracks.isEmpty() -> CenterMessage {
-                        Text(when (destination) {
-                            Destination.Search -> if (model.submitted.isBlank()) "输入歌曲或歌手名称" else "未找到相关歌曲"
-                            Destination.Charts -> "暂无排行榜"
-                            Destination.Discovery -> "暂无推荐"
-                            Destination.Favorites -> if (favoritesPanel == "最近播放") "暂无播放记录" else "收藏的歌曲会出现在这里"
-                            Destination.Local -> when {
-                                localPanel == "文件" -> "导入设备上的音频文件，随时播放"
-                                model.account == null -> "登录网易云音乐后查看下载"
-                                else -> "暂无已完成的下载"
-                            }
-                        }, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    else -> key(destination, model.submitted) {
-                        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
-                            itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
-                                TrackRow(track, model, { model.play(tracks, index) },
-                                    if (destination == Destination.Local && localPanel == "文件") ({ model.removeLocal(track) }) else null)
-                            }
-                        }
-                    }
-                }
+        when {
+            expanded -> PlayerScreen(model) { expanded = false }
+            model.collection != null -> {
+                val origin = page?.title ?: if (tab == PhoneTab.Explore && query.isNotBlank()) "搜索：${query.trim()}" else tab.title
+                CollectionScreen(model, Modifier.fillMaxSize().hazeSource(dockHaze), padding.calculateBottomPadding(), origin)
+            }
+            else -> Box(Modifier.fillMaxSize().hazeSource(dockHaze).background(MaterialTheme.colorScheme.background)
+                .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+                PhonePages(model, pageStates, tab, page, query, kind, padding.calculateBottomPadding(),
+                    onPage = { focus.clearFocus(); page = it }, onBack = back,
+                    onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
+                        focus.clearFocus()
+                        if (query.isNotBlank()) model.search(query, kind, provider)
+                    }, onProvider = {
+                        if (!it.hasCollections) kind = CatalogKind.Songs
+                        model.selectProvider(it)
+                    }, onAccount = { showAccount = true }, onSettings = { showSettings = true })
             }
         }
     }
@@ -551,57 +455,7 @@ private fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
 }
 
 @Composable
-private fun DiscoveryScreen(model: CodaModel) {
-    var mode by rememberSaveable { mutableStateOf("歌单推荐") }
-    val loggedIn = model.account != null
-    LaunchedEffect(mode, loggedIn) {
-        if (!loggedIn && mode != "歌单推荐") mode = "歌单推荐" else model.loadDiscovery(mode)
-    }
-    val state = model.discovery
-    Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("歌单推荐", "每日推荐", "私人 FM").forEach { item ->
-            FilterChip(selected = mode == item, onClick = { mode = item }, label = { Text(item) },
-                enabled = item == "歌单推荐" || loggedIn)
-        }
-    }
-    when {
-        state.loading -> CenterMessage { CircularProgressIndicator(Modifier.size(30.dp)) }
-        state.error != null -> CenterMessage {
-            Text(state.error)
-            TextButton(onClick = { model.loadDiscovery(mode) }) { Text("重试") }
-        }
-        state.entries.isNotEmpty() -> CatalogList(state.entries, model)
-        state.tracks.isNotEmpty() -> Column(Modifier.padding(horizontal = 16.dp)) {
-            Button(onClick = { model.play(state.tracks, 0) }) { Text("播放全部") }
-            LazyColumn {
-                itemsIndexed(state.tracks, key = { _, track -> track.id }) { index, track ->
-                    TrackRow(track, model, { model.play(state.tracks, index) })
-                }
-            }
-        }
-        else -> CenterMessage { Text("暂无推荐") }
-    }
-}
-
-@Composable
-private fun CatalogList(entries: List<CatalogEntry>, model: CodaModel) {
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 24.dp, vertical = 8.dp)) {
-        itemsIndexed(entries, key = { _, entry -> entry.id }) { _, entry ->
-            val track = entry.displayTrack()
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                    .clickable { model.openCollection(entry) }.padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Artwork(track, Modifier.size(50.dp))
-                SongText(track, Modifier.padding(start = 12.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
+private fun CollectionScreen(model: CodaModel, modifier: Modifier, bottom: androidx.compose.ui.unit.Dp, origin: String) {
     val entry = model.collection ?: return
     var confirmDelete by remember(entry) { mutableStateOf(false) }
     var batchDownload by remember(entry) { mutableStateOf(false) }
@@ -630,41 +484,59 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
         }) { Text("删除") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
     )
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = model::closeCollection) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-            }
-            Text(if (entry.isChart) "排行榜" else entry.kind.label,
-                style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
-                Text("删除歌单", color = MaterialTheme.colorScheme.error)
-            }
-        }
-        if (editable) model.cloudLibraryStatus?.let { Text(it, Modifier.padding(horizontal = 8.dp)) }
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Artwork(entry.displayTrack(), Modifier.size(78.dp))
-            SongText(entry.displayTrack(), Modifier.padding(start = 14.dp))
-        }
-        when {
-            model.loadingCollection -> CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) }
-            model.collectionError -> CenterMessage {
-                Text("曲目加载失败")
-                TextButton(onClick = { model.openCollection(entry) }) { Text("重试") }
-            }
-            model.collectionTracks.isEmpty() -> CenterMessage { Text("暂无歌曲") }
-            else -> {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { model.play(model.collectionTracks, 0) }) { Text("播放全部") }
-                    if (model.collectionTracks.any(model::canDownload)) {
-                        OutlinedButton(onClick = { batchDownload = true }) { Text("下载全部") }
+    var filter by rememberSaveable(entry.provider, entry.kind, entry.id) { mutableStateOf("") }
+    val tracks = remember(model.collectionTracks, filter) {
+        val text = filter.trim()
+        if (text.isEmpty()) model.collectionTracks
+        else model.collectionTracks.filter { it.title.contains(text, true) || it.artist.contains(text, true) }
+    }
+    val focus = LocalFocusManager.current
+    MaterialTheme(colorScheme = CodaNight) {
+        Surface(modifier, color = Color.Black, contentColor = Color.White) {
+            Box(contentAlignment = Alignment.TopCenter) {
+                ArtworkBackdrop(entry.artwork)
+                Column(Modifier.widthIn(max = 700.dp).fillMaxSize().statusBarsPadding().imePadding()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        BackLabel(origin, model::closeCollection)
+                        Spacer(Modifier.weight(1f))
+                        if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
+                            Text("删除歌单")
+                        }
                     }
-                }
-                LazyColumn {
-                    itemsIndexed(model.collectionTracks, key = { _, track -> track.id }) { index, track ->
-                        TrackRow(track, model, { model.play(model.collectionTracks, index) },
-                            remove = if (editable) ({ model.changeCloudPlaylist(entry, track, add = false) }) else null,
-                            removeLabel = "从歌单移除")
+                    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = bottom + 16.dp)) {
+                        item {
+                            SearchField(filter, { filter = it }, "在曲目中搜索", { focus.clearFocus() })
+                            Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Artwork(entry.displayTrack(), Modifier.widthIn(max = 400.dp).fillMaxWidth(.72f).aspectRatio(1f), 14.dp, 768)
+                                Text(entry.title, Modifier.padding(top = 15.dp), fontSize = 22.sp, lineHeight = 27.sp,
+                                    fontWeight = FontWeight.Bold, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                                if (entry.subtitle.isNotBlank()) MutedText(entry.subtitle)
+                                if (model.collectionTracks.isNotEmpty()) {
+                                    Text("${model.collectionTracks.size} 首歌曲", color = Color.White.copy(alpha = .66f),
+                                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+                                    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Button(onClick = { model.play(model.collectionTracks, 0) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                                            Icon(Icons.Default.PlayArrow, null); Text("播放全部")
+                                        }
+                                        if (model.collectionTracks.any(model::canDownload)) OutlinedButton(onClick = { batchDownload = true }) {
+                                            Text("下载全部", color = Color.White)
+                                        }
+                                    }
+                                }
+                            }
+                            if (editable) model.cloudLibraryStatus?.let { MutedText(it) }
+                        }
+                        when {
+                            model.loadingCollection -> item { CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) } }
+                            model.collectionError -> item { TextButton(onClick = { model.openCollection(entry) }) { Text("曲目加载失败，重试") } }
+                            tracks.isEmpty() -> item { MutedText(if (filter.isBlank()) "暂无歌曲" else "没有找到相关曲目") }
+                            else -> itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+                                TrackRow(track, model, { model.play(tracks, index) },
+                                    remove = if (editable) ({ model.changeCloudPlaylist(entry, track, add = false) }) else null,
+                                    removeLabel = "从歌单移除")
+                            }
+                        }
                     }
                 }
             }
@@ -673,7 +545,7 @@ private fun CollectionScreen(model: CodaModel, modifier: Modifier) {
 }
 
 @Composable
-private fun DownloadsScreen(model: CodaModel) {
+internal fun DownloadsScreen(model: CodaModel) {
     if (model.downloadTasks.isEmpty() && model.downloaded.isEmpty()) {
         CenterMessage { Text("暂无下载") }
         return
@@ -716,7 +588,7 @@ private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun TrackRow(
+internal fun TrackRow(
     track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
     removeLabel: String = "从本地列表移除",
 ) {
@@ -745,13 +617,15 @@ private fun TrackRow(
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
-            .clickable(onClick = play).padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+            .clickable(onClick = play).padding(vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Artwork(track, Modifier.size(48.dp))
+        Artwork(track, Modifier.size(44.dp), pixels = 128)
         SongText(track, Modifier.weight(1f).padding(start = 12.dp))
+        if (track.duration > 0) Text(timeText(track.duration), fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp))
         Box {
-            IconButton(onClick = { actions = true }) { Icon(Icons.Default.MoreVert, "歌曲操作") }
+            IconButton(onClick = { actions = true }, modifier = Modifier.size(36.dp)) { Icon(PlayerIcons.More, "歌曲操作", Modifier.size(20.dp)) }
             DropdownMenu(expanded = actions, onDismissRequest = { actions = false }) {
                 val favorite = model.favorites.any { it.id == track.id }
                 DropdownMenuItem(text = { Text(if (favorite) "取消收藏" else "收藏歌曲") }, onClick = {
@@ -815,7 +689,7 @@ private fun TrackRow(
 }
 
 @Composable
-private fun SongText(track: Track, modifier: Modifier = Modifier) {
+internal fun SongText(track: Track, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
         val subtitle = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · ")
@@ -827,126 +701,31 @@ private fun SongText(track: Track, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun Artwork(track: Track, modifier: Modifier = Modifier) {
+internal fun Artwork(track: Track, modifier: Modifier = Modifier, radius: androidx.compose.ui.unit.Dp = 6.dp, pixels: Int = 384) {
     Box(
-        modifier.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.secondaryContainer),
+        modifier.drawWithCache {
+            // Clip the pixels when recording the backdrop too. Android 9 can lose layer outlines on replay.
+            val corners = Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(radius.toPx()))) }
+            onDrawWithContent { clipPath(corners) { this@onDrawWithContent.drawContent() } }
+        }.background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {
-        Text("♪", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+        Icon(PlayerIcons.Note, null, Modifier.fillMaxSize(.38f), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f))
         if (track.artwork != null) AsyncImage(
-            model = track.artwork, contentDescription = null,
+            model = remember(track.artwork, pixels) { coverUrl(track.artwork, pixels) }, contentDescription = null,
             modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
         )
     }
 }
 
-@Composable
-private fun MiniPlayer(model: CodaModel, open: () -> Unit) {
-    val track = model.current ?: return
-    Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface, tonalElevation = 5.dp) {
-        Column(Modifier.navigationBarsPadding()) {
-            HorizontalDivider()
-            Row(
-                Modifier.fillMaxWidth().clickable(onClick = open).padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Artwork(track, Modifier.size(44.dp))
-                SongText(track, Modifier.weight(1f).padding(start = 12.dp))
-                PlayButton(model)
-                TextButton(onClick = model::next) { Text("下一首") }
-            }
-            model.playbackError?.let { Text(it, Modifier.padding(start = 16.dp, bottom = 8.dp), color = MaterialTheme.colorScheme.error) }
-        }
-    }
+internal fun coverUrl(url: String, pixels: Int): String {
+    val parsed = url.toHttpUrlOrNull() ?: return url
+    if (!parsed.host.endsWith(".music.126.net")) return url
+    return parsed.newBuilder().scheme("https").setQueryParameter("param", "${pixels}y${pixels}").build().toString()
 }
 
 @Composable
-private fun PlayButton(model: CodaModel) {
-    IconButton(onClick = model::togglePlay) {
-        when {
-            model.buffering -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-            model.playing -> Text("▮▮", color = MaterialTheme.colorScheme.primary, fontSize = 18.sp)
-            else -> Icon(Icons.Default.PlayArrow, "播放", tint = MaterialTheme.colorScheme.primary)
-        }
-    }
-}
-
-@Composable
-private fun PlayerScreen(model: CodaModel, modifier: Modifier, close: () -> Unit) {
-    var panel by rememberSaveable { mutableStateOf("封面") }
-    val track = model.current
-    LaunchedEffect(track?.id, panel) { if (panel == "歌词") model.loadLyrics(track) }
-    Column(modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-            Text("正在播放", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            if (track != null) {
-                val favorite = model.favorites.any { it.id == track.id }
-                IconButton(onClick = { model.favorite(track) }) {
-                    Icon(if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                        if (favorite) "取消收藏" else "收藏", tint = MaterialTheme.colorScheme.primary)
-                }
-            }
-        }
-        if (track != null) Row(
-            Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Artwork(track, Modifier.size(68.dp))
-            SongText(track, Modifier.weight(1f).padding(start = 16.dp))
-        }
-        SeekBar(model)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = model::previous) { Text("上一首") }
-            PlayButton(model)
-            TextButton(onClick = model::next) { Text("下一首") }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            TextButton(onClick = model::cycleRepeat) {
-                Text(when (model.repeatMode) {
-                    Player.REPEAT_MODE_ONE -> "单曲循环"
-                    Player.REPEAT_MODE_ALL -> "列表循环"
-                    else -> "顺序播放"
-                })
-            }
-            TextButton(onClick = model::toggleShuffle) { Text(if (model.shuffle) "随机开启" else "随机关闭") }
-        }
-        model.playbackError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("封面", "歌词", "待播", "评论").forEach { tab ->
-                FilterChip(selected = panel == tab, onClick = { panel = tab }, label = { Text(tab) })
-            }
-        }
-        when (panel) {
-            "待播" -> QueuePanel(model)
-            "评论" -> CommentsPanel(model, track)
-            "歌词" -> LyricsPanel(model, track)
-            else -> if (track != null) BoxWithConstraints(
-                Modifier.fillMaxSize(), contentAlignment = Alignment.Center,
-            ) {
-                Artwork(track, Modifier.size(minOf(maxWidth, maxHeight, 290.dp)).padding(12.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun SeekBar(model: CodaModel) {
-    var seeking by remember(model.current?.id) { mutableStateOf<Float?>(null) }
-    val limit = model.duration.coerceAtLeast(1)
-    Slider(
-        value = seeking ?: (model.position.toDouble() / limit).toFloat().coerceIn(0f, 1f),
-        onValueChange = { seeking = it },
-        onValueChangeFinished = { seeking?.let { model.seek((it * limit).toLong()) }; seeking = null },
-        enabled = model.duration > 0L,
-    )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(timeText(seeking?.let { (it * limit).toLong() } ?: model.position), style = MaterialTheme.typography.labelSmall)
-        Text(timeText(model.duration), style = MaterialTheme.typography.labelSmall)
-    }
-}
-
-@Composable
-private fun LyricsPanel(model: CodaModel, track: Track?) {
+internal fun LyricsPanel(model: CodaModel, track: Track?) {
     val timing = model.position + model.lyricOffset
     val active = Lyrics.activeIndex(model.lyrics, timing)
     var offsetMenu by remember(track?.id) { mutableStateOf(false) }
@@ -998,7 +777,7 @@ private fun LyricsPanel(model: CodaModel, track: Track?) {
             itemsIndexed(model.lyrics) { index, line ->
                 Column(Modifier.fillMaxWidth().clickable { model.seek((line.time - model.lyricOffset).coerceAtLeast(0L)) }.padding(vertical = 9.dp)) {
                     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-                    val highlighted = MaterialTheme.colorScheme.primary
+                    val highlighted = Color.White
                     if (index == active && line.syllables.isNotEmpty()) {
                         val annotated = buildAnnotatedString {
                             line.syllables.forEach { unit ->
@@ -1007,9 +786,9 @@ private fun LyricsPanel(model: CodaModel, track: Track?) {
                                 }
                             }
                         }
-                        Text(annotated, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text(annotated, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold)
                     } else {
-                        Text(line.text, fontSize = 20.sp,
+                        Text(line.text, fontSize = 28.sp, lineHeight = 35.sp,
                             fontWeight = if (index == active) FontWeight.Bold else FontWeight.Normal,
                             color = if (index == active) highlighted else muted)
                     }
@@ -1022,7 +801,7 @@ private fun LyricsPanel(model: CodaModel, track: Track?) {
 }
 
 @Composable
-private fun CommentsPanel(model: CodaModel, track: Track?) {
+internal fun CommentsPanel(model: CodaModel, track: Track?) {
     if (track == null || track.localUri != null) {
         CenterMessage { Text("本地歌曲没有平台评论") }
         return
@@ -1112,7 +891,7 @@ private fun CommentsPanel(model: CodaModel, track: Track?) {
 }
 
 @Composable
-private fun QueuePanel(model: CodaModel) {
+internal fun QueuePanel(model: CodaModel) {
     LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
         itemsIndexed(model.queue) { index, track ->
             Row(
@@ -1121,7 +900,7 @@ private fun QueuePanel(model: CodaModel) {
                     .clickable { model.seekQueue(index) }.padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Artwork(track, Modifier.size(40.dp))
+                Artwork(track, Modifier.size(40.dp), pixels = 128)
                 SongText(track, Modifier.weight(1f).padding(start = 12.dp))
                 var menu by remember(index, track.id) { mutableStateOf(false) }
                 Box {
@@ -1146,7 +925,7 @@ private fun QueuePanel(model: CodaModel) {
     }
 }
 
-private fun timeText(milliseconds: Long): String {
+internal fun timeText(milliseconds: Long): String {
     val seconds = milliseconds / 1_000
     return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
 }
