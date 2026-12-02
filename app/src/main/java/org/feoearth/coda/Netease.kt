@@ -426,7 +426,9 @@ internal object Netease {
         throw TrackUnavailable()
     }
 
-    private fun requestStream(id: Long, quality: AudioQuality): URI {
+    fun preview(id: Long): URI = requestStream(id, AudioQuality.Standard, preview = true)
+
+    private fun requestStream(id: Long, quality: AudioQuality, preview: Boolean = false): URI {
         val path = "/song/enhance/player/url/v1"
         val payload = JSONObject().put("ids", "[$id]").put("level", quality.wire)
             .put("encodeType", if (quality >= AudioQuality.Lossless) "flac" else "mp3")
@@ -439,8 +441,14 @@ internal object Netease {
             request(path, payload, cookies, profile = if (cookies.isEmpty()) emptyMap() else DESKTOP)
         }
         val item = response.optJSONArray("data")?.optJSONObject(0) ?: throw TrackUnavailable()
+        return playbackAddress(item, id, preview)
+    }
+
+    internal fun playbackAddress(item: JSONObject, id: Long, preview: Boolean): URI {
         val address = item.stringOrNull("url") ?: throw TrackUnavailable()
-        if (item.optInt("code") != 200 || !item.isNull("freeTrialInfo")) throw TrackUnavailable()
+        val correctKind = if (preview) item.optJSONObject("freeTrialInfo") != null
+        else item.isNull("freeTrialInfo")
+        if (item.optLong("id", id) != id || item.optInt("code") != 200 || !correctKind) throw TrackUnavailable()
         val mediaUri = runCatching { URI(address.replaceFirst("http://", "https://")) }.getOrNull()
         return mediaUri?.takeIf { it.scheme == "https" && it.host != null } ?: throw TrackUnavailable()
     }

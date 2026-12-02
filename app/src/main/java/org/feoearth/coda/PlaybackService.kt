@@ -19,6 +19,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -44,6 +48,7 @@ private const val BODIAN_SCHEME = "coda-bodian"
 private const val ATTEMPT_KEY = "coda-attempt"
 private val platformSchemes = setOf(NETEASE_SCHEME, QQ_SCHEME, QISHUI_SCHEME, KUGOU_SCHEME, BODIAN_SCHEME)
 private const val TRACK_KEY = "coda.track"
+internal const val PREVIEW_KEY = "coda.preview"
 private const val LIBRARY_ROOT = "coda.library"
 internal const val SLEEP_TIMER = "coda.sleep.timer"
 internal const val MIX_AUDIO = "coda.audio.mix"
@@ -74,7 +79,10 @@ private fun Track.mediaItem(attempt: PlaybackAttempt): MediaItem {
         .setIsPlayable(true).setIsBrowsable(false)
         .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
         .setArtworkUri(artwork?.let(Uri::parse))
-        .setExtras(Bundle().apply { putString(TRACK_KEY, toJson().toString()) })
+        .setExtras(Bundle().apply {
+            putString(TRACK_KEY, toJson().toString())
+            putBoolean(PREVIEW_KEY, attempt == PlaybackAttempt.Preview)
+        })
         .build()
     return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata).setCustomCacheKey(toJson().toString()).build()
 }
@@ -145,7 +153,11 @@ class PlaybackService : MediaLibraryService() {
             val attempt = if (request.uri.scheme in platformSchemes) request.uri.playbackAttempt()
             else PlaybackAttempt.Official
             val quality = AudioQuality.fromWire(library.preferences.getString("audio-quality", null))
-            if (attempt == PlaybackAttempt.Official || attempt == PlaybackAttempt.Refresh) {
+            if (attempt == PlaybackAttempt.Preview) {
+                val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
+                request.withUri(Uri.parse(Netease.preview(id).toASCIIString()))
+                    .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
+            } else if (attempt == PlaybackAttempt.Official || attempt == PlaybackAttempt.Refresh) {
                 val allowOffline = attempt == PlaybackAttempt.Official
                 when (request.uri.scheme) {
                     NETEASE_SCHEME -> {
@@ -209,7 +221,16 @@ class PlaybackService : MediaLibraryService() {
                     else super.getRetryDelayMsFor(loadErrorInfo)
             },
         )
-        player = ExoPlayer.Builder(this).setMediaSourceFactory(mediaSource).build()
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(TeeAudioProcessor(PlaybackSpectrum())))
+                .build()
+        }
+        player = ExoPlayer.Builder(this, renderers).setMediaSourceFactory(mediaSource).build()
         setAudioMix(library.preferences.getBoolean(MIX_AUDIO, false))
         library.preferences.edit().remove("sleep-deadline").apply()
         player.setHandleAudioBecomingNoisy(true)
@@ -271,7 +292,8 @@ class PlaybackService : MediaLibraryService() {
             ) return@post
 
             // Start a fresh MediaSource and resume by time. Mirrors can have different formats and byte offsets.
-            val position = player.contentPosition
+            val position = if (failedIndex == currentIndex && next == PlaybackAttempt.Preview) 0L
+            else player.contentPosition
             player.replaceMediaItem(failedIndex, track.mediaItem(next))
             player.seekTo(currentIndex, position)
             player.prepare()
@@ -375,9 +397,10 @@ class PlaybackService : MediaLibraryService() {
 
     private fun saveQueue() {
         val tracks = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).track() }
+        val preview = player.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
         library.preferences.edit().putString("queue", tracks.encoded())
             .putInt("queue-index", player.currentMediaItemIndex)
-            .putLong("queue-position", player.currentPosition)
+            .putLong("queue-position", if (preview) 0L else player.currentPosition)
             .apply()
     }
 

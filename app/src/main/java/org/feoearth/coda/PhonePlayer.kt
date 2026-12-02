@@ -82,7 +82,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun PhoneDock(
     model: CodaModel, haze: HazeState, selected: PhoneTab, onTab: (PhoneTab) -> Unit,
-    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit,
+    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit, showTabs: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     val track = model.current
@@ -109,7 +109,7 @@ internal fun PhoneDock(
                         Column(Modifier.padding(start = 10.dp)) {
                             Text(track?.title ?: "未在播放", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(track?.artist?.ifBlank { "Coda" } ?: "Coda", fontSize = 12.sp, lineHeight = 15.sp,
+                            Text(if (model.playingPreview) "试听片段" else track?.artist?.ifBlank { "Coda" } ?: "Coda", fontSize = 12.sp, lineHeight = 15.sp,
                                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
@@ -121,7 +121,7 @@ internal fun PhoneDock(
                     DockControl(PlayerIcons.Next, "下一首", track != null, model::next)
                 }
             }
-            DockSurface(haze) {
+            if (showTabs) DockSurface(haze) {
                 val changeTab by rememberUpdatedState(onTab)
                 val activeTab by rememberUpdatedState(selected)
                 val direction = LocalLayoutDirection.current
@@ -237,7 +237,7 @@ internal fun PlayerScreen(model: CodaModel, expanded: Boolean, close: () -> Unit
         onSurfaceVariant = Color(0xFFBFBFC5))) {
         Surface(color = Color.Black, contentColor = Color.White) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                ArtworkBackdrop(track?.artwork)
+                FluidArtwork(track?.artwork, expanded, model.playing)
                 val landscape = maxWidth > maxHeight
                 val details: @Composable (Boolean) -> Unit = { showLyrics ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -248,7 +248,8 @@ internal fun PlayerScreen(model: CodaModel, expanded: Boolean, close: () -> Unit
                         Column(Modifier.weight(1f)) {
                             Text(track?.title ?: "未在播放", fontSize = 21.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(track?.artist.orEmpty(), fontSize = 17.sp, lineHeight = 21.sp, color = Color.White.copy(alpha = .73f),
+                            Text(listOfNotNull(track?.artist?.takeIf(String::isNotBlank),
+                                "试听片段".takeIf { model.playingPreview }).joinToString(" · "), fontSize = 17.sp, lineHeight = 21.sp, color = Color.White.copy(alpha = .73f),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (track != null) {

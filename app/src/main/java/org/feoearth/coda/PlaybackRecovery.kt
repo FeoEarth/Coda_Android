@@ -7,7 +7,8 @@ internal enum class PlaybackAttempt(val provider: MusicProvider? = null) {
     Netease(MusicProvider.Netease),
     QQ(MusicProvider.QQ),
     Kugou(MusicProvider.Kugou),
-    Bodian(MusicProvider.Bodian);
+    Bodian(MusicProvider.Bodian),
+    Preview;
 
     fun next(
         track: Track, unavailable: Boolean, customEnabled: Boolean, alternatesEnabled: Boolean,
@@ -25,6 +26,7 @@ internal enum class PlaybackAttempt(val provider: MusicProvider? = null) {
                 Official -> false
                 Refresh -> !unavailable
                 Custom -> customEnabled && original != MusicProvider.Qishui
+                Preview -> original == MusicProvider.Netease && track.id.toLongOrNull()?.let { it > 0 } == true
                 else -> alternatesEnabled && track.canMatchPlaybackSource() && attempt.provider != original
             }
         }

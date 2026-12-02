@@ -178,58 +178,71 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
     }
     val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
-    Box(Modifier.fillMaxSize()) {
+    val selectTab: (PhoneTab) -> Unit = {
+        focus.clearFocus()
+        navigation = navigation.select(it)
+    }
+    val selectProvider: (MusicProvider) -> Unit = {
+        if (provider != it) navigation = navigation.copy(destinations = emptyMap())
+        if (!it.hasCollections) kind = CatalogKind.Songs
+        model.selectProvider(it)
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
         Scaffold(
             modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                if (!keyboardVisible) PhoneDock(model, dockHaze, tab, onTab = {
-                    focus.clearFocus()
-                    navigation = navigation.select(it)
-                }, openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it })
+                if (!keyboardVisible) PhoneDock(model, dockHaze, tab, onTab = selectTab,
+                    openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it },
+                    showTabs = !sidebar)
             },
         ) { padding ->
             val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
-            Box(Modifier.fillMaxSize().hazeSource(dockHaze)) {
-                routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
-                    if (initialState.tab != targetState.tab) {
-                        fadeIn(snap()) togetherWith fadeOut(snap())
-                    } else if (targetState.depth > initialState.depth) {
-                        slideInHorizontally(tween(285)) { it * direction } togetherWith
-                            slideOutHorizontally(tween(285)) { -it * direction / 4 }
-                    } else {
-                        (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
-                            slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
-                    }
-                }, contentKey = { it.collectionStateKey ?: "${it.tab}/${it.page}" }) { destination ->
-                    val bottom = padding.calculateBottomPadding()
-                    val entry = destination.collection
-                    val semanticVisibility = if (destination != route) Modifier.clearAndSetSemantics {} else Modifier
-                    if (entry != null) {
-                        val origin = destination.page?.title ?: if (destination.tab == PhoneTab.Explore && query.isNotBlank()) {
-                            "搜索：${query.trim()}"
-                        } else destination.tab.title
-                        pageStates.SaveableStateProvider(requireNotNull(destination.collectionStateKey)) {
-                            CollectionScreen(model, entry, semanticVisibility.fillMaxSize(), bottom, origin, back,
-                                onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) })
+            Row(Modifier.fillMaxSize().hazeSource(dockHaze)) {
+                if (sidebar) {
+                    TabletNavigation(tab, provider, selectTab, selectProvider,
+                        onAccount = { showAccount = true }, onSettings = { showSettings = true },
+                        bottom = padding.calculateBottomPadding())
+                    VerticalDivider()
+                }
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
+                        if (initialState.tab != targetState.tab) {
+                            fadeIn(snap()) togetherWith fadeOut(snap())
+                        } else if (targetState.depth > initialState.depth) {
+                            slideInHorizontally(tween(285)) { it * direction } togetherWith
+                                slideOutHorizontally(tween(285)) { -it * direction / 4 }
+                        } else {
+                            (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
+                                slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
                         }
-                    } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
-                        .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-                        PhonePages(model, pageStates, destination.tab, destination.page, query, kind, bottom,
-                            onPage = {
-                                focus.clearFocus()
-                                navigation = navigation.replace(destination.copy(page = it))
-                            }, onCollection = openCollection, onBack = back,
-                            onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
-                                focus.clearFocus()
-                                if (query.isNotBlank()) model.search(query, kind, provider)
-                            }, onProvider = {
-                                if (provider != it) navigation = navigation.copy(destinations = emptyMap())
-                                if (!it.hasCollections) kind = CatalogKind.Songs
-                                model.selectProvider(it)
-                            }, onAccount = { showAccount = true }, onSettings = { showSettings = true })
+                    }, contentKey = { it.collectionStateKey ?: "${it.tab}/${it.page}" }) { destination ->
+                        val bottom = padding.calculateBottomPadding()
+                        val entry = destination.collection
+                        val semanticVisibility = if (destination != route) Modifier.clearAndSetSemantics {} else Modifier
+                        if (entry != null) {
+                            val origin = destination.page?.title ?: if (destination.tab == PhoneTab.Explore && query.isNotBlank()) {
+                                "搜索：${query.trim()}"
+                            } else destination.tab.title
+                            pageStates.SaveableStateProvider(requireNotNull(destination.collectionStateKey)) {
+                                CollectionScreen(model, entry, semanticVisibility.fillMaxSize(), bottom, origin, back,
+                                    onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) })
+                            }
+                        } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                            .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+                            PhonePages(model, pageStates, destination.tab, destination.page, query, kind, bottom,
+                                onPage = {
+                                    focus.clearFocus()
+                                    navigation = navigation.replace(destination.copy(page = it))
+                                }, onCollection = openCollection, onBack = back,
+                                onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
+                                    focus.clearFocus()
+                                    if (query.isNotBlank()) model.search(query, kind, provider)
+                                }, onProvider = selectProvider, onAccount = { showAccount = true }, onSettings = { showSettings = true })
+                        }
                     }
                 }
             }
@@ -242,6 +255,11 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
     var sources by remember { mutableStateOf(false) }
     var sync by remember { mutableStateOf(false) }
+    var storage by remember { mutableStateOf(false) }
+    if (storage) {
+        StorageSettings { storage = false }
+        return
+    }
     if (sync) {
         HandoffSettings(model) { sync = false }
         return
@@ -294,6 +312,7 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
                     TextButton(onClick = { sources = true }) { Text("自定义音源") }
                     TextButton(onClick = { sync = true }) { Text("跨设备接续") }
                 }
+                TextButton(onClick = { storage = true }) { Text("存储空间") }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("显示歌词翻译", Modifier.weight(1f))
                     Switch(model.showTranslation, onCheckedChange = model::changeLyricTranslation)
@@ -332,7 +351,7 @@ private fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
                 } else {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = model::publishHandoff,
-                            enabled = !model.handoffWorking && model.account != null && model.current != null) {
+                            enabled = !model.handoffWorking && model.account != null && model.current != null && !model.playingPreview) {
                             Text("共享进度")
                         }
                         TextButton(onClick = model::refreshHandoff,

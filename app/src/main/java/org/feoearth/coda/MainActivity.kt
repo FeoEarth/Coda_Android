@@ -211,6 +211,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var playing by mutableStateOf(false)
         private set
+    var playingPreview by mutableStateOf(false)
+        private set
     var buffering by mutableStateOf(false)
         private set
     var position by mutableStateOf(0L)
@@ -312,6 +314,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             lyricOffset = track?.id?.let { library.preferences.getLong("lyric-offset:$it", 0L) } ?: 0L
         }
         current = track
+        playingPreview = player.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
         queueIndex = if (player.mediaItemCount > 0) player.currentMediaItemIndex else -1
         playing = player.isPlaying
         buffering = player.playbackState == Player.STATE_BUFFERING
@@ -1036,7 +1039,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         } else {
             if (player.playerError != null) {
                 val index = player.currentMediaItemIndex
-                val position = player.contentPosition
+                val position = if (playingPreview) 0L else player.contentPosition
                 val track = player.currentMediaItem?.track()
                 if (track != null && track.localUri == null) {
                     player.replaceMediaItem(index, track.mediaItem())
@@ -1330,6 +1333,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun publishHandoff() {
+        if (playingPreview) return
         val uid = account?.id ?: return
         val player = controller ?: return
         val index = player.currentMediaItemIndex
