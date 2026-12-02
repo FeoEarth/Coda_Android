@@ -5,9 +5,6 @@ package org.feoearth.coda
 import java.net.URI
 import java.text.Normalizer
 import java.util.Locale
-import java.util.concurrent.ExecutorCompletionService
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 internal data class AlternateStream(val url: URI, val referer: String)
 
@@ -33,52 +30,27 @@ internal object TrackMatch {
 }
 
 internal object AlternatePlayback {
-    private val executor = Executors.newFixedThreadPool(4) { command ->
-        Thread(command, "Coda-alternate-stream").apply { isDaemon = true }
-    }
-
-    fun resolve(track: Track): AlternateStream? {
-        if (track.localUri != null || track.duration <= 0 || track.artist.isBlank() || track.title.isBlank()) return null
-        val current = track.id.substringBefore(':', "netease")
-        val lookup = "${track.title} ${track.artist.substringBefore(" / ")}"
-        val alternatives = listOf("netease", "qq", "kugou", "bodian").filterNot { it == current }
-        val responses = ExecutorCompletionService<AlternateStream?>(executor)
-        val tasks = alternatives.map { source ->
-            responses.submit(java.util.concurrent.Callable { runCatching { findStream(source, lookup, track) }.getOrNull() })
+    fun resolve(track: Track, provider: MusicProvider, quality: AudioQuality): AlternateStream? {
+        if (!track.canMatchPlaybackSource()) return null
+        val keyword = "${track.title} ${track.artist.substringBefore(" / ")}"
+        val matches = when (provider) {
+            MusicProvider.Netease -> Netease.search(keyword, CatalogKind.Songs).tracks
+            MusicProvider.QQ -> QQMusic.search(keyword)
+            MusicProvider.Kugou -> Kugou.search(keyword)
+            MusicProvider.Bodian -> Bodian.search(keyword, CatalogKind.Songs).tracks
+            MusicProvider.Qishui -> emptyList()
         }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
-        try {
-            for (index in tasks.indices) {
-                val remaining = deadline - System.nanoTime()
-                if (remaining <= 0) return null
-                val response = responses.poll(remaining, TimeUnit.NANOSECONDS) ?: return null
-                response.get()?.let { return it }
-            }
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-        } finally {
-            tasks.forEach { it.cancel(true) }
-        }
-        return null
-    }
-
-    private fun findStream(source: String, keyword: String, original: Track): AlternateStream? {
-        val matches = when (source) {
-            "netease" -> Netease.search(keyword, CatalogKind.Songs).tracks
-            "qq" -> QQMusic.search(keyword)
-            "kugou" -> Kugou.search(keyword)
-            "bodian" -> Bodian.search(keyword, CatalogKind.Songs).tracks
-            else -> emptyList()
-        }
-        val candidate = TrackMatch.find(original, matches.take(12)) ?: return null
+        val candidate = TrackMatch.find(track, matches.take(12)) ?: return null
         if (Thread.currentThread().isInterrupted) return null
         val id = candidate.id.substringAfter(':', candidate.id)
-        return when (source) {
-            "netease" -> AlternateStream(Netease.stream(id.toLong()), "https://music.163.com/")
-            "qq" -> AlternateStream(QQMusic.stream(id, candidate.mediaMid), "https://y.qq.com/")
-            "kugou" -> AlternateStream(Kugou.stream(id, candidate.mediaMid, candidate.providerToken), "https://www.kugou.com/")
-            "bodian" -> AlternateStream(Bodian.stream(id, candidate.providerToken), "https://bodian-oia.kuwo.cn/")
-            else -> null
+        return when (provider) {
+            MusicProvider.Netease -> AlternateStream(Netease.stream(id.toLong(), quality), "https://music.163.com/")
+            MusicProvider.QQ -> AlternateStream(QQMusic.stream(id, candidate.mediaMid, quality), "https://y.qq.com/")
+            MusicProvider.Kugou -> AlternateStream(
+                Kugou.stream(id, candidate.mediaMid, candidate.providerToken, quality), "https://www.kugou.com/",
+            )
+            MusicProvider.Bodian -> AlternateStream(Bodian.stream(id, candidate.providerToken, quality), "https://bodian-oia.kuwo.cn/")
+            MusicProvider.Qishui -> null
         }
     }
 }

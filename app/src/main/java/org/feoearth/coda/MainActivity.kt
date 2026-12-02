@@ -290,9 +290,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        val unavailable = generateSequence<Throwable>(error) { it.cause }.any { it is TrackUnavailable }
-                        playbackError = if (unavailable) "当前平台未提供这首歌的完整音频"
-                        else "播放失败，请检查网络或本地文件后重试"
+                        viewModelScope.launch {
+                            // The service clears recoverable errors when it prepares the next source.
+                            delay(500)
+                            if (connected.playerError !== error) return@launch
+                            val unavailable = generateSequence<Throwable>(error) { it.cause }.any { it is TrackUnavailable }
+                            playbackError = if (unavailable) "找不到可用的完整音频"
+                            else "播放失败，请检查网络或本地文件后重试"
+                        }
                     }
                 })
                 updateQueue(connected)
@@ -1029,6 +1034,15 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         if (player.playWhenReady && player.playerError == null && player.playbackState != Player.STATE_ENDED) {
             player.pause()
         } else {
+            if (player.playerError != null) {
+                val index = player.currentMediaItemIndex
+                val position = player.contentPosition
+                val track = player.currentMediaItem?.track()
+                if (track != null && track.localUri == null) {
+                    player.replaceMediaItem(index, track.mediaItem())
+                    player.seekTo(index, position)
+                }
+            }
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
             if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
             player.play()

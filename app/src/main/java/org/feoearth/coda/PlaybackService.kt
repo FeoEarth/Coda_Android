@@ -12,11 +12,14 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -38,14 +41,19 @@ private const val QQ_SCHEME = "coda-qq"
 private const val QISHUI_SCHEME = "coda-qishui"
 private const val KUGOU_SCHEME = "coda-kugou"
 private const val BODIAN_SCHEME = "coda-bodian"
+private const val ATTEMPT_KEY = "coda-attempt"
+private val platformSchemes = setOf(NETEASE_SCHEME, QQ_SCHEME, QISHUI_SCHEME, KUGOU_SCHEME, BODIAN_SCHEME)
 private const val TRACK_KEY = "coda.track"
 private const val LIBRARY_ROOT = "coda.library"
 internal const val SLEEP_TIMER = "coda.sleep.timer"
 internal const val MIX_AUDIO = "coda.audio.mix"
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-internal fun Track.mediaItem(): MediaItem {
-    val source = when {
+internal fun Track.mediaItem(): MediaItem = mediaItem(PlaybackAttempt.Official)
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+private fun Track.mediaItem(attempt: PlaybackAttempt): MediaItem {
+    val originalUri = when {
         localUri != null -> Uri.parse(localUri)
         id.startsWith("qq:") -> Uri.Builder().scheme(QQ_SCHEME).authority("song").appendPath(id.removePrefix("qq:"))
             .apply { mediaMid?.let { appendQueryParameter("mediaMid", it) } }.build()
@@ -60,6 +68,8 @@ internal fun Track.mediaItem(): MediaItem {
         id.startsWith("qishui:") -> Uri.parse("$QISHUI_SCHEME://song/${id.removePrefix("qishui:")}")
         else -> Uri.parse("$NETEASE_SCHEME://song/$id")
     }
+    val source = if (attempt == PlaybackAttempt.Official) originalUri
+    else originalUri.buildUpon().appendQueryParameter(ATTEMPT_KEY, attempt.name).build()
     val metadata = MediaMetadata.Builder().setTitle(title).setArtist(artist).setAlbumTitle(album)
         .setIsPlayable(true).setIsBrowsable(false)
         .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
@@ -67,6 +77,11 @@ internal fun Track.mediaItem(): MediaItem {
         .setExtras(Bundle().apply { putString(TRACK_KEY, toJson().toString()) })
         .build()
     return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata).setCustomCacheKey(toJson().toString()).build()
+}
+
+private fun Uri.playbackAttempt(): PlaybackAttempt {
+    val name = getQueryParameter(ATTEMPT_KEY)
+    return PlaybackAttempt.entries.firstOrNull { it.name == name } ?: PlaybackAttempt.Official
 }
 
 internal fun MediaItem.track(): Track? = mediaMetadata.extras?.getString(TRACK_KEY)
@@ -127,12 +142,17 @@ class PlaybackService : MediaLibraryService() {
         val qishuiAudio = QishuiAudioCache(cacheDir)
         val http = OkHttpDataSource.Factory(LxSource.mediaHttpClient).setUserAgent("Coda Android")
         val source = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, http)) { request ->
+            val attempt = if (request.uri.scheme in platformSchemes) request.uri.playbackAttempt()
+            else PlaybackAttempt.Official
             val quality = AudioQuality.fromWire(library.preferences.getString("audio-quality", null))
-            try {
+            if (attempt == PlaybackAttempt.Official || attempt == PlaybackAttempt.Refresh) {
+                val allowOffline = attempt == PlaybackAttempt.Official
                 when (request.uri.scheme) {
                     NETEASE_SCHEME -> {
                         val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
-                        val local = Netease.activeAccountID?.let { OfflineLibrary(this).playableFile(it.toString(), id.toString()) }
+                        val local = Netease.activeAccountID?.takeIf { allowOffline }?.let {
+                            OfflineLibrary(this).playableFile(it.toString(), id.toString())
+                        }
                         if (local != null) request.withUri(Uri.fromFile(local))
                         else request.withUri(Uri.parse(Netease.stream(id, quality).toASCIIString()))
                             .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
@@ -150,7 +170,7 @@ class PlaybackService : MediaLibraryService() {
                     KUGOU_SCHEME -> {
                         val hash = request.uri.lastPathSegment ?: throw TrackUnavailable()
                         if (!hash.matches(Regex("[0-9a-f]{32}"))) throw TrackUnavailable()
-                        val local = Kugou.credentials["userid"]?.toLongOrNull()?.let {
+                        val local = Kugou.credentials["userid"]?.toLongOrNull()?.takeIf { allowOffline }?.let {
                             OfflineLibrary(this).playableFile("kugou-$it", "kugou:$hash")
                         }
                         if (local != null) request.withUri(Uri.fromFile(local)) else {
@@ -167,15 +187,16 @@ class PlaybackService : MediaLibraryService() {
                     }
                     else -> request
                 }
-            } catch (error: java.io.IOException) {
+            } else {
                 val track = request.key?.let { runCatching { Track.fromJson(JSONObject(it)) }.getOrNull() }
-                val custom = track?.let { runCatching { lx.stream(it) }.getOrNull() }
-                if (custom != null) request.withUri(Uri.parse(custom.toASCIIString()))
-                else {
-                    val alternate = if (library.preferences.getBoolean("alternate-streams", true)) {
-                        track?.let(AlternatePlayback::resolve)
-                    } else null
-                    if (alternate == null) throw error
+                    ?: throw TrackUnavailable()
+                if (attempt == PlaybackAttempt.Custom) {
+                    val url = lx.stream(track) ?: throw TrackUnavailable()
+                    request.withUri(Uri.parse(url.toASCIIString()))
+                } else {
+                    if (!library.preferences.getBoolean("alternate-streams", true)) throw TrackUnavailable()
+                    val alternate = AlternatePlayback.resolve(track, checkNotNull(attempt.provider), quality)
+                        ?: throw TrackUnavailable()
                     request.withUri(Uri.parse(alternate.url.toASCIIString()))
                         .withAdditionalHeaders(mapOf("Referer" to alternate.referer))
                 }
@@ -184,7 +205,7 @@ class PlaybackService : MediaLibraryService() {
         val mediaSource = DefaultMediaSourceFactory(source).setLoadErrorHandlingPolicy(
             object : DefaultLoadErrorHandlingPolicy() {
                 override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-                    if (loadErrorInfo.exception is TrackUnavailable) C.TIME_UNSET
+                    if (loadErrorInfo.loadEventInfo.dataSpec.uri.scheme in platformSchemes) C.TIME_UNSET
                     else super.getRetryDelayMsFor(loadErrorInfo)
             },
         )
@@ -204,6 +225,12 @@ class PlaybackService : MediaLibraryService() {
             player.setMediaItems(tracks.map(Track::mediaItem), index, position)
         }
         player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                if (error is ExoPlaybackException && error.type == ExoPlaybackException.TYPE_SOURCE) {
+                    recoverPlayback(error, lx)
+                }
+            }
+
             override fun onEvents(player: Player, events: Player.Events) {
                 if (events.containsAny(
                         Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
@@ -219,6 +246,36 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         })
+    }
+
+    private fun recoverPlayback(error: ExoPlaybackException, lx: LxSource) {
+        val currentIndex = player.currentMediaItemIndex
+        val currentItem = player.currentMediaItem ?: return
+        val timeline = player.currentTimeline
+        val failedPeriod = error.mediaPeriodId?.periodUid?.let(timeline::getIndexOfPeriod) ?: C.INDEX_UNSET
+        val failedIndex = if (failedPeriod == C.INDEX_UNSET) currentIndex
+        else timeline.getPeriod(failedPeriod, Timeline.Period()).windowIndex
+        val failedItem = player.getMediaItemAt(failedIndex)
+        val track = failedItem.track() ?: return
+        val uri = failedItem.localConfiguration?.uri?.takeIf { it.scheme in platformSchemes } ?: return
+        val next = uri.playbackAttempt().next(
+            track, unavailable = error.sourceException is TrackUnavailable,
+            customEnabled = lx.enabled(),
+            alternatesEnabled = library.preferences.getBoolean("alternate-streams", true),
+        ) ?: return
+
+        handler.post {
+            if (player.playerError !== error || player.currentMediaItemIndex != currentIndex ||
+                player.currentMediaItem !== currentItem || failedIndex >= player.mediaItemCount ||
+                player.getMediaItemAt(failedIndex) !== failedItem
+            ) return@post
+
+            // Start a fresh MediaSource and resume by time. Mirrors can have different formats and byte offsets.
+            val position = player.contentPosition
+            player.replaceMediaItem(failedIndex, track.mediaItem(next))
+            player.seekTo(currentIndex, position)
+            player.prepare()
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
@@ -325,7 +382,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(sleepAction)
+        handler.removeCallbacksAndMessages(null)
         library.preferences.edit().remove("sleep-deadline").apply()
         saveQueue()
         session?.release()
