@@ -146,6 +146,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var accountJob: Job? = null
     private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
     private val collections = mutableStateMapOf<CatalogEntry, DiscoveryState>()
+    private val artistAlbumJobs = mutableMapOf<CatalogEntry, Job>()
+    private val artistAlbums = mutableStateMapOf<CatalogEntry, DiscoveryState>()
     private var lyricTrack: String? = null
 
     private var controller: MediaController? = null
@@ -394,7 +396,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 val result = withContext(Dispatchers.IO) {
                     when (provider) {
                         MusicProvider.Netease -> Netease.search(keyword, kind)
-                        MusicProvider.QQ -> CatalogResults(tracks = QQMusic.search(keyword))
+                        MusicProvider.QQ -> QQMusic.searchCatalog(keyword, kind)
                         MusicProvider.Bodian -> Bodian.search(keyword, kind)
                         MusicProvider.Kugou -> CatalogResults(tracks = Kugou.search(keyword))
                         MusicProvider.Qishui -> CatalogResults()
@@ -1167,7 +1169,43 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             collectionJobs.remove(old)?.cancel()
             collections.remove(old)
         }
-        entries.forEach { loadCollection(it) }
+        (artistAlbums.keys - entries).forEach { old ->
+            artistAlbumJobs.remove(old)?.cancel()
+            artistAlbums.remove(old)
+        }
+        entries.forEach { entry ->
+            loadCollection(entry)
+            if (entry.hasArtistDiscography) loadArtistAlbums(entry)
+        }
+    }
+
+    internal fun artistAlbumContent(entry: CatalogEntry): DiscoveryState =
+        artistAlbums[entry] ?: DiscoveryState(loading = true)
+
+    internal fun loadArtistAlbums(entry: CatalogEntry, refresh: Boolean = false) {
+        if (!entry.hasArtistDiscography || (!refresh && entry in artistAlbums)) return
+        artistAlbumJobs.remove(entry)?.cancel()
+        artistAlbums[entry] = DiscoveryState(loading = true)
+        artistAlbumJobs[entry] = viewModelScope.launch {
+            try {
+                val albums = withContext(Dispatchers.IO) {
+                    when (entry.provider) {
+                        MusicProvider.Netease -> Netease.artistAlbums(entry.id)
+                        MusicProvider.QQ -> QQMusic.artistAlbums(entry)
+                        MusicProvider.Qishui -> Qishui.artistAlbums(entry)
+                        MusicProvider.Bodian -> Bodian.artistAlbums(entry.id)
+                        MusicProvider.Kugou -> emptyList()
+                    }
+                }
+                artistAlbums[entry] = DiscoveryState(entries = albums)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                artistAlbums[entry] = DiscoveryState(error = "专辑加载失败")
+            } finally {
+                if (isActive) artistAlbumJobs.remove(entry)
+            }
+        }
     }
 
     internal fun loadCollection(entry: CatalogEntry, refresh: Boolean = false) {

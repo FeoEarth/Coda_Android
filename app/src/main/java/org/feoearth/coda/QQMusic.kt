@@ -18,11 +18,133 @@ internal object QQMusic {
 
     @Volatile var credentials: Map<String, String> = emptyMap()
 
+    fun searchKeywords(query: String): List<String> {
+        val hot = query.isBlank()
+        val response = if (hot) {
+            publicOperation("music.musicsearch.HotkeyService", "GetHotkeyForQQMusicMobile", JSONObject())
+        } else {
+            publicOperation("music.smartboxCgi.SmartBoxCgi", "GetSmartBoxResult", JSONObject()
+                .put("search_id", searchID()).put("query", query).put("num_per_page", 0).put("page_idx", 0))
+        }
+        return SearchKeywords.qq(response, hot)
+    }
+
+    private fun searchID() = (100_000_000_000_000_000L..999_999_999_999_999_999L).random().toString()
+
+    private fun publicOperation(module: String, method: String, params: JSONObject): JSONObject {
+        val comm = JSONObject().put("ct", 24).put("cv", 0).put("uin", 0).put("g_tk", 5381).put("platform", "yqq")
+        return musicu("req_1", module, method, params, comm)
+    }
+
+    private fun musicu(
+        key: String, module: String, method: String, params: JSONObject, comm: JSONObject,
+        agent: String = "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
+        cookieHeader: String = "uin=0; qqmusic_fromtag=66",
+    ): JSONObject {
+        val payload = JSONObject().put("comm", comm)
+            .put(key, JSONObject().put("module", module).put("method", method).put("param", params))
+        val connection = URI("https://u.y.qq.com/cgi-bin/musicu.fcg").toURL().openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 10_000
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("Referer", "https://y.qq.com/")
+            connection.setRequestProperty("User-Agent", agent)
+            connection.setRequestProperty("Cookie", cookieHeader)
+            val bytes = payload.toString().toByteArray()
+            connection.setFixedLengthStreamingMode(bytes.size)
+            connection.outputStream.use { it.write(bytes) }
+            val status = connection.responseCode
+            if (status != 200) throw IOException("QQ 音乐请求失败（HTTP $status）")
+            val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val block = response.optJSONObject(key) ?: throw IOException("QQ 音乐返回的数据不完整")
+            val data = block.optJSONObject("data") ?: throw IOException("QQ 音乐返回的数据不完整")
+            val code = listOf(response.optInt("code"), block.optInt("code"), data.optInt("retCode")).firstOrNull { it != 0 }
+            if (code != null) throw IOException("QQ 音乐当前不可用（$code）")
+            return data
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     fun search(keyword: String): List<Track> {
         val response = get("https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp",
             mapOf("format" to "json", "w" to keyword, "n" to "30", "p" to "1", "t" to "0"))
         val songs = response.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
         return tracks(songs)
+    }
+
+    fun searchCatalog(keyword: String, kind: CatalogKind): CatalogResults {
+        if (kind == CatalogKind.Songs) return CatalogResults(tracks = search(keyword))
+        val (type, field) = when (kind) {
+            CatalogKind.Artists -> 1 to "singer"
+            CatalogKind.Albums -> 2 to "item_album"
+            CatalogKind.Playlists -> 3 to "item_songlist"
+            CatalogKind.Songs -> error("Song searches use the song endpoint")
+        }
+        val comm = JSONObject().put("ct", 11).put("cv", "1003006").put("v", "1003006")
+            .put("tmeAppID", "qqmusiclight").put("nettype", "NETWORK_WIFI").put("udid", "0").put("uid", "0")
+        val searchID = searchID()
+        val entries = mutableListOf<CatalogEntry>()
+        var page = 1
+        repeat(2) {
+            val params = JSONObject().put("search_id", searchID).put("remoteplace", "search.android.keyboard")
+                .put("query", keyword).put("search_type", type).put("num_per_page", 20).put("page_num", page)
+                .put("highlight", 0).put("nqc_flag", 0).put("page_id", 1).put("grp", 1)
+            val data = try {
+                musicu("req_0", "music.search.SearchCgiService", "DoSearchForQQMusicLite", params, comm,
+                    agent = "okhttp/3.14.9", cookieHeader = "tmeLoginType=-1")
+            } catch (error: IOException) {
+                if (entries.isEmpty()) throw error
+                return@repeat
+            }
+            val body = data.optJSONObject("body") ?: throw IOException("QQ 音乐分类搜索响应不完整")
+            val rows = body.optJSONArray(field).objects()
+            entries += rows.mapNotNull { catalogEntry(it, kind) }
+            val nextPage = data.optJSONObject("meta")?.optInt("nextpage") ?: 0
+            if (rows.isEmpty() || nextPage <= page) return CatalogResults(entries = distinctCatalog(entries))
+            page = nextPage
+        }
+        return CatalogResults(entries = distinctCatalog(entries))
+    }
+
+    private fun distinctCatalog(entries: List<CatalogEntry>) = entries.distinctBy { it.remoteKey ?: it.id.toString() }
+
+    internal fun catalogEntry(row: JSONObject, kind: CatalogKind): CatalogEntry? {
+        if (kind == CatalogKind.Playlists) {
+            val id = row.string("dissid", "diss_id", "dissId", "tid", "id")?.toLongOrNull()?.takeIf { it > 0 }
+                ?: return null
+            val title = row.string("diss_name", "dissname", "name", "title", "dissName") ?: return null
+            val creator = row.optJSONObject("creator")?.string("name", "nick") ?: row.string("creator_name", "nickname").orEmpty()
+            return CatalogEntry(id, title, creator, photo(row.string("diss_cover", "logo", "picurl", "pic_url", "cover")),
+                kind, MusicProvider.QQ)
+        }
+        val artist = kind == CatalogKind.Artists
+        val mid = if (artist) row.string("singerMID", "singerMid", "mid")
+        else row.string("albummid", "albumMid", "albumMID", "mid")
+        if (mid == null || !midFormat.matches(mid)) return null
+        val title = (if (artist) row.string("singerName", "name", "title") else row.string("albumName", "albumname", "name"))
+            ?: return null
+        val id = row.string(if (artist) "singerID" else "albumID", "id")?.toLongOrNull()?.takeIf { it > 0 }
+            ?: (mid.fold(1L) { key, char -> key * 37L + char.code } and Long.MAX_VALUE)
+        val photoCode = if (artist) "T001" else "T002"
+        val artwork = photo(row.string("singerPic", "pic", "albumPicUrl"))
+            ?: "https://y.gtimg.cn/music/photo_new/${photoCode}R300x300M000$mid.jpg"
+        val subtitle = row.optJSONArray("singer").objects().mapNotNull { it.string("name") }
+            .joinToString(" / ").ifBlank {
+                row.string("singerName").takeUnless { artist }
+                    ?: (row.opt("singer") as? String)?.trim().orEmpty()
+            }
+        return CatalogEntry(id, title, subtitle, artwork, kind, MusicProvider.QQ, remoteKey = mid)
+    }
+
+    private fun photo(value: String?): String? {
+        val url = value ?: return null
+        return parseHttps(if (url.startsWith("//")) "https:$url" else url.replaceFirst("http://", "https://"))
+            ?.toASCIIString()
     }
 
     fun charts(): List<CatalogEntry> = chartEntries(get("https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg",
@@ -132,6 +254,7 @@ internal object QQMusic {
 
     fun collection(entry: CatalogEntry): List<Track> {
         if (entry.isChart) return chartSongs(entry.id)
+        if (entry.kind == CatalogKind.Artists || entry.kind == CatalogKind.Albums) return catalogTracks(entry)
         val session = credentials
         val response = get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg", mapOf(
             "type" to "1", "json" to "1", "utf8" to "1", "onlysong" to "0", "new_format" to "1",
@@ -142,10 +265,42 @@ internal object QQMusic {
         return tracks(response.optJSONArray("cdlist")?.optJSONObject(0)?.optJSONArray("songlist"))
     }
 
+    private fun catalogTracks(entry: CatalogEntry): List<Track> {
+        val mid = entry.remoteKey?.takeIf(midFormat::matches) ?: throw IOException("QQ 音乐详情缺少编号")
+        val artist = entry.kind == CatalogKind.Artists
+        val module = if (artist) "musichall.song_list_server" else "music.musichallAlbum.AlbumSongList"
+        val method = if (artist) "GetSingerSongList" else "GetAlbumSongList"
+        val size = if (artist) 50 else 100
+        val tracksByID = linkedMapOf<String, Track>()
+        var offset = 0
+        repeat(if (artist) 2 else 10) {
+            val body = publicOperation(module, method, JSONObject()
+                .put(if (artist) "singerMid" else "albumMid", mid).put("begin", offset)
+                .put("num", size).put("order", if (artist) 1 else 2))
+            val songs = body.optJSONArray("songList") ?: body.optJSONArray("songlist")
+                ?: throw IOException("QQ 音乐详情响应不完整")
+            val previous = tracksByID.size
+            tracks(songs).forEach { tracksByID.putIfAbsent(it.id, it) }
+            if (songs.length() < size || previous == tracksByID.size) return tracksByID.values.toList()
+            offset += songs.length()
+        }
+        return tracksByID.values.toList()
+    }
+
+    fun artistAlbums(entry: CatalogEntry): List<CatalogEntry> {
+        val mid = entry.remoteKey?.takeIf(midFormat::matches) ?: throw IOException("QQ 音乐歌手缺少编号")
+        val result = publicOperation("music.musichallAlbum.AlbumListServer", "GetAlbumList", JSONObject()
+            .put("singerMid", mid).put("order", 1).put("begin", 0).put("num", 50))
+        val rows = result.optJSONArray("albumList") ?: throw IOException("QQ 音乐专辑列表响应不完整")
+        return distinctCatalog(rows.objects().mapNotNull { raw ->
+            catalogEntry(raw.optJSONObject("albumInfo") ?: raw, CatalogKind.Albums)?.copy(subtitle = entry.title)
+        })
+    }
+
     private fun tracks(songs: JSONArray?): List<Track> =
         (0 until (songs?.length() ?: 0)).mapNotNull { index ->
             val row = songs?.optJSONObject(index) ?: return@mapNotNull null
-            val song = row.optJSONObject("track_info") ?: row.optJSONObject("data") ?: row
+            val song = row.optJSONObject("songInfo") ?: row.optJSONObject("track_info") ?: row.optJSONObject("data") ?: row
             val mid = song.string("songmid", "mid")?.takeIf(midFormat::matches) ?: return@mapNotNull null
             val singers = song.optJSONArray("singer")
             val artist = (0 until (singers?.length() ?: 0)).mapNotNull {

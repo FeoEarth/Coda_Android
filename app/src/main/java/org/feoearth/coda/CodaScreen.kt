@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,7 +62,10 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
@@ -72,8 +76,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val tab = route.tab
     val page = route.page
     val routeTransition = updateTransition(route, label = "Phone navigation")
-    val keepCollections = navigation.destinations.values.mapNotNull { it.collection }.toSet() +
-        listOfNotNull(routeTransition.currentState.collection)
+    val keepCollections = navigation.destinations.values.flatMap { it.collections }.toSet() +
+        routeTransition.currentState.collections
     LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
     var query by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableStateOf(CatalogKind.Songs) }
@@ -85,7 +89,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val snackbar = remember { SnackbarHostState() }
     val pageStates = rememberSaveableStateHolder()
     var savedCollectionKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val collectionKeys = navigation.destinations.values.mapNotNull { it.collectionStateKey }
+    val collectionKeys = navigation.destinations.values.flatMap { it.collectionStateKeys }
     LaunchedEffect(collectionKeys) {
         (savedCollectionKeys - collectionKeys.toSet()).forEach(pageStates::removeState)
         savedCollectionKeys = ArrayList(collectionKeys)
@@ -137,6 +141,22 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             })
         }
     }
+    val exploreRoot = tab == PhoneTab.Explore && route.page == null && route.collection == null
+    val keywordQuery = query.trim()
+    var searchKeywords by remember(exploreRoot, keywordQuery, provider) {
+        mutableStateOf<Result<List<SearchKeyword>>?>(null)
+    }
+    LaunchedEffect(exploreRoot, keywordQuery, provider) {
+        if (!exploreRoot) return@LaunchedEffect
+        if (keywordQuery.isNotBlank()) delay(240)
+        searchKeywords = try {
+            Result.success(withContext(Dispatchers.IO) { SearchKeywords.load(provider, keywordQuery) })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
     LaunchedEffect(tab, query, kind, provider) {
         if (tab == PhoneTab.Explore) {
             if (query.isBlank() || provider == MusicProvider.Qishui) model.clearSearch() else {
@@ -169,7 +189,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     if (showSettings) PlaybackSettings(model) { showSettings = false }
     val openCollection: (CatalogEntry) -> Unit = { entry ->
         focus.clearFocus()
-        navigation = navigation.replace(navigation.current.copy(collection = entry))
+        navigation = navigation.replace(navigation.current.copy(collection = entry, ancestors = null))
     }
     if (showAccount) AccountDialog(model, provider, openCollection, onSignOut = {
         navigation = navigation.copy(destinations = emptyMap())
@@ -224,23 +244,31 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                         val entry = destination.collection
                         val semanticVisibility = if (destination != route) Modifier.clearAndSetSemantics {} else Modifier
                         if (entry != null) {
-                            val origin = destination.page?.title ?: if (destination.tab == PhoneTab.Explore && query.isNotBlank()) {
+                            val origin = destination.ancestors?.lastOrNull()?.title ?: destination.page?.title
+                                ?: if (destination.tab == PhoneTab.Explore && query.isNotBlank()) {
                                 "搜索：${query.trim()}"
                             } else destination.tab.title
                             pageStates.SaveableStateProvider(requireNotNull(destination.collectionStateKey)) {
                                 CollectionScreen(model, entry, semanticVisibility.fillMaxSize(), bottom, origin, back,
-                                    onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) })
+                                    onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) },
+                                    openRelated = { related ->
+                                        focus.clearFocus()
+                                        navigation = navigation.replace(destination.openRelated(related))
+                                    })
                             }
                         } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
                             .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-                            PhonePages(model, pageStates, destination.tab, destination.page, query, kind, bottom,
+                            PhonePages(model, pageStates, destination.tab, destination.page, query, kind, bottom, searchKeywords,
                                 onPage = {
                                     focus.clearFocus()
                                     navigation = navigation.replace(destination.copy(page = it))
                                 }, onCollection = openCollection, onBack = back,
-                                onQuery = { query = it }, onKind = { kind = it }, onSubmit = {
+                                onQuery = { query = it }, onKind = { kind = it }, onSubmit = { keyword ->
                                     focus.clearFocus()
-                                    if (query.isNotBlank()) model.search(query, kind, provider)
+                                    query = keyword
+                                    if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
+                                        model.search(keyword, kind, provider)
+                                    }
                                 }, onProvider = selectProvider, onAccount = { showAccount = true }, onSettings = { showSettings = true })
                         }
                     }
@@ -537,6 +565,7 @@ private fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
 private fun CollectionScreen(
     model: CodaModel, entry: CatalogEntry, modifier: Modifier, bottom: androidx.compose.ui.unit.Dp,
     origin: String, back: () -> Unit, onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit,
+    openRelated: (CatalogEntry) -> Unit,
 ) {
     val subscriptionKind = entry.kind.takeIf {
         entry.provider == MusicProvider.Netease && (it == CatalogKind.Albums || it == CatalogKind.Artists)
@@ -649,6 +678,11 @@ private fun CollectionScreen(
                             }
                             if (editable) model.cloudLibraryStatus?.let { MutedText(it) }
                         }
+                        if (entry.hasArtistDiscography && filter.isBlank()) {
+                            item { ArtistDiscography(model.artistAlbumContent(entry), openRelated) {
+                                model.loadArtistAlbums(entry, refresh = true)
+                            } }
+                        }
                         if (content.error != null) item {
                             TextButton(onClick = { model.loadCollection(entry, refresh = true) }) { Text("曲目加载失败，重试") }
                         }
@@ -709,6 +743,26 @@ private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
         Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally, content = content,
     )
+}
+
+@Composable
+private fun ArtistDiscography(state: DiscoveryState, open: (CatalogEntry) -> Unit, retry: () -> Unit) {
+    SectionTitle("专辑")
+    when {
+        state.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        state.error != null -> TextButton(onClick = retry) { Text("专辑加载失败，重试") }
+        state.entries.isEmpty() -> MutedText("暂无专辑")
+        else -> LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            itemsIndexed(state.entries, key = { _, entry -> entry.remoteKey ?: entry.id.toString() }) { _, album ->
+                Column(Modifier.width(120.dp).clip(RoundedCornerShape(10.dp)).clickable { open(album) }) {
+                    Artwork(album.displayTrack(), Modifier.size(120.dp), 10.dp)
+                    Text(album.title, Modifier.padding(top = 6.dp), fontSize = 14.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+    SectionTitle("歌曲")
 }
 
 @Composable

@@ -34,6 +34,12 @@ internal object Bodian {
         else -> "波点音乐请求失败（$code）"
     })
 
+    fun searchKeywords(query: String): List<String> {
+        val body = if (query.isBlank()) data("search/topic/word/list", account = emptyMap())
+        else data("search/tip/v2/list", mapOf("keyword" to query), account = emptyMap())
+        return SearchKeywords.bodian(body, query.isBlank())
+    }
+
     fun search(keyword: String, kind: CatalogKind): CatalogResults {
         val type = when (kind) {
             CatalogKind.Songs -> "music"
@@ -62,6 +68,11 @@ internal object Bodian {
             CatalogKind.Songs -> emptyList()
         }
         return rows.mapNotNull(::song).distinctBy(Track::id)
+    }
+
+    fun artistAlbums(id: Long): List<CatalogEntry> {
+        val body = data("service/artist/album/$id", mapOf("pn" to "0", "rn" to "100"), account = emptyMap())
+        return body.rows("resultList").mapNotNull { entry(it, CatalogKind.Albums) }.distinctBy(CatalogEntry::id)
     }
 
     fun qrKey(): String = call("/api/ucenter/login/qrCode", signed = true, account = emptyMap())

@@ -41,6 +41,22 @@ class PhoneNavigationTest {
     }
 
     @Test
+    fun albumBackReturnsToTheArtistAndPreservesItsStateKey() {
+        val artist = CatalogEntry(8, "Artist", "", null, CatalogKind.Artists, MusicProvider.QQ, remoteKey = "artistMID")
+        val album = CatalogEntry(9, "Album", "", null, CatalogKind.Albums, MusicProvider.QQ, remoteKey = "albumMID")
+        val artistRoute = PhoneDestination(PhoneTab.Explore, collection = artist)
+        val albumRoute = artistRoute.openRelated(album)
+        assertEquals(2, albumRoute.depth)
+        assertEquals(listOf(artist, album), albumRoute.collections)
+        assertEquals(artistRoute, albumRoute.parent())
+        assertEquals(artistRoute.collectionStateKey, albumRoute.collectionStateKeys.first())
+        assertEquals(artistRoute, albumRoute.openRelated(artist))
+        val navigation = PhoneNavigation().select(PhoneTab.Explore).replace(albumRoute)
+        assertEquals(albumRoute, navigation.select(PhoneTab.Library).select(PhoneTab.Explore).current)
+        assertEquals(artistRoute, navigation.remove(album).current)
+    }
+
+    @Test
     fun navigationSurvivesSavedStateSerialization() {
         val before = PhoneNavigation()
             .replace(PhoneDestination(PhoneTab.Home, PhonePage.Charts))

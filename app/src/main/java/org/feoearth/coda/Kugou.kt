@@ -30,6 +30,21 @@ internal object Kugou {
     @Volatile var mid: String = UUID.randomUUID().toString().replace("-", "")
     @Volatile var credentials: Map<String, String> = emptyMap()
 
+    fun searchKeywords(query: String): List<String> {
+        val body = if (query.isBlank()) {
+            request("/api/v3/search/hot_tab", mapOf("navid" to "1", "plat" to "2"),
+                host = "https://msearch.kugou.com", useStandardProfile = true, account = emptyMap())
+        } else {
+            request("/v2/getSearchTip", mapOf("keyword" to query, "AlbumTipCount" to "0",
+                "CorrectTipCount" to "10", "MVTipCount" to "0", "MusicTipCount" to "10", "radiotip" to "1"),
+                router = "searchtip.kugou.com", useStandardProfile = true, account = emptyMap())
+        }
+        if (body.optInt("status", 1) != 1 || body.optInt("error_code") != 0) {
+            throw IOException("酷狗音乐暂时无法返回搜索联想")
+        }
+        return SearchKeywords.kugou(body, query.isBlank())
+    }
+
     fun search(keyword: String): List<Track> {
         val query = mapOf(
             "keyword" to keyword, "page" to "1", "pagesize" to "30", "platform" to "AndroidFilter",

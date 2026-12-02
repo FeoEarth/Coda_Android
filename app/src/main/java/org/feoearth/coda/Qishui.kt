@@ -10,6 +10,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.UUID
 
 internal object Qishui {
     private const val pc = "https://api.qishui.com"
@@ -31,6 +32,53 @@ internal object Qishui {
 
     @Volatile var credentials: Map<String, String> = emptyMap()
 
+    private const val keywordAgent = "LunaPC/3.3.0(359450208)"
+    private val keywordQuery = mapOf("aid" to "386088", "app_name" to "luna_pc",
+        "device_platform" to "windows", "version_code" to "30030000")
+
+    fun searchKeywords(query: String): List<SearchKeyword> {
+        val hot = query.isBlank()
+        val path = if (hot) "/luna/suggest-words/default" else "/luna/pc/sug"
+        val parameters = if (hot) keywordQuery else keywordQuery + mapOf(
+            "q" to query, "sug_scene" to "main", "sug_search_id" to UUID.randomUUID().toString(),
+        )
+        return keywordRows(get("$pc$path", parameters, agent = keywordAgent))
+    }
+
+    internal fun keywordRows(body: JSONObject): List<SearchKeyword> = buildList {
+        val payload = body.opt("sugs") ?: body.opt("suggest_words") ?: body.opt("data") ?: body
+        SearchKeywords.visitObjects(payload, onText = { if (it.length <= 100) add(SearchKeyword(it)) }) { row ->
+            val word = row.string("suggestion", "keyword", "word", "query", "sug", "text", "content",
+                "display_text", "show_word", "title")?.takeIf { it.length <= 100 }
+            if (word != null) add(keyword(row, word))
+            word != null
+        }
+    }
+
+    private fun keyword(row: JSONObject, word: String): SearchKeyword {
+        val entity = row.optJSONObject("entity")
+        val type = row.string("content_type", "type")
+        val itemType = type ?: listOf("track", "artist", "album", "playlist").firstOrNull { entity?.has(it) == true }
+        val item = itemType?.let { entity?.optJSONObject(it) }
+        val remoteID = item?.string("id") ?: row.string("group_id").takeIf { entity == null }
+        val id = remoteID?.toLongOrNull()?.takeIf { it > 0 } ?: return SearchKeyword(word)
+        val name = item?.string("name", "title") ?: word
+        if (itemType == "track") {
+            return SearchKeyword(word, track = song(item) ?: Track("qishui:$id", name, ""))
+        }
+        val kind = when (itemType) {
+            "artist" -> CatalogKind.Artists
+            "album" -> CatalogKind.Albums
+            "playlist" -> CatalogKind.Playlists
+            else -> return SearchKeyword(word)
+        }
+        val subtitle = item?.rows("artists").orEmpty().mapNotNull { it.string("name", "simple_display_name") }
+            .joinToString(" / ")
+        val artwork = image(item?.opt("url_cover") ?: item?.opt("cover_url"))
+        return SearchKeyword(word, collection = CatalogEntry(id, name, subtitle, artwork, kind,
+            MusicProvider.Qishui, remoteKey = id.toString()))
+    }
+
     fun charts(): List<CatalogEntry> {
         val body = runCatching { get("$pc/luna/pc/discover", chartQuery, payload = JSONObject()) }.getOrNull()
         val discovered = body?.rows("blocks").orEmpty().filter { it.text("type") == "discover_top_song_list" }
@@ -44,7 +92,8 @@ internal object Qishui {
     }
 
     fun collection(entry: CatalogEntry): List<Track> {
-        if (entry.remoteKey == null) {
+        if (entry.kind == CatalogKind.Artists || entry.kind == CatalogKind.Albums) return publicDetail(entry)
+        if (entry.isChart) {
             val chart = get("$pc/luna/pc/charts/${entry.id}", chartQuery).optJSONObject("chart")
                 ?: throw IOException("无法读取汽水排行榜")
             return chart.rows("track_ranks").mapNotNull { song(it.optJSONObject("track")) }.distinctBy(Track::id)
@@ -66,6 +115,40 @@ internal object Qishui {
             if (!visited.add(cursor)) throw IOException("汽水歌单分页未推进")
         }
         throw IOException("汽水歌单超出分页限制")
+    }
+
+    private fun publicDetail(entry: CatalogEntry): List<Track> {
+        val artist = entry.kind == CatalogKind.Artists
+        val folder = if (artist) "artists" else "albums"
+        val response = get("$pc/luna/pc/$folder/${entry.id}", mapOf("aid" to "386088"), agent = keywordAgent)
+        val rows = response.optJSONArray(if (artist) "hot_tracks" else "tracks")
+        if (rows == null && (!artist || response.optJSONObject("artist_info") == null)) {
+            throw IOException("无法读取汽水${entry.kind.label}曲目")
+        }
+        val album = response.optJSONObject("album_info")
+        val tracks = rows.objects().mapNotNull(::song).map { track ->
+            if (album == null || track.album.isNotBlank()) track
+            else track.copy(album = album.string("name").orEmpty(),
+                artwork = track.artwork ?: image(album.opt("url_cover") ?: album.opt("cover_url")))
+        }
+        if (!artist || tracks.size >= 50) return tracks.distinctBy(Track::id)
+        val more = runCatching {
+            get("$pc/luna/pc/artists/${entry.id}/tracks", mapOf("aid" to "386088", "cursor" to "", "count" to "50"),
+                agent = keywordAgent).rows("tracks").mapNotNull(::song)
+        }.getOrDefault(emptyList())
+        return (tracks + more).distinctBy(Track::id).take(50)
+    }
+
+    fun artistAlbums(entry: CatalogEntry): List<CatalogEntry> {
+        val body = get("$pc/luna/pc/artists/${entry.id}/albums", mapOf("aid" to "386088", "cursor" to "", "count" to "50"),
+            agent = keywordAgent)
+        val albums = body.optJSONArray("albums") ?: throw IOException("汽水音乐专辑列表响应不完整")
+        return albums.objects().mapNotNull { row ->
+            val id = row.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            val name = row.string("name", "title") ?: return@mapNotNull null
+            CatalogEntry(id, name, entry.title, image(row.opt("url_cover") ?: row.opt("cover_url")), CatalogKind.Albums,
+                MusicProvider.Qishui, remoteKey = id.toString())
+        }.distinctBy(CatalogEntry::id)
     }
 
     fun account(session: Map<String, String>): Pair<Map<String, String>, List<CatalogEntry>> {

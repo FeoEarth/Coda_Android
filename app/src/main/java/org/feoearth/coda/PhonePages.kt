@@ -59,8 +59,9 @@ internal enum class PhonePage(val title: String) {
 @Composable
 internal fun PhonePages(
     model: CodaModel, pageStates: SaveableStateHolder, tab: PhoneTab, page: PhonePage?, query: String, kind: CatalogKind, bottom: Dp,
+    searchKeywords: Result<List<SearchKeyword>>?,
     onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, onBack: () -> Unit, onQuery: (String) -> Unit, onKind: (CatalogKind) -> Unit,
-    onSubmit: () -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
+    onSubmit: (String) -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
 ) {
     val provider = model.selectedProvider
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
@@ -249,16 +250,53 @@ internal fun PhonePages(
                     }
                     tab == PhoneTab.Home -> homeFeed(model, trending, onPage, onCollection, onAccount)
                     tab == PhoneTab.Explore -> {
-                        if (provider != MusicProvider.Qishui) item {
-                            SearchField(query, onQuery, if (provider.hasCollections) "搜索歌曲、歌手、专辑、歌单" else "搜索歌曲",
-                                onSubmit, Modifier.padding(bottom = 12.dp))
+                        val directSuggestions = provider == MusicProvider.Qishui
+                        val hasQuery = query.isNotBlank()
+                        item {
+                            val hint = if (provider.hasCollections || directSuggestions) "搜索歌曲、歌手、专辑、歌单" else "搜索歌曲"
+                            SearchField(query, onQuery, hint, { onSubmit(query) }, Modifier.padding(bottom = 12.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ProviderPicker(provider, onProvider)
+                                if (!hasQuery) AccentPill("排行榜") { onPage(PhonePage.Charts) }
+                            }
                         }
-                        if (query.isBlank() || provider == MusicProvider.Qishui) {
-                            item {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    ProviderPicker(provider, onProvider)
-                                    AccentPill("排行榜") { onPage(PhonePage.Charts) }
+                        val keywords = searchKeywords?.getOrNull().orEmpty()
+                        if (keywords.isNotEmpty()) item {
+                            val caption = when {
+                                hasQuery -> "搜索联想"
+                                provider == MusicProvider.Netease -> "推荐搜索"
+                                else -> "热门搜索"
+                            }
+                            Text(caption, Modifier.padding(top = 14.dp), style = MaterialTheme.typography.titleSmall)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                                itemsIndexed(keywords, key = { _, item -> item.text }) { _, word ->
+                                    AssistChip(
+                                        onClick = {
+                                            val collection = word.collection
+                                            val track = word.track
+                                            when {
+                                                collection != null -> onCollection(collection)
+                                                track != null -> {
+                                                    onSubmit(query)
+                                                    model.play(listOf(track), 0)
+                                                }
+                                                else -> onSubmit(word.text)
+                                            }
+                                        },
+                                        label = { Text(word.text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        modifier = Modifier.widthIn(max = 220.dp),
+                                    )
                                 }
+                            }
+                        }
+                        if (hasQuery && directSuggestions) item {
+                            when {
+                                searchKeywords == null -> FeedStatus(true, false, "") {}
+                                searchKeywords.isFailure -> MutedText("汽水音乐暂时无法返回搜索联想")
+                                keywords.isEmpty() -> MutedText("没有找到相关联想")
+                            }
+                        } else if (!hasQuery) {
+                            item {
                                 val playlists = provider == MusicProvider.Netease
                                 SectionTitle(if (playlists) "全部" else "排行榜") {
                                     onPage(if (playlists) PhonePage.Playlists else PhonePage.Charts)
@@ -271,7 +309,6 @@ internal fun PhonePages(
                             }
                         } else {
                             item {
-                                ProviderPicker(provider, onProvider)
                                 if (provider.hasCollections) Row(Modifier.fillMaxWidth().padding(top = 12.dp)
                                     .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp)).padding(3.dp)) {
                                     CatalogKind.entries.forEach { category ->

@@ -106,7 +106,7 @@ internal data class TrackLyrics(
 
 enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
     Netease("网易云音乐", true, true),
-    QQ("QQ 音乐", false, true),
+    QQ("QQ 音乐", true, true),
     Kugou("酷狗音乐", false, true),
     Qishui("汽水音乐", false, true),
     Bodian("波点音乐", true, true),
@@ -374,6 +374,12 @@ internal object Netease {
                 ) parts[0] to parts[1] else null
             }.toMap()
 
+    fun searchKeywords(query: String): List<String> {
+        val path = if (query.isBlank()) "/search/defaultkeyword/get" else "/search/suggest/web"
+        val payload = if (query.isBlank()) JSONObject() else JSONObject().put("s", query)
+        return SearchKeywords.netease(request(path, payload, cookies = emptyMap()), query.isBlank())
+    }
+
     fun search(keyword: String, kind: CatalogKind): CatalogResults {
         val response = request("/cloudsearch/pc", JSONObject().put("s", keyword)
             .put("type", kind.searchCode).put("limit", 50).put("offset", 0).put("total", true))
@@ -385,6 +391,12 @@ internal object Netease {
 
     fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
         .map { it.copy(isChart = true) }
+
+    fun artistAlbums(id: Long): List<CatalogEntry> {
+        val body = request("/artist/albums/$id", JSONObject().put("limit", 100).put("offset", 0).put("total", true))
+        val albums = body.optJSONArray("hotAlbums") ?: throw IOException("网易云专辑列表响应不完整")
+        return entries(albums, CatalogKind.Albums)
+    }
 
     fun collection(entry: CatalogEntry): List<Track> {
         val id = entry.id
