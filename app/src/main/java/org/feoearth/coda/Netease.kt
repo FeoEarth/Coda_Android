@@ -243,6 +243,13 @@ internal object Netease {
         request("/playlist/remove", JSONObject().put("ids", "[$id]"), cookies)
     }
 
+    fun subscribePlaylist(id: Long, saved: Boolean, cookies: Map<String, String>) {
+        require(id > 0)
+        val response = request("/playlist/${if (saved) "subscribe" else "unsubscribe"}", JSONObject().put("id", id), cookies)
+        val status = response.optInt("code", -1)
+        if (status != 200) throw NeteaseServiceError(status)
+    }
+
     fun playlistTrack(playlistID: Long, trackID: Long, add: Boolean, cookies: Map<String, String>) {
         val path = "/playlist/manipulate/tracks"
         val body = JSONObject().put("op", if (add) "add" else "del").put("pid", playlistID)

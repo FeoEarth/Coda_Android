@@ -73,7 +73,8 @@ internal object NeteaseCloud {
 
     fun delete(id: Long, cookies: Map<String, String>) {
         require(id > 0)
-        Netease.request("/cloud/del", JSONObject().put("songIds", "[$id]"), cookies)
+        val result = Netease.request("/cloud/del", JSONObject().put("songIds", "[$id]"), cookies)
+        if (result.optInt("code", -1) != 200) throw IOException("网易云盘未确认删除")
     }
 
     // The app stages a stable input and binds each transport step to the selecting account.
@@ -115,7 +116,8 @@ internal object NeteaseCloud {
                 .put("album", source.album).put("bitrate", "999000").put("resourceId", resource))
             val publishedId = info.string("songId")?.takeUnless { it == "0" }
                 ?: throw IOException("网易云盘未返回发布标识")
-            request("/cloud/pub/v2", JSONObject().put("songid", publishedId))
+            val published = request("/cloud/pub/v2", JSONObject().put("songid", publishedId))
+            if (published.optInt("code", -1) != 200) throw IOException("网易云盘未确认发布")
         } finally {
             source.file.delete()
         }

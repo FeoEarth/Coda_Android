@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,7 +45,8 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), Daily("每日推荐"), Radio("私人漫游"),
-    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), Cloud("音乐云盘"),
+    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), OnlineHistory("云端最近播放"), ListeningRank("听歌排行"),
+    Cloud("音乐云盘"),
     Files("本地音乐"), Downloads("下载管理");
 
     val subscriptionKind: CatalogKind? get() = when (this) {
@@ -61,6 +63,15 @@ internal fun PhonePages(
     onSubmit: () -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
 ) {
     val provider = model.selectedProvider
+    var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
+    val listeningPeriod = when (page) {
+        PhonePage.OnlineHistory -> ListeningPeriod.Recent
+        PhonePage.ListeningRank -> rankPeriod
+        else -> null
+    }
+    LaunchedEffect(listeningPeriod, model.subscriptionSessionVersion) {
+        if (listeningPeriod != null) model.loadListening(listeningPeriod)
+    }
     val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease }
     LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
         if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
@@ -111,6 +122,11 @@ internal fun PhonePages(
                                     enabled = !model.subscriptionContent(subscriptionKind).loading) {
                                     Icon(Icons.Default.Refresh, "刷新收藏")
                                 }
+                            listeningPeriod != null && model.account != null ->
+                                IconButton(onClick = { model.loadListening(listeningPeriod, refresh = true) },
+                                    enabled = !model.listeningContent(listeningPeriod).loading) {
+                                    Icon(Icons.Default.Refresh, "刷新播放记录")
+                                }
                             page == PhonePage.Cloud && model.account != null -> Row {
                                 IconButton(onClick = { model.loadMusicCloud(refresh = true) },
                                     enabled = !model.musicCloud.loading) { Icon(Icons.Default.Refresh, "刷新云盘") }
@@ -142,6 +158,34 @@ internal fun PhonePages(
                                     model.loadSubscriptions(subscriptionKind, refresh = true)
                                 }
                             }
+                        }
+                    }
+                    listeningPeriod != null -> {
+                        if (model.account == null) {
+                            item { TextButton(onClick = onAccount) { Text("登录网易云音乐后查看") } }
+                        } else {
+                            if (page == PhonePage.ListeningRank) item {
+                                model.listeningStatistics?.let { stats ->
+                                    val items = listOfNotNull(
+                                        stats.level?.let { "等级 $it" },
+                                        stats.songs?.let { "累计听歌 $it 首" },
+                                        stats.follows?.let { "关注 $it" },
+                                        stats.followers?.let { "粉丝 $it" },
+                                        stats.playlists?.let { "歌单 $it" },
+                                    )
+                                    if (items.isNotEmpty()) MutedText(items.joinToString(" · "))
+                                }
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                                    listOf(ListeningPeriod.Week to "最近一周", ListeningPeriod.Overall to "所有时间")
+                                        .forEachIndexed { index, (value, label) ->
+                                            SegmentedButton(
+                                                shape = SegmentedButtonDefaults.itemShape(index, 2),
+                                                selected = value == rankPeriod, onClick = { rankPeriod = value },
+                                            ) { Text(label) }
+                                        }
+                                }
+                            }
+                            listeningRows(model, listeningPeriod)
                         }
                     }
                     page == PhonePage.Cloud -> {
@@ -334,6 +378,8 @@ private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Uni
         if (provider == MusicProvider.Netease) {
             add(PhonePage.SavedAlbums to Icons.Default.FavoriteBorder)
             add(PhonePage.FollowedArtists to Icons.Default.Person)
+            add(PhonePage.OnlineHistory to Icons.Default.DateRange)
+            add(PhonePage.ListeningRank to Icons.AutoMirrored.Filled.List)
             add(PhonePage.Cloud to Icons.Default.KeyboardArrowUp)
         }
         add(PhonePage.History to Icons.AutoMirrored.Filled.List)
@@ -352,6 +398,31 @@ private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Uni
     item { SectionTitle("我的歌单", account) }
     catalogRows(playlists, onCollection) {
         TextButton(onClick = account) { Text(if (nickname == null) "登录后查看歌单" else "管理歌单") }
+    }
+}
+
+private fun LazyListScope.listeningRows(model: CodaModel, period: ListeningPeriod) {
+    val state = model.listeningContent(period)
+    if (state.loading || state.error || state.entries.isEmpty()) item {
+        FeedStatus(state.loading, state.error, if (state.entries.isEmpty()) "暂无播放记录" else "") {
+            model.loadListening(period, refresh = true)
+        }
+    }
+    val tracks = state.entries.map(ListeningEntry::track)
+    itemsIndexed(state.entries, key = { index, row -> "$index/${row.track.id}/${row.playedAtMillis}" }) { index, row ->
+        Column {
+            TrackRow(row.track, model, play = { model.play(tracks, index) })
+            val detail = when {
+                row.count != null -> "播放 ${row.count} 次"
+                row.playedAtMillis != null -> android.text.format.DateUtils.formatDateTime(
+                    LocalContext.current, row.playedAtMillis,
+                    android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_SHOW_TIME,
+                )
+                else -> null
+            }
+            if (detail != null) Text(detail, Modifier.padding(start = 56.dp, bottom = 5.dp),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

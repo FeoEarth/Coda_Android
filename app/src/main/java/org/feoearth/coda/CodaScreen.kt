@@ -606,6 +606,21 @@ private fun CollectionScreen(
                                 }
                             }) { Text(label) }
                         }
+                        if (model.canSubscribePlaylist(entry)) {
+                            val label = when {
+                                model.account == null -> "登录后收藏歌单"
+                                !model.cloudPlaylistsReady -> "查询收藏状态"
+                                model.isPlaylistSubscribed(entry) -> "取消收藏歌单"
+                                else -> "收藏歌单"
+                            }
+                            TextButton(enabled = !model.cloudLibraryUpdating, onClick = {
+                                when {
+                                    model.account == null -> onAccount()
+                                    !model.cloudPlaylistsReady -> model.refreshCloudPlaylists()
+                                    else -> model.togglePlaylistSubscription(entry)
+                                }
+                            }) { Text(label) }
+                        }
                         if (editable) TextButton(onClick = { confirmDelete = true }, enabled = !model.cloudLibraryUpdating) {
                             Text("删除歌单")
                         }

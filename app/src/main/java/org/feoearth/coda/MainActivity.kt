@@ -75,6 +75,13 @@ data class DiscoveryState(
     val loading: Boolean = false, val error: String? = null,
 )
 
+internal data class ListeningState(
+    val entries: List<ListeningEntry> = emptyList(),
+    val loading: Boolean = true,
+    val error: Boolean = false,
+    val loadedAt: Long = 0,
+)
+
 internal data class MusicCloudState(
     val snapshot: NeteaseCloudSnapshot? = null,
     val loading: Boolean = false,
@@ -114,6 +121,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var libraryUpdateJob: Job? = null
     private val subscriptionJobs = mutableMapOf<CatalogKind, Job>()
     private val subscriptions = mutableStateMapOf<CatalogKind, DiscoveryState>()
+    private val listeningJobs = mutableMapOf<ListeningPeriod, Job>()
+    private val listeningPages = mutableStateMapOf<ListeningPeriod, ListeningState>()
+    private var listeningStatisticsJob: Job? = null
+    internal var listeningStatistics by mutableStateOf<ListeningStatistics?>(null)
+        private set
+    private var cloudPlaylistRevision = 0
+    internal var cloudPlaylistsReady by mutableStateOf(false)
+        private set
     private var musicCloudJob: Job? = null
     internal var musicCloud by mutableStateOf(MusicCloudState())
         private set
@@ -628,9 +643,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         activateProfile(profile)
         accountStatus = "正在载入我的歌单"
         val cookies = Netease.session
+        val revision = cloudPlaylistRevision
         val playlists = withContext(Dispatchers.IO) { Netease.userPlaylists(profile.id, cookies) }
         if (account?.id != profile.id || Netease.session != cookies) return
-        cloudPlaylists = playlists
+        if (revision == cloudPlaylistRevision) applyCloudPlaylists(playlists)
         accountStatus = if (cloudPlaylists.isEmpty()) "暂无云端歌单" else null
         try {
             val liked = withContext(Dispatchers.IO) { Netease.likedTrackIDs(profile.id, cookies) }
@@ -796,11 +812,60 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         subscriptionJobs.values.forEach { it.cancel() }
         subscriptionJobs.clear()
         subscriptions.clear()
+        listeningJobs.values.forEach { it.cancel() }
+        listeningJobs.clear()
+        listeningPages.clear()
+        listeningStatisticsJob?.cancel()
+        listeningStatisticsJob = null
+        listeningStatistics = null
+        cloudPlaylistRevision += 1
+        cloudPlaylistsReady = false
+        cloudPlaylists = emptyList()
         musicCloudJob?.cancel()
         musicCloudJob = null
         musicCloud = MusicCloudState()
         subscriptionSession = session
         subscriptionSessionVersion += 1
+    }
+
+    internal fun listeningContent(period: ListeningPeriod): ListeningState = listeningPages[period] ?: ListeningState()
+
+    internal fun loadListening(period: ListeningPeriod, refresh: Boolean = false) {
+        val scope = subscriptionSession ?: return
+        val existing = listeningPages[period]
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!refresh && existing != null && (existing.loading || !existing.error && now - existing.loadedAt < 60_000)) return
+        listeningJobs.remove(period)?.cancel()
+        val entries = existing?.entries.orEmpty()
+        listeningPages[period] = ListeningState(entries)
+        listeningJobs[period] = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { NeteaseListening.entries(period, scope.first, scope.second) }
+                if (subscriptionSession == scope) {
+                    listeningPages[period] = ListeningState(result, loading = false,
+                        loadedAt = android.os.SystemClock.elapsedRealtime())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (subscriptionSession == scope) listeningPages[period] = ListeningState(entries, loading = false, error = true)
+            }
+        }
+        if (period != ListeningPeriod.Recent) loadListeningStatistics(scope, refresh)
+    }
+
+    private fun loadListeningStatistics(scope: Pair<Long, Map<String, String>>, refresh: Boolean) {
+        if (listeningStatisticsJob?.isActive == true || (!refresh && listeningStatistics != null)) return
+        listeningStatisticsJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { NeteaseListening.stats(scope.first, scope.second) }
+                if (subscriptionSession == scope) listeningStatistics = result
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Some accounts hide profile statistics while still allowing their listening ranking.
+            }
+        }
     }
 
     internal fun loadMusicCloud(refresh: Boolean = false) {
@@ -918,13 +983,38 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    internal fun canSubscribePlaylist(entry: CatalogEntry): Boolean =
+        entry.provider == MusicProvider.Netease && entry.kind == CatalogKind.Playlists && !entry.isChart &&
+            !entry.owned && !entry.likedList && cloudPlaylists.none { it.id == entry.id && (it.owned || it.likedList) }
+
+    internal fun isPlaylistSubscribed(entry: CatalogEntry): Boolean = cloudPlaylists.any { it.id == entry.id && !it.owned }
+
+    internal fun togglePlaylistSubscription(entry: CatalogEntry) {
+        if (!cloudPlaylistsReady || !canSubscribePlaylist(entry)) return
+        val save = !isPlaylistSubscribed(entry)
+        updateCloudLibrary(if (save) "已收藏网易云歌单" else "已取消收藏歌单") { _, cookies ->
+            Netease.subscribePlaylist(entry.id, save, cookies)
+            val apply: () -> Unit = {
+                val remaining = cloudPlaylists.filterNot { it.id == entry.id }
+                applyCloudPlaylists(if (save) listOf(entry) + remaining else remaining)
+            }
+            apply
+        }
+    }
+
+    private fun applyCloudPlaylists(entries: List<CatalogEntry>) {
+        cloudPlaylists = entries
+        cloudPlaylistRevision += 1
+        cloudPlaylistsReady = true
+    }
+
     fun createCloudPlaylist(name: String, isPrivate: Boolean) {
         val title = name.trim()
         if (title.isEmpty() || title.length > 100) return
         updateCloudLibrary("已创建歌单") { profile, cookies ->
             Netease.createPlaylist(title, isPrivate, cookies)
             val entries = Netease.userPlaylists(profile.id, cookies)
-            val apply: () -> Unit = { cloudPlaylists = entries }
+            val apply: () -> Unit = { applyCloudPlaylists(entries) }
             apply
         }
     }
@@ -935,7 +1025,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             Netease.deletePlaylist(entry.id, cookies)
             val entries = Netease.userPlaylists(profile.id, cookies)
             val apply: () -> Unit = {
-                cloudPlaylists = entries
+                applyCloudPlaylists(entries)
                 onDeleted(entry)
             }
             apply
