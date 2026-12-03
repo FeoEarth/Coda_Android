@@ -414,11 +414,11 @@ private fun PlayerTrackInfo(
 }
 
 @Composable
-private fun PlayerTrackMenu(model: CodaModel, track: Track) {
+internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color.White) {
     var menu by remember(track.id) { mutableStateOf(false) }
     var section by remember(track.id) { mutableStateOf(PlayerMenu.Actions) }
     Box {
-        PlayerButton(PlayerIcons.More, PlayerMenu.Actions.title, selected = menu) {
+        PlayerButton(PlayerIcons.More, PlayerMenu.Actions.title, selected = menu, tint = tint) {
             section = PlayerMenu.Actions
             menu = true
         }
@@ -637,22 +637,34 @@ private fun LyricAnnotationButtons(model: CodaModel, visible: Boolean, modifier:
 
 @Composable
 private fun PlayerScrubber(model: CodaModel, qualityMenu: Boolean, onQualityMenuChange: (Boolean) -> Unit) {
+    PlaybackProgress(model) {
+        PlayerQualityMenu(model, qualityMenu, onQualityMenuChange, Modifier.align(Alignment.Center))
+    }
+}
+
+@Composable
+internal fun PlaybackProgress(
+    model: CodaModel, modifier: Modifier = Modifier, tint: Color = Color.White,
+    center: @Composable BoxScope.() -> Unit = {},
+) {
     val track = model.current
     val duration = model.duration.takeIf { it > 0 } ?: track?.duration ?: 0L
     val position = model.position.coerceIn(0L, duration.coerceAtLeast(0))
     var scrub by remember(track?.id, duration) { mutableStateOf<Float?>(null) }
     val fraction = scrub ?: if (duration > 0) position.toFloat() / duration else 0f
     val elapsed = scrub?.let { (it * duration).toLong() } ?: position
-    PlayerSlider(fraction, { scrub = it }, {
-        scrub?.let { model.seek((it * duration).toLong()) }
-        scrub = null
-    }, "播放进度", thickness = 7.dp, enabled = duration > 0)
-    Box(Modifier.fillMaxWidth().heightIn(min = 28.dp)) {
-        val secondary = Color.White.copy(alpha = .68f)
-        Text(timeText(elapsed), Modifier.align(Alignment.CenterStart), fontSize = 11.sp, color = secondary)
-        PlayerQualityMenu(model, qualityMenu, onQualityMenuChange, Modifier.align(Alignment.Center))
-        Text("−" + timeText((duration - elapsed).coerceAtLeast(0L)), Modifier.align(Alignment.CenterEnd),
-            fontSize = 11.sp, color = secondary)
+    Column(modifier.fillMaxWidth()) {
+        PlayerSlider(fraction, { scrub = it }, {
+            scrub?.let { model.seek((it * duration).toLong()) }
+            scrub = null
+        }, "播放进度", thickness = 7.dp, enabled = track != null && duration > 0, tint = tint)
+        Box(Modifier.fillMaxWidth().heightIn(min = 28.dp)) {
+            val secondary = tint.copy(alpha = .68f)
+            Text(timeText(elapsed), Modifier.align(Alignment.CenterStart), fontSize = 11.sp, color = secondary)
+            center()
+            Text("−" + timeText((duration - elapsed).coerceAtLeast(0L)), Modifier.align(Alignment.CenterEnd),
+                fontSize = 11.sp, color = secondary)
+        }
     }
 }
 
@@ -712,30 +724,39 @@ private fun PlayerButton(
 @Composable
 private fun PlayerSlider(
     value: Float, change: (Float) -> Unit, finished: () -> Unit, label: String, thickness: Dp, enabled: Boolean = true,
+    tint: Color = Color.White,
 ) {
     Slider(value = value, onValueChange = change, onValueChangeFinished = finished, enabled = enabled,
         modifier = Modifier.fillMaxWidth().height(30.dp).semantics { contentDescription = label },
         thumb = { Spacer(Modifier.size(1.dp, 8.dp)) }, track = {
-            Box(Modifier.fillMaxWidth().height(thickness).background(Color.White.copy(alpha = .28f), CircleShape)) {
-                Spacer(Modifier.fillMaxHeight().fillMaxWidth(value.coerceIn(0f, 1f)).background(Color.White, CircleShape))
+            Box(Modifier.fillMaxWidth().height(thickness).background(tint.copy(alpha = .28f), CircleShape)) {
+                Spacer(Modifier.fillMaxHeight().fillMaxWidth(value.coerceIn(0f, 1f)).background(tint, CircleShape))
             }
         })
 }
 
 @Composable
-private fun AudioOutputButton() {
+internal fun AudioOutputButton(iconOnly: Boolean = false, enabled: Boolean = true) {
     val context = LocalContext.current
     val canSwitch = Build.VERSION.SDK_INT >= 34
-    TextButton(onClick = {
+    val label = if (canSwitch) "音频输出" else "媒体音量"
+    val showOutput: () -> Unit = {
         val opened = if (Build.VERSION.SDK_INT >= 34) {
             runCatching { MediaRouter2.getInstance(context).showSystemOutputSwitcher() }.getOrDefault(false)
         } else false
         if (!opened) context.getSystemService(AudioManager::class.java)
             ?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
-    }, contentPadding = PaddingValues(horizontal = 2.dp)) {
-        Icon(PlayerIcons.Volume, null, Modifier.size(16.dp), tint = Color.White.copy(alpha = .7f))
-        Text(if (canSwitch) "音频输出" else "媒体音量", Modifier.padding(start = 5.dp),
-            fontSize = 11.sp, color = Color.White.copy(alpha = .7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (iconOnly) {
+        IconButton(onClick = showOutput, enabled = enabled, modifier = Modifier.size(44.dp)) {
+            Icon(PlayerIcons.Volume, label, Modifier.size(20.dp))
+        }
+    } else {
+        TextButton(onClick = showOutput, enabled = enabled, contentPadding = PaddingValues(horizontal = 2.dp)) {
+            Icon(PlayerIcons.Volume, null, Modifier.size(16.dp), tint = Color.White.copy(alpha = .7f))
+            Text(label, Modifier.padding(start = 5.dp), fontSize = 11.sp, color = Color.White.copy(alpha = .7f),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

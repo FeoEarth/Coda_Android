@@ -253,8 +253,13 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         navigation = navigation.replace(downloads).copy(tab = downloads.tab)
     }
     CodaMenuHost(Modifier.fillMaxSize()) {
-        val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
+        val layoutDirection = LocalLayoutDirection.current
+        val safeInsets = dockInsets.asPaddingValues()
+        val safeWidth = maxWidth - safeInsets.calculateLeftPadding(layoutDirection) - safeInsets.calculateRightPadding(layoutDirection)
+        val tablet = TabletBrowseLayout.forWindow(safeWidth, maxHeight)
+        val sidebar = tablet != null
         val inlineSettings = sidebar && showSettings && mainPresentationsEnabled
+        val openPlayer = { if (model.current != null) expanded = true }
         Scaffold(
             modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
             containerColor = dockColors.background,
@@ -262,23 +267,27 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
-                    PhoneDock(model, dockHaze, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
-                        openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it },
-                        showTabs = !sidebar)
+                    if (tablet != null) {
+                        TabletPlayerDock(model, dockHaze, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it })
+                    } else {
+                        PhoneDock(model, dockHaze, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
+                            openPlayer = openPlayer, onPlayerBounds = { playerSource = it })
+                    }
                 }
             },
         ) { padding ->
-            val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+            val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
             val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled) Modifier.hazeSource(dockHaze) else Modifier
             // The dock's measured height includes the system inset. Reserve it once in the content area.
-            val bottom = (padding.calculateBottomPadding() - dockInsets.asPaddingValues().calculateBottomPadding())
+            val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
                 .coerceAtLeast(0.dp)
             Row(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).then(dockBackdrop)) {
-                if (sidebar) {
-                    TabletNavigation(tab, provider, settingsSelected = inlineSettings, onTab = selectTab,
+                if (tablet != null) {
+                    TabletNavigation(model, tab, settingsSelected = inlineSettings, onTab = selectTab,
                         onProvider = { source -> closeSettings(); selectProvider(source) },
-                        onAccount = openAccount, onSettings = openSettings, bottom = bottom)
-                    VerticalDivider()
+                        onAccount = openAccount, onSettings = openSettings,
+                        modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
+                            .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
                 }
                 val settings: (@Composable () -> Unit)? = if (inlineSettings) {
                     {

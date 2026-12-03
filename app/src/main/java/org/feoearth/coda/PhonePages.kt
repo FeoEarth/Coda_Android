@@ -28,6 +28,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -134,6 +135,30 @@ internal fun PhonePages(
         }
         if (page == PhonePage.ExploreCategory && exploreCategory != null) {
             ExploreCategoryPage(model, exploreCategory, bottom, wide, onBack, onCollection)
+            return@SaveableStateProvider
+        }
+        if (wide && page == null && tab == PhoneTab.Home) {
+            LazyColumn(Modifier.fillMaxSize().clipToBounds(),
+                contentPadding = PaddingValues(top = 16.dp, bottom = bottom + 16.dp)) {
+                homeFeed(model, trending, onPage, onCollection, onAccount, wide = true)
+            }
+            return@SaveableStateProvider
+        }
+        if (wide && (page == PhonePage.Charts || page == PhonePage.Playlists)) {
+            val playlists = page == PhonePage.Playlists
+            val discovery = if (playlists) model.discoveryContent(DiscoveryFeed.Playlists) else null
+            TabletCatalogPage(tab.title, page.title, discovery?.entries ?: model.charts, bottom, onBack, onCollection) {
+                if (discovery != null) {
+                    FeedStatus(discovery.loading, discovery.error != null,
+                        if (discovery.entries.isEmpty()) "暂无推荐歌单" else "") {
+                        model.loadDiscovery(DiscoveryFeed.Playlists, force = true)
+                    }
+                } else {
+                    FeedStatus(model.loadingCharts, model.chartError, if (model.charts.isEmpty()) "暂无排行榜" else "") {
+                        model.loadCharts(provider)
+                    }
+                }
+            }
             return@SaveableStateProvider
         }
         if (!wide && tab == PhoneTab.Library && page == null) {
@@ -306,6 +331,23 @@ internal fun PhonePages(
     }
 }
 
+@Composable
+private fun TabletCatalogPage(
+    origin: String, title: String, entries: List<CatalogEntry>, bottom: Dp,
+    back: () -> Unit, open: (CatalogEntry) -> Unit, footer: @Composable () -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        CatalogBackBar(origin, title, back)
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val width = maxWidth
+            LazyColumn(Modifier.fillMaxSize().clipToBounds(), contentPadding = PaddingValues(top = 8.dp, bottom = bottom + 16.dp)) {
+                catalogGrid(entries, width, catalogInset(true), open)
+                item(key = "catalog status") { footer() }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LibraryRecents(model: CodaModel, signedIn: Boolean, bottom: Dp, onAccount: () -> Unit, back: () -> Unit) {
@@ -354,13 +396,17 @@ private fun LibraryRecents(model: CodaModel, signedIn: Boolean, bottom: Dp, onAc
     }
 }
 
-private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, account: () -> Unit) {
+private fun LazyListScope.homeFeed(
+    model: CodaModel, trending: CatalogEntry?, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit,
+    account: () -> Unit, wide: Boolean = false,
+) {
     val netease = model.selectedProvider == MusicProvider.Netease
     val personal = netease && model.account != null
     val provider = model.selectedProvider
     val signedIn = if (netease) personal else model.providerAccounts[provider]?.nickname != null
+    val inset = if (wide) catalogInset(true) else 0.dp
     if (!signedIn && provider != MusicProvider.Qishui) item {
-        Column(Modifier.fillMaxWidth().heightIn(min = 160.dp).padding(bottom = 16.dp),
+        Column(Modifier.fillMaxWidth().heightIn(min = 160.dp).padding(start = inset, end = inset, bottom = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Icon(Icons.Default.AccountCircle, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("登录${provider.label}后查看", Modifier.padding(top = 6.dp), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -372,8 +418,9 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
         val radars = model.radarPlaylists
         val columns = maxOf(2, (radars.size + 3) / 2)
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val tile = (maxWidth - 12.dp) / 2
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            val tile = if (wide) CatalogCoverSize else (maxWidth - 12.dp) / 2
+            LazyRow(contentPadding = PaddingValues(horizontal = inset),
+                horizontalArrangement = Arrangement.spacedBy(if (wide) 16.dp else 12.dp)) {
                 items(columns) { column ->
                     Column(Modifier.width(tile), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         when (column) {
@@ -393,24 +440,60 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
         }
     }
     if (trending != null) {
-        item { SectionTitle(trending.title) { onCollection(trending) } }
+        homeSectionTitle(trending.title, inset) { onCollection(trending) }
         if (model.chartPreview.tracks.isNotEmpty()) {
             val tracks = model.chartPreview.tracks
-            itemsIndexed(tracks.take(3), key = { _, t -> "preview/${t.id}" }) { i, t -> TrackRow(t, model, { model.play(tracks, i) }) }
+            if (wide) {
+                item { CatalogTrackShelf(tracks, model, wide = true, rowsPerColumn = 3, fixedColumnWidth = 357.dp) }
+            } else {
+                itemsIndexed(tracks.take(3), key = { _, t -> "preview/${t.id}" }) { i, t ->
+                    TrackRow(t, model, { model.play(tracks, i) })
+                }
+            }
         } else item { FeedStatus(model.chartPreview.loading, model.chartPreview.error != null, "暂无歌曲") { model.loadChartPreview(trending) } }
     }
     if (netease) {
-        item { SectionTitle("推荐歌单") { open(PhonePage.Playlists) } }
+        homeSectionTitle("推荐歌单", inset) { open(PhonePage.Playlists) }
         val discovery = model.discoveryContent(DiscoveryFeed.Playlists)
-        catalogRows(discovery.entries.take(4), onCollection) {
+        val status: @Composable () -> Unit = {
             FeedStatus(discovery.loading, discovery.error != null, "暂无推荐歌单") {
                 model.loadDiscovery(DiscoveryFeed.Playlists, force = true)
             }
         }
+        if (wide) homeCoverShelf(discovery.entries, inset, onCollection, status)
+        else catalogRows(discovery.entries.take(4), onCollection, status)
     }
-    item { SectionTitle("排行榜") { open(PhonePage.Charts) } }
-    catalogRows(model.charts.take(4), onCollection) {
+    homeSectionTitle("排行榜", inset) { open(PhonePage.Charts) }
+    val chartStatus: @Composable () -> Unit = {
         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
+    }
+    if (wide) homeCoverShelf(model.charts, inset, onCollection, chartStatus)
+    else catalogRows(model.charts.take(4), onCollection, chartStatus)
+}
+
+private fun LazyListScope.homeSectionTitle(title: String, inset: Dp, open: () -> Unit) {
+    item { Box(Modifier.padding(horizontal = inset)) { SectionTitle(title, open) } }
+}
+
+private fun LazyListScope.homeCoverShelf(
+    entries: List<CatalogEntry>, inset: Dp, open: (CatalogEntry) -> Unit, empty: @Composable () -> Unit,
+) {
+    item {
+        if (entries.isEmpty()) {
+            empty()
+        } else {
+            LazyRow(contentPadding = PaddingValues(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                items((entries.size + 1) / 2) { column ->
+                    Column(Modifier.width(CatalogCoverSize), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                        for (index in (column * 2) until minOf(column * 2 + 2, entries.size)) {
+                            val entry = entries[index]
+                            CatalogCoverCard(entry, Modifier.fillMaxWidth(), open, subtitle = entry.subtitle,
+                                reserveTitleSpace = true)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

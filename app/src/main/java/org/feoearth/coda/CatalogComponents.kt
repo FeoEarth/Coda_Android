@@ -165,12 +165,14 @@ internal fun LazyListScope.catalogGrid(
 }
 
 @Composable
-internal fun CatalogTrackShelf(tracks: List<Track>, model: CodaModel, wide: Boolean) {
+internal fun CatalogTrackShelf(
+    tracks: List<Track>, model: CodaModel, wide: Boolean, rowsPerColumn: Int = 7, fixedColumnWidth: Dp? = null,
+) {
     val inset = catalogInset(wide) - 12.dp
-    val rowsPerColumn = 7
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val available = maxWidth - inset * 2
         val columnWidth = when {
+            fixedColumnWidth != null -> minOf(available, fixedColumnWidth)
             wide && maxWidth >= 700.dp -> (available - 24.dp) / 2
             wide -> available
             else -> available - 20.dp

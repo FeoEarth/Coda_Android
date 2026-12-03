@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -42,6 +43,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,48 +60,101 @@ import kotlin.math.abs
 internal fun PhoneDock(
     model: CodaModel, haze: HazeState, insets: WindowInsets, selected: PhoneTab,
     onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
-    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit, showTabs: Boolean = true,
+    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     val track = model.current
-    val open by rememberUpdatedState(openPlayer)
-    val density = LocalDensity.current
-    val travel = with(density) { 28.dp.toPx() }
-    val prediction = with(density) { 72.dp.toPx() }
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            DockSurface(haze, Modifier.onGloballyPositioned { onPlayerBounds(Rect(it.positionInRoot(), it.size.toSize())) }) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                    .playerVerticalDrag(track != null, direction = -1, onEnd = { distance, velocity ->
-                        if (distance < 0 && (distance < -travel || distance + velocity * .25f < -prediction)) open()
-                    }).padding(start = 8.dp, end = 6.dp),
+            DockSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
+                    .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
-                        .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (track != null) Artwork(track, Modifier.size(40.dp), 7.dp, 128)
-                        else Box(Modifier.size(40.dp).background(colors.surfaceVariant, RoundedCornerShape(7.dp)),
-                            contentAlignment = Alignment.Center) {
-                            Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
-                        }
-                        Column(Modifier.padding(start = 10.dp)) {
-                            Text(track?.title ?: "未在播放", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(if (model.playingPreview) "试听片段" else track?.artist?.ifBlank { "Coda" } ?: "Coda", fontSize = 12.sp, lineHeight = 15.sp,
-                                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    DockControl(PlayerIcons.Previous, "上一首", track != null, model::previous)
-                    IconButton(onClick = model::togglePlay, enabled = track != null, modifier = Modifier.size(42.dp)) {
-                        PlaybackGlyph(model.playing, 23,
-                            colors.onSurface.copy(alpha = if (track == null) .65f else 1f))
-                    }
-                    DockControl(PlayerIcons.Next, "下一首", track != null, model::next)
+                    DockTrackSummary(track, model.playingPreview, openPlayer, Modifier.weight(1f))
+                    DockTransport(model, track != null)
                 }
             }
-            if (showTabs) DockSurface(haze) { DockTabs(selected, onTab, onDragTab) }
+            DockSurface(haze) { DockTabs(selected, onTab, onDragTab) }
         }
     }
+}
+
+@Composable
+internal fun TabletPlayerDock(
+    model: CodaModel, haze: HazeState, insets: WindowInsets, layout: TabletBrowseLayout,
+    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit,
+) {
+    val track = model.current
+    val tint = MaterialTheme.colorScheme.onSurface
+    val favorite = track != null && model.favorites.any { it.id == track.id }
+    Box(Modifier.fillMaxWidth().windowInsetsPadding(insets)
+        .padding(start = layout.detailStart + TabletDockInset, end = TabletDockInset, bottom = 10.dp)) {
+        DockSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds), shape = RoundedCornerShape(26.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).openPlayerOnSwipe(track != null, openPlayer)
+                .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                val summaryWidth = if (layout.showsDockProgress) Modifier.width(180.dp) else Modifier.weight(1f)
+                DockTrackSummary(track, model.playingPreview, openPlayer, summaryWidth)
+                if (layout.showsDockProgress) {
+                    PlaybackProgress(model, Modifier.weight(1f).padding(horizontal = 16.dp), tint = tint)
+                }
+                IconButton(onClick = { track?.let(model::favorite) }, enabled = track != null, modifier = Modifier.size(44.dp)) {
+                    Icon(if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                        if (favorite) "取消收藏" else "收藏", Modifier.size(22.dp),
+                        tint = if (favorite) CodaRed else tint.copy(alpha = if (track == null) .4f else 1f))
+                }
+                DockTransport(model, track != null, buttonSize = 44.dp, showBuffering = true)
+                AudioOutputButton(iconOnly = true, enabled = track != null)
+                if (track != null) PlayerTrackMenu(model, track, tint = tint)
+                else IconButton(onClick = {}, enabled = false, modifier = Modifier.size(44.dp)) {
+                    Icon(PlayerIcons.More, "更多播放操作", Modifier.size(21.dp), tint = tint.copy(alpha = .4f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockTrackSummary(track: Track?, preview: Boolean, openPlayer: () -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Row(modifier.clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
+        .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (track != null) Artwork(track, Modifier.size(40.dp), 7.dp, 128)
+        else Box(Modifier.size(40.dp).background(colors.surfaceVariant, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center) {
+            Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
+        }
+        Column(Modifier.padding(start = 10.dp, end = 4.dp)) {
+            Text(track?.title ?: "未在播放", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (preview) "试听片段" else track?.artist?.ifBlank { "Coda" } ?: "Coda",
+                fontSize = 12.sp, lineHeight = 15.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun DockTransport(model: CodaModel, enabled: Boolean, buttonSize: Dp = 42.dp, showBuffering: Boolean = false) {
+    val tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .65f)
+    DockControl(PlayerIcons.Previous, "上一首", enabled, buttonSize, model::previous)
+    IconButton(onClick = model::togglePlay, enabled = enabled, modifier = Modifier.size(buttonSize)) {
+        if (enabled && showBuffering && model.buffering) {
+            CircularProgressIndicator(Modifier.size(20.dp), color = tint, strokeWidth = 2.dp)
+        } else PlaybackGlyph(model.playing, 23, tint)
+    }
+    DockControl(PlayerIcons.Next, "下一首", enabled, buttonSize, model::next)
+}
+
+private fun Modifier.reportPlayerBounds(report: (Rect) -> Unit): Modifier =
+    onGloballyPositioned { report(Rect(it.positionInRoot(), it.size.toSize())) }
+
+@Composable
+private fun Modifier.openPlayerOnSwipe(enabled: Boolean, openPlayer: () -> Unit): Modifier {
+    val density = LocalDensity.current
+    val travel = with(density) { 28.dp.toPx() }
+    val prediction = with(density) { 72.dp.toPx() }
+    return playerVerticalDrag(enabled, direction = -1, onEnd = { distance, velocity ->
+        if (distance < 0 && (distance < -travel || distance + velocity * .25f < -prediction)) openPlayer()
+    })
 }
 
 @Composable
@@ -195,7 +250,9 @@ private fun capsulePosition(fraction: Float): Float =
 
 @OptIn(ExperimentalHazeApi::class)
 @Composable
-private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+private fun DockSurface(
+    haze: HazeState, modifier: Modifier = Modifier, shape: Shape = CircleShape, content: @Composable () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < .5f
     val tint = if (dark) Color(0xFF202023) else Color(0xFFFAFAFC)
@@ -209,7 +266,7 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
     val material = if (haze.blurEnabled) {
         Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
     } else Modifier.background(tint.copy(alpha = .90f))
-    Box(modifier.fillMaxWidth().shadow(5.dp, CircleShape).clip(CircleShape).border(1.dp, rim, CircleShape)) {
+    Box(modifier.fillMaxWidth().shadow(5.dp, shape).clip(shape).border(1.dp, rim, shape)) {
         // Keep label and indicator redraws out of the live backdrop effect.
         Spacer(Modifier.matchParentSize().graphicsLayer().then(material).pointerInput(Unit) {
             // Own touches between controls so they cannot reach the scrolling page underneath.
@@ -220,8 +277,8 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
 }
 
 @Composable
-private fun DockControl(icon: ImageVector, label: String, enabled: Boolean, action: () -> Unit) {
-    IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(42.dp)) {
+private fun DockControl(icon: ImageVector, label: String, enabled: Boolean, size: Dp, action: () -> Unit) {
+    IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(size)) {
         Icon(icon, label, Modifier.size(23.dp), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .65f))
     }
 }

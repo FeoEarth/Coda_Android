@@ -269,7 +269,7 @@ private fun List<CatalogEntry>.forSection(page: PhonePage, separatesSaved: Boole
 internal fun CodaModel.profileNickname(provider: MusicProvider): String? =
     if (provider == MusicProvider.Netease) account?.nickname else providerAccounts[provider]?.nickname
 
-private fun CodaModel.profileAvatar(provider: MusicProvider): String? =
+internal fun CodaModel.profileAvatar(provider: MusicProvider): String? =
     if (provider == MusicProvider.Netease) account?.avatar else providerAccounts[provider]?.avatar
 
 private fun CodaModel.profilePlaylists(): List<CatalogEntry> =
