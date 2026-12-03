@@ -2,11 +2,10 @@ package org.feoearth.coda
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -43,6 +42,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
@@ -69,16 +69,14 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
+internal val LocalPhoneTabVisible = compositionLocalOf { true }
+
 @Composable
 fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Unit) {
     var navigation by rememberSaveable { mutableStateOf(PhoneNavigation()) }
     val route = navigation.current
     val tab = route.tab
     val page = route.page
-    val routeTransition = updateTransition(route, label = "Phone navigation")
-    val keepCollections = navigation.destinations.values.flatMap { it.collections }.toSet() +
-        routeTransition.currentState.collections
-    LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
     var query by rememberSaveable { mutableStateOf("") }
     var searchTab by rememberSaveable { mutableStateOf(SearchTab.All) }
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -88,10 +86,14 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
     val pageStates = rememberSaveableStateHolder()
+    val detailSchemes = remember { mutableStateMapOf<String, Boolean>() }
     var savedCollectionKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val collectionKeys = navigation.destinations.values.flatMap { it.collectionStateKeys }
+    val collectionKeys = remember(navigation.destinations) { navigation.destinations.values.flatMap { it.collectionStateKeys } }
     LaunchedEffect(collectionKeys) {
-        (savedCollectionKeys - collectionKeys.toSet()).forEach(pageStates::removeState)
+        (savedCollectionKeys - collectionKeys.toSet()).forEach {
+            pageStates.removeState(it)
+            detailSchemes.remove(it)
+        }
         savedCollectionKeys = ArrayList(collectionKeys)
     }
     var playerSource by remember { mutableStateOf<Rect?>(null) }
@@ -100,10 +102,9 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val view = LocalView.current
     val activity = androidx.activity.compose.LocalActivity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    var detailScheme by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val displayedDark = detailScheme?.takeIf { it.first == route.collectionStateKey }?.second ?: dark
+    val displayedDark = route.collectionStateKey?.let(detailSchemes::get) ?: dark
     val immersive = expanded || route.collection != null
-    SideEffect {
+    LaunchedEffect(activity, view, displayedDark, expanded, immersive, dark) {
         activity?.window?.let { window ->
             val bars = androidx.core.view.WindowCompat.getInsetsController(window, view)
             bars.isAppearanceLightStatusBars = !displayedDark && !expanded
@@ -133,31 +134,42 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             consumeSearch()
         }
     }
-    LaunchedEffect(tab, page, provider, model.account?.id) {
+    LaunchedEffect(tab, page, route.exploreCategory, provider, model.account?.id, model.subscriptionSessionVersion) {
         if (tab == PhoneTab.Home || model.account == null || provider != MusicProvider.Netease) model.loadPersonalHome()
-        if (tab == PhoneTab.Home || tab == PhoneTab.Explore || page == PhonePage.Charts) model.loadCharts(provider)
-        if (provider == MusicProvider.Netease && tab != PhoneTab.Library) {
-            model.loadDiscovery(when (page) {
-                PhonePage.Daily -> "每日推荐"
-                PhonePage.Radio -> "私人 FM"
-                else -> "歌单推荐"
-            })
+        if (tab == PhoneTab.Home || page == PhonePage.Charts || (tab == PhoneTab.Explore && provider != MusicProvider.Netease)) {
+            model.loadCharts(provider)
+        }
+        if (provider == MusicProvider.Netease) {
+            val feed = when {
+                page == PhonePage.Daily -> DiscoveryFeed.Daily
+                page == PhonePage.Radio -> DiscoveryFeed.Radio
+                page == PhonePage.Playlists || route.exploreCategory == "推荐歌单" ||
+                    (page == null && tab != PhoneTab.Library) -> DiscoveryFeed.Playlists
+                else -> null
+            }
+            if (feed != null) model.loadDiscovery(feed)
         }
     }
     val exploreRoot = tab == PhoneTab.Explore && route.page == null && route.collection == null
     val keywordQuery = query.trim()
-    var searchKeywords by remember(exploreRoot, keywordQuery, provider) {
+    var searchKeywords by remember(keywordQuery, provider) {
         mutableStateOf<Result<List<SearchKeyword>>?>(null)
     }
+    var keywordsLoadedAt by remember(keywordQuery, provider) { mutableLongStateOf(0L) }
     LaunchedEffect(exploreRoot, keywordQuery, provider) {
         if (!exploreRoot) return@LaunchedEffect
+        if (searchKeywords?.isSuccess == true && android.os.SystemClock.elapsedRealtime() - keywordsLoadedAt < 60_000L) {
+            return@LaunchedEffect
+        }
         if (keywordQuery.isNotBlank()) delay(240)
         searchKeywords = try {
-            Result.success(withContext(Dispatchers.IO) { SearchKeywords.load(provider, keywordQuery) })
+            val words = withContext(Dispatchers.IO) { SearchKeywords.load(provider, keywordQuery) }
+            keywordsLoadedAt = android.os.SystemClock.elapsedRealtime()
+            Result.success(words)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Result.failure(error)
+            searchKeywords?.takeIf { it.isSuccess } ?: Result.failure(error)
         }
     }
     LaunchedEffect(exploreRoot, query, searchTab, provider) {
@@ -221,7 +233,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             },
         ) { padding ->
             val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
-            val dockBackdrop = if (dockHaze.blurEnabled) Modifier.hazeSource(dockHaze) else Modifier
+            val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled) Modifier.hazeSource(dockHaze) else Modifier
             Row(Modifier.fillMaxSize().then(dockBackdrop)) {
                 if (sidebar) {
                     TabletNavigation(tab, provider, selectTab, selectProvider,
@@ -229,10 +241,20 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                         bottom = padding.calculateBottomPadding())
                     VerticalDivider()
                 }
-                Box(Modifier.weight(1f).fillMaxHeight()) {
+                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight()) { mountedTab ->
+                    val destination = navigation.destination(mountedTab)
+                    val selected = mountedTab == tab
+                    val routeTransition = updateTransition(destination, label = "Page navigation")
+                    if (selected) {
+                        val outgoing = routeTransition.currentState
+                        val keepCollections = remember(navigation.destinations, outgoing) {
+                            navigation.destinations.values.flatMap { it.collections }.toSet() + outgoing.collections
+                        }
+                        LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
+                    }
                     routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
-                        if (initialState.tab != targetState.tab) {
-                            fadeIn(snap()) togetherWith fadeOut(snap())
+                        if (!selected) {
+                            EnterTransition.None togetherWith ExitTransition.None
                         } else if (targetState.depth > initialState.depth) {
                             slideInHorizontally(tween(285)) { it * direction } togetherWith
                                 slideOutHorizontally(tween(285)) { -it * direction / 4 }
@@ -243,7 +265,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                     }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
                         val bottom = padding.calculateBottomPadding()
                         val entry = destination.collection
-                        val semanticVisibility = if (destination != route) Modifier.clearAndSetSemantics {} else Modifier
+                        val current = selected && destination == route
+                        val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
                         if (entry != null) {
                             val section = destination.visibleArtistSection
                             val origin = when {
@@ -255,7 +278,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                             val stateKey = requireNotNull(destination.collectionStateKey)
                             pageStates.SaveableStateProvider(stateKey) {
                                 CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
-                                    onColorScheme = { detailScheme = stateKey to it }, current = destination == route,
+                                    onColorScheme = { detailSchemes[stateKey] = it }, current = current,
                                     onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
                                     openRelated = { related ->
                                         focus.clearFocus()
@@ -308,6 +331,30 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             accountProvider = null
             if (account == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(account)
         }
+    }
+}
+
+@Composable
+private fun RetainedPhoneTabs(selected: PhoneTab, modifier: Modifier, content: @Composable (PhoneTab) -> Unit) {
+    val visited = remember { mutableSetOf<PhoneTab>() }
+    val tabs = remember(selected) { (visited + selected).toList() }
+    SideEffect { visited.add(selected) }
+    val selectedIndex = tabs.indexOf(selected)
+    Layout(
+        modifier = modifier,
+        content = {
+            tabs.forEach { tab ->
+                key(tab) {
+                    CompositionLocalProvider(LocalPhoneTabVisible provides (tab == selected)) {
+                        Box(Modifier.fillMaxSize()) { content(tab) }
+                    }
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        // Keep scroll state and loaded artwork alive without laying out the hidden tabs.
+        val page = measurables[selectedIndex].measure(constraints)
+        layout(page.width, page.height) { page.placeRelative(0, 0) }
     }
 }
 
@@ -524,9 +571,10 @@ internal fun TrackRow(
     removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false,
 ) {
     val selected = model.current?.id == track.id
+    val tabVisible = LocalPhoneTabVisible.current
     var actions by remember { mutableStateOf(false) }
     var choosePlaylist by remember { mutableStateOf(false) }
-    if (choosePlaylist) {
+    if (tabVisible && choosePlaylist) {
         val available = model.cloudPlaylists.filter { it.owned && !it.likedList }
         AlertDialog(
             onDismissRequest = { choosePlaylist = false },
@@ -566,7 +614,7 @@ internal fun TrackRow(
             if (!libraryStyle) IconButton(onClick = { actions = true }, modifier = Modifier.size(36.dp)) {
                 Icon(PlayerIcons.More, "歌曲操作", Modifier.size(20.dp))
             }
-            DropdownMenu(expanded = actions, onDismissRequest = { actions = false }) {
+            DropdownMenu(expanded = tabVisible && actions, onDismissRequest = { actions = false }) {
                 val favorite = model.favorites.any { it.id == track.id }
                 DropdownMenuItem(text = { Text(if (favorite) "取消收藏" else "收藏歌曲") }, onClick = {
                     actions = false

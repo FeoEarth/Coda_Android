@@ -223,7 +223,9 @@ internal fun CatalogTrackDivider() {
 
 @Composable
 internal fun PlayingIndicator(playing: Boolean, modifier: Modifier = Modifier) {
-    val motion = if (playing && ValueAnimator.areAnimatorsEnabled()) rememberInfiniteTransition(label = "Playing indicator") else null
+    val motion = if (playing && LocalPhoneTabVisible.current && ValueAnimator.areAnimatorsEnabled()) {
+        rememberInfiniteTransition(label = "Playing indicator")
+    } else null
     val tint = MaterialTheme.colorScheme.primary
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
         repeat(4) { index ->

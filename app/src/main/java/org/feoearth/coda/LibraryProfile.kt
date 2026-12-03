@@ -43,6 +43,7 @@ internal fun LibraryProfile(
 ) {
     val provider = model.selectedProvider
     val netease = provider == MusicProvider.Netease
+    val tabVisible = LocalPhoneTabVisible.current
     val nickname = model.profileNickname(provider)
     val playlists = model.profilePlaylists()
     val classified = provider.separatesSavedPlaylists
@@ -60,15 +61,15 @@ internal fun LibraryProfile(
         netease -> "${count(stats?.follows)} 关注 · ${count(stats?.followers)} 粉丝 · ${count(stats?.playlists)} 歌单"
         else -> "${number.format(playlists.size)} 个歌单"
     }
-    LaunchedEffect(provider, model.subscriptionSessionVersion) {
-        if (netease) {
+    LaunchedEffect(tabVisible, provider, model.subscriptionSessionVersion) {
+        if (tabVisible && netease) {
             model.loadListeningStatistics()
             model.loadSubscriptions(CatalogKind.Albums)
             model.loadSubscriptions(CatalogKind.Artists)
         }
     }
     var creating by rememberSaveable { mutableStateOf(false) }
-    if (creating && netease && nickname != null) CreateCloudPlaylistDialog(model) { creating = false }
+    if (tabVisible && creating && netease && nickname != null) CreateCloudPlaylistDialog(model) { creating = false }
     val scroll = rememberLazyListState()
     val compactTitle by remember { derivedStateOf { scroll.firstVisibleItemIndex > 0 } }
     Column(Modifier.fillMaxSize()) {
@@ -161,7 +162,7 @@ private fun ProfileActions(
         }
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作") { menu = true }
-            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+            DropdownMenu(LocalPhoneTabVisible.current && menu, onDismissRequest = { menu = false }) {
                 if (netease) DropdownMenuItem(
                     text = { Text(PhonePage.ListeningRank.title) },
                     leadingIcon = { Icon(PlayerIcons.PlayRanking, null) },

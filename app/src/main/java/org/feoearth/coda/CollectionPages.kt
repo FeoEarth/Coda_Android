@@ -68,8 +68,8 @@ internal fun CollectionScreen(
     val subscriptionKind = entry.kind.takeIf {
         entry.provider == MusicProvider.Netease && (it == CatalogKind.Albums || it == CatalogKind.Artists)
     }
-    LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
-        if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
+    LaunchedEffect(current, subscriptionKind, model.subscriptionSessionVersion) {
+        if (current && subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
     }
     val artwork = content.details.artwork ?: entry.artwork
     val appearance = rememberDetailAppearance(if (wide) null else artwork, dark)
@@ -229,7 +229,8 @@ private fun CollectionActions(
     var menu by remember { mutableStateOf(false) }
     var batchDownload by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    if (batchDownload) {
+    val tabVisible = LocalPhoneTabVisible.current
+    if (tabVisible && batchDownload) {
         val download = tracks.filter(model::canDownload)
             .filterNot { track -> model.downloaded.any { it.id == track.id } }
         AlertDialog(
@@ -243,7 +244,7 @@ private fun CollectionActions(
             dismissButton = { TextButton(onClick = { batchDownload = false }) { Text("取消") } },
         )
     }
-    if (confirmDelete) AlertDialog(
+    if (tabVisible && confirmDelete) AlertDialog(
         onDismissRequest = { confirmDelete = false },
         title = { Text("删除网易云歌单？") },
         text = { Text(entry.title) },
@@ -274,7 +275,7 @@ private fun CollectionActions(
         }
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable) { menu = true }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenu(expanded = tabVisible && menu, onDismissRequest = { menu = false }) {
                 if (downloadable) DropdownMenuItem(text = { Text("下载全部") }, onClick = {
                     menu = false
                     batchDownload = true
@@ -360,7 +361,9 @@ private fun LazyListScope.artistSections(
                                 state.loading || state.error -> FeedStatus(state.loading, state.error, "") {
                                     model.loadArtistAlbums(artist, more = true)
                                 }
-                                else -> LaunchedEffect(state.next) { model.loadArtistAlbums(artist, more = true) }
+                                else -> if (LocalPhoneTabVisible.current) LaunchedEffect(state.next) {
+                                    model.loadArtistAlbums(artist, more = true)
+                                }
                             }
                         }
                     }

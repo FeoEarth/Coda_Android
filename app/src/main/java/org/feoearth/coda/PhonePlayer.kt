@@ -15,8 +15,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -60,7 +58,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -116,68 +113,91 @@ internal fun PhoneDock(
                     DockControl(PlayerIcons.Next, "下一首", track != null, model::next)
                 }
             }
-            if (showTabs) DockSurface(haze) {
-                val changeTab by rememberUpdatedState(onTab)
-                val activeTab by rememberUpdatedState(selected)
-                val direction = LocalLayoutDirection.current
-                var dragFraction by remember { mutableStateOf<Float?>(null) }
-                BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp).pointerInput(direction) {
-                    fun trackDrag(x: Float) {
-                        val start = if (direction == LayoutDirection.Ltr) x else size.width - x
-                        dragFraction = (start / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    }
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
-                            ?: return@awaitEachGesture
-                        trackDrag(drag.position.x)
-                        try {
-                            if (horizontalDrag(drag.id) { change ->
-                                    change.consume()
-                                    trackDrag(change.position.x)
-                                }) {
-                                val up = currentEvent.changes.firstOrNull { it.id == drag.id }
-                                if (up != null) trackDrag(up.position.x)
-                                // Lay out the destination only after releasing the glass capsule.
-                                dragFraction?.let { PhoneTab.entries[tabIndex(it)] }
-                                    ?.takeIf { it != activeTab }?.let(changeTab)
-                            }
-                        } finally {
-                            dragFraction = null
-                        }
-                    }
-                }) {
-                    val cell = maxWidth / PhoneTab.entries.size
-                    val dragged = dragFraction?.let { maxWidth * it - cell / 2 }
-                    val target = dragged?.coerceIn(0.dp, maxWidth - cell) ?: cell * selected.ordinal
-                    val offset by animateDpAsState(target, if (dragged != null) snap() else spring(.82f, 322f), label = "Tab position")
-                    Spacer(Modifier.matchParentSize().wrapContentSize(Alignment.CenterStart).offset { IntOffset(offset.roundToPx(), 0) }
-                        .width(cell).fillMaxHeight().padding(horizontal = 4.dp)
-                        .background(colors.onSurface.copy(alpha = if (colors.background.luminance() < .5f) .10f else .075f), CircleShape))
-                    Row(Modifier.fillMaxWidth().selectableGroup()) {
-                        PhoneTab.entries.forEach { tab ->
-                            val active = selected == tab
-                            val highlighted = dragFraction?.let { tabIndex(it) == tab.ordinal } ?: active
-                            val tint by animateColorAsState(if (highlighted) colors.primary else colors.onSurface, tween(150), label = "Tab icon")
-                            val labelTint by animateColorAsState(if (highlighted) colors.onPrimaryContainer else colors.onSurface,
-                                tween(150), label = "Tab text")
-                            Column(Modifier.weight(1f).heightIn(min = 46.dp).clip(CircleShape)
-                                .selectable(active, role = Role.Tab) { onTab(tab) }, horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center) {
-                                Icon(tab.icon, null, Modifier.size(22.dp), tint = tint)
-                                Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp,
-                                    color = labelTint, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
+            if (showTabs) DockSurface(haze) { DockTabs(selected, onTab) }
+        }
+    }
+}
+
+@Composable
+private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val changeTab by rememberUpdatedState(onTab)
+    val activeTab by rememberUpdatedState(selected)
+    val direction = LocalLayoutDirection.current
+    val sign = if (direction == LayoutDirection.Ltr) 1f else -1f
+    val position = remember { Animatable(selected.ordinal.toFloat(), visibilityThreshold = .001f) }
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    var releaseFraction by remember { mutableStateOf<Float?>(null) }
+    var gestureEnd by remember { mutableIntStateOf(0) }
+    val dragging by remember { derivedStateOf { dragFraction != null } }
+    val highlighted by remember { derivedStateOf { dragFraction?.let(::tabAt) ?: activeTab } }
+
+    LaunchedEffect(selected, dragging, gestureEnd) {
+        if (!dragging) {
+            releaseFraction?.let { position.snapTo(capsulePosition(it)) }
+            releaseFraction = null
+            position.animateTo(selected.ordinal.toFloat(), spring(.82f, 322f))
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp).pointerInput(direction) {
+        fun trackDrag(x: Float) {
+            val start = if (direction == LayoutDirection.Ltr) x else size.width - x
+            dragFraction = (start / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                ?: return@awaitEachGesture
+            trackDrag(drag.position.x)
+            try {
+                if (horizontalDrag(drag.id) { change ->
+                        change.consume()
+                        trackDrag(change.position.x)
+                    }) {
+                    val up = currentEvent.changes.firstOrNull { it.id == drag.id }
+                    if (up != null) trackDrag(up.position.x)
+                    dragFraction?.let(::tabAt)?.takeIf { it != activeTab }?.let(changeTab)
                 }
+            } finally {
+                releaseFraction = dragFraction
+                dragFraction = null
+                gestureEnd++
+            }
+        }
+    }) {
+        val cell = maxWidth / PhoneTab.entries.size
+        Spacer(Modifier.matchParentSize().wrapContentSize(Alignment.CenterStart).width(cell).fillMaxHeight()
+            .graphicsLayer {
+                val slide = (dragFraction ?: releaseFraction)?.let(::capsulePosition) ?: position.value
+                translationX = cell.toPx() * slide * sign
+            }.padding(horizontal = 4.dp)
+            .background(colors.onSurface.copy(alpha = if (colors.background.luminance() < .5f) .10f else .075f), CircleShape))
+        Row(Modifier.fillMaxWidth().selectableGroup()) {
+            PhoneTab.entries.forEach { tab ->
+                DockTab(tab, selected == tab, highlighted == tab, Modifier.weight(1f)) { changeTab(tab) }
             }
         }
     }
 }
 
-private fun tabIndex(fraction: Float): Int =
-    (fraction * PhoneTab.entries.size).toInt().coerceIn(PhoneTab.entries.indices)
+@Composable
+private fun DockTab(tab: PhoneTab, selected: Boolean, highlighted: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val tint by animateColorAsState(if (highlighted) colors.primary else colors.onSurface, tween(150), label = "Tab icon")
+    val labelTint by animateColorAsState(if (highlighted) colors.onPrimaryContainer else colors.onSurface, tween(150), label = "Tab text")
+    Column(modifier.heightIn(min = 46.dp).clip(CircleShape).selectable(selected, role = Role.Tab, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(tab.icon, null, Modifier.size(22.dp), tint = tint)
+        Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp, color = labelTint, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+private fun tabAt(fraction: Float): PhoneTab =
+    PhoneTab.entries[(fraction * PhoneTab.entries.size).toInt().coerceIn(PhoneTab.entries.indices)]
+
+private fun capsulePosition(fraction: Float): Float =
+    (fraction * PhoneTab.entries.size - .5f).coerceIn(0f, PhoneTab.entries.lastIndex.toFloat())
 
 @OptIn(ExperimentalHazeApi::class)
 @Composable
@@ -195,8 +215,9 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
     val material = if (haze.blurEnabled) {
         Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
     } else Modifier.background(tint.copy(alpha = .90f))
-    Box(modifier.fillMaxWidth().shadow(5.dp, CircleShape).clip(CircleShape)
-        .then(material).border(1.dp, rim, CircleShape)) {
+    Box(modifier.fillMaxWidth().shadow(5.dp, CircleShape).clip(CircleShape).border(1.dp, rim, CircleShape)) {
+        // Keep label and indicator redraws out of the live backdrop effect.
+        Spacer(Modifier.matchParentSize().graphicsLayer().then(material))
         CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
     }
 }

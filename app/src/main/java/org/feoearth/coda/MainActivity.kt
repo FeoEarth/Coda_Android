@@ -80,6 +80,8 @@ data class DiscoveryState(
     val loading: Boolean = false, val error: String? = null,
 )
 
+internal enum class DiscoveryFeed { Playlists, Daily, Radio }
+
 internal data class CollectionState(
     val details: CollectionDetails = CollectionDetails(), val loading: Boolean = false, val error: String? = null,
 ) {
@@ -148,7 +150,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var commentCursor: String? = null
     private var lyricJob: Job? = null
     private var chartJob: Job? = null
-    private var discoveryJob: Job? = null
+    private val discoveryJobs = mutableMapOf<DiscoveryFeed, Job>()
+    private val discoveryFeeds = mutableStateMapOf<DiscoveryFeed, DiscoveryState>()
     private var libraryUpdateJob: Job? = null
     private val subscriptionJobs = mutableMapOf<CatalogKind, Job>()
     private val subscriptions = mutableStateMapOf<CatalogKind, DiscoveryState>()
@@ -169,7 +172,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var chartProvider: MusicProvider? = null
     private var previewJob: Job? = null
     private var previewEntry: CatalogEntry? = null
-    private var discoveryKey: Pair<String, Long?>? = null
     private var personalHomeJob: Job? = null
     private var personalHomeKey: Pair<Long, java.time.LocalDate>? = null
     private var retryPersonalHome = false
@@ -206,8 +208,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var chartError by mutableStateOf(false)
         private set
     var loadingCharts by mutableStateOf(false)
-        private set
-    var discovery by mutableStateOf<DiscoveryState>(DiscoveryState())
         private set
     var chartPreview by mutableStateOf(DiscoveryState())
         private set
@@ -816,25 +816,30 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun loadDiscovery(mode: String, force: Boolean = false) {
-        val key = mode to account?.id
-        if (!force && discoveryKey == key && discovery.error == null) return
-        discoveryKey = key
-        discoveryJob?.cancel()
-        discovery = DiscoveryState(loading = true)
-        discoveryJob = viewModelScope.launch {
+    internal fun discoveryContent(feed: DiscoveryFeed): DiscoveryState =
+        discoveryFeeds[feed] ?: DiscoveryState(loading = true)
+
+    internal fun loadDiscovery(feed: DiscoveryFeed, force: Boolean = false) {
+        val cached = discoveryFeeds[feed]
+        if (cached?.loading == true || (!force && cached != null && cached.error == null)) return
+        val cookies = subscriptionSession?.second.orEmpty()
+        discoveryFeeds[feed] = DiscoveryState(loading = true)
+        discoveryJobs[feed] = viewModelScope.launch {
             try {
-                discovery = withContext(Dispatchers.IO) {
-                    when (mode) {
-                        "每日推荐" -> DiscoveryState(tracks = Netease.dailySongs())
-                        "私人 FM" -> DiscoveryState(tracks = Netease.personalRadio())
-                        else -> DiscoveryState(entries = Netease.recommended())
+                val result = withContext(Dispatchers.IO) {
+                    when (feed) {
+                        DiscoveryFeed.Daily -> DiscoveryState(tracks = Netease.dailySongs(cookies))
+                        DiscoveryFeed.Radio -> DiscoveryState(tracks = Netease.personalRadio(cookies))
+                        DiscoveryFeed.Playlists -> DiscoveryState(entries = Netease.recommended(cookies))
                     }
                 }
+                if (isActive) discoveryFeeds[feed] = result
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                discovery = DiscoveryState(error = error.localizedMessage ?: "推荐加载失败")
+                if (isActive) discoveryFeeds[feed] = DiscoveryState(error = error.localizedMessage ?: "推荐加载失败")
+            } finally {
+                if (isActive) discoveryJobs.remove(feed)
             }
         }
     }
@@ -863,6 +868,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         subscriptions[kind] ?: DiscoveryState(loading = account != null)
 
     private fun resetSubscriptions(session: Pair<Long, Map<String, String>>?) {
+        discoveryJobs.values.forEach(Job::cancel)
+        discoveryJobs.clear()
+        discoveryFeeds.clear()
         subscriptionJobs.values.forEach { it.cancel() }
         subscriptionJobs.clear()
         subscriptions.clear()

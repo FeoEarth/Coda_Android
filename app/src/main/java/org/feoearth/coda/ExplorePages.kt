@@ -196,8 +196,9 @@ private fun ExploreShelf(
     model: CodaModel, category: String, inset: Dp, openCategory: () -> Unit, open: (CatalogEntry) -> Unit,
 ) {
     val state = exploreCategoryState(model, category)
-    LaunchedEffect(category) {
-        if (category != "推荐歌单") model.loadExplorePlaylists(category)
+    val tabVisible = LocalPhoneTabVisible.current
+    LaunchedEffect(category, tabVisible) {
+        if (tabVisible && category != "推荐歌单") model.loadExplorePlaylists(category)
     }
     val more = { loadExploreCategory(model, category) }
     Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -237,8 +238,9 @@ internal fun ExploreCategoryPage(
     model: CodaModel, category: String, bottom: Dp, wide: Boolean, back: () -> Unit, open: (CatalogEntry) -> Unit,
 ) {
     val state = exploreCategoryState(model, category)
-    LaunchedEffect(category) {
-        if (category != "推荐歌单") model.loadExplorePlaylists(category)
+    val tabVisible = LocalPhoneTabVisible.current
+    LaunchedEffect(category, tabVisible) {
+        if (tabVisible && category != "推荐歌单") model.loadExplorePlaylists(category)
     }
     Column(Modifier.fillMaxSize()) {
         CatalogBackBar("探索", category, back)
@@ -253,11 +255,12 @@ internal fun ExploreCategoryPage(
 }
 
 private fun exploreCategoryState(model: CodaModel, category: String): CatalogPageState = if (category == "推荐歌单") {
-    CatalogPageState(model.discovery.entries, loading = model.discovery.loading, error = model.discovery.error != null)
+    val discovery = model.discoveryContent(DiscoveryFeed.Playlists)
+    CatalogPageState(discovery.entries, loading = discovery.loading, error = discovery.error != null)
 } else model.explorePlaylistContent(category)
 
 private fun loadExploreCategory(model: CodaModel, category: String) {
-    if (category == "推荐歌单") model.loadDiscovery("歌单推荐", true)
+    if (category == "推荐歌单") model.loadDiscovery(DiscoveryFeed.Playlists, force = true)
     else model.loadExplorePlaylists(category, more = true)
 }
 
@@ -266,7 +269,7 @@ private fun ExplorePageFooter(state: CatalogPageState, load: () -> Unit) {
     if (state.loading || state.error || state.entries.isEmpty()) {
         FeedStatus(state.loading, state.error, if (state.entries.isEmpty()) "暂无歌单" else "", load)
     } else if (state.next != null) {
-        LaunchedEffect(state.next) { load() }
+        if (LocalPhoneTabVisible.current) LaunchedEffect(state.next) { load() }
         Spacer(Modifier.height(1.dp))
     }
 }

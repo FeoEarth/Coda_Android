@@ -56,7 +56,9 @@ internal data class PhoneNavigation(
     val tab: PhoneTab = PhoneTab.Home,
     val destinations: Map<PhoneTab, PhoneDestination> = emptyMap(),
 ) : Serializable {
-    val current: PhoneDestination get() = destinations[tab] ?: PhoneDestination(tab)
+    val current: PhoneDestination get() = destination(tab)
+
+    fun destination(tab: PhoneTab): PhoneDestination = destinations[tab] ?: PhoneDestination(tab)
 
     fun select(target: PhoneTab): PhoneNavigation =
         if (target == tab) replace(PhoneDestination(tab)) else copy(tab = target)

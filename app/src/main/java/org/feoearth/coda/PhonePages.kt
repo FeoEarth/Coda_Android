@@ -76,6 +76,7 @@ internal fun PhonePages(
     val tab = destination.tab
     val page = destination.page
     val provider = model.selectedProvider
+    val tabVisible = LocalPhoneTabVisible.current
     val listeningSignedIn = model.profileNickname(provider) != null
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
     val listeningPeriod = when (page) {
@@ -83,21 +84,25 @@ internal fun PhonePages(
         PhonePage.ListeningRank -> rankPeriod
         else -> null
     }
-    LaunchedEffect(provider, listeningPeriod, listeningSignedIn, model.subscriptionSessionVersion) {
-        if (listeningPeriod != null && listeningSignedIn) model.loadListening(listeningPeriod)
+    LaunchedEffect(tabVisible, provider, listeningPeriod, listeningSignedIn, model.subscriptionSessionVersion) {
+        if (tabVisible && listeningPeriod != null && listeningSignedIn) model.loadListening(listeningPeriod)
     }
     val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease }
-    LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
-        if (subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
+    LaunchedEffect(tabVisible, subscriptionKind, model.subscriptionSessionVersion) {
+        if (tabVisible && subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
-    val upload = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::uploadMusicCloud)
+    val picker = if (page == PhonePage.Files) {
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::importAudio)
+    } else null
+    val upload = if (page == PhonePage.Cloud && provider == MusicProvider.Netease) {
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::uploadMusicCloud)
+    } else null
     val context = LocalContext.current
     var pendingDeletion by remember(model.subscriptionSessionVersion, page) { mutableStateOf<CloudSong?>(null) }
-    LaunchedEffect(page, model.subscriptionSessionVersion) {
-        if (page == PhonePage.Cloud && provider == MusicProvider.Netease) model.loadMusicCloud()
+    LaunchedEffect(tabVisible, page, provider, model.subscriptionSessionVersion) {
+        if (tabVisible && page == PhonePage.Cloud && provider == MusicProvider.Netease) model.loadMusicCloud()
     }
-    if (page == PhonePage.Cloud) pendingDeletion?.let { song ->
+    if (tabVisible && page == PhonePage.Cloud) pendingDeletion?.let { song ->
         AlertDialog(
             onDismissRequest = { pendingDeletion = null },
             title = { Text("从云盘删除歌曲？") },
@@ -115,8 +120,8 @@ internal fun PhonePages(
         model.charts.firstOrNull { it.title.contains("热歌") || it.title.contains("TOP500", ignoreCase = true) }
             ?: model.charts.firstOrNull()
     }
-    LaunchedEffect(tab, page, trending) {
-        if (tab == PhoneTab.Home && page == null && trending != null) model.loadChartPreview(trending)
+    LaunchedEffect(tabVisible, tab, page, trending) {
+        if (tabVisible && tab == PhoneTab.Home && page == null && trending != null) model.loadChartPreview(trending)
     }
     val stateKey = "${tab.name}/${page?.name.orEmpty()}/${provider.name}"
     val exploreCategory = destination.exploreCategory
@@ -165,13 +170,13 @@ internal fun PhonePages(
                                     enabled = !model.listeningContent(listeningPeriod).loading) {
                                     Icon(Icons.Default.Refresh, "刷新播放记录")
                                 }
-                            page == PhonePage.Cloud && model.account != null -> Row {
+                            upload != null && model.account != null -> Row {
                                 IconButton(onClick = { model.loadMusicCloud(refresh = true) },
                                     enabled = !model.musicCloud.loading) { Icon(Icons.Default.Refresh, "刷新云盘") }
                                 IconButton(onClick = { upload.launch(arrayOf("audio/*")) },
                                     enabled = !model.cloudLibraryUpdating) { Icon(Icons.Default.Add, "上传到云盘") }
                             }
-                            page == PhonePage.Files -> IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) {
+                            picker != null -> IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) {
                                 Icon(Icons.Default.Add, "导入音频")
                             }
                             page == PhonePage.History && model.history.isNotEmpty() ->
@@ -259,14 +264,21 @@ internal fun PhonePages(
                     page == PhonePage.Charts -> catalogRows(model.charts, onCollection) {
                         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                     }
-                    page == PhonePage.Playlists -> catalogRows(model.discovery.entries, onCollection) {
-                        FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
+                    page == PhonePage.Playlists -> {
+                        val discovery = model.discoveryContent(DiscoveryFeed.Playlists)
+                        catalogRows(discovery.entries, onCollection) {
+                            FeedStatus(discovery.loading, discovery.error != null, "暂无推荐歌单") {
+                                model.loadDiscovery(DiscoveryFeed.Playlists, force = true)
+                            }
+                        }
                     }
                     page == PhonePage.Daily || page == PhonePage.Radio -> {
-                        val tracks = model.discovery.tracks
+                        val feed = if (page == PhonePage.Daily) DiscoveryFeed.Daily else DiscoveryFeed.Radio
+                        val discovery = model.discoveryContent(feed)
+                        val tracks = discovery.tracks
                         if (tracks.isEmpty()) item {
-                            FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无歌曲") {
-                                model.loadDiscovery(if (page == PhonePage.Daily) "每日推荐" else "私人 FM", true)
+                            FeedStatus(discovery.loading, discovery.error != null, "暂无歌曲") {
+                                model.loadDiscovery(feed, force = true)
                             }
                         } else {
                             item { TextButton(onClick = { model.play(tracks, 0) }) { Icon(Icons.Default.PlayArrow, null); Text("播放全部") } }
@@ -281,7 +293,7 @@ internal fun PhonePages(
                         }
                         if (page == PhonePage.Files) model.libraryError?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
                         if (tracks.isEmpty()) item {
-                            if (page == PhonePage.Files) TextButton(onClick = { picker.launch(arrayOf("audio/*")) }) { Text("导入音频") }
+                            if (picker != null) TextButton(onClick = { picker.launch(arrayOf("audio/*")) }) { Text("导入音频") }
                             else MutedText(if (page == PhonePage.History) "暂无播放记录" else "暂无收藏的歌曲")
                         } else trackRows(tracks, model, allowRemoval = page == PhonePage.Files)
                     }
@@ -388,8 +400,11 @@ private fun LazyListScope.homeFeed(model: CodaModel, trending: CatalogEntry?, op
     }
     if (netease) {
         item { SectionTitle("推荐歌单") { open(PhonePage.Playlists) } }
-        catalogRows(model.discovery.entries.take(4), onCollection) {
-            FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
+        val discovery = model.discoveryContent(DiscoveryFeed.Playlists)
+        catalogRows(discovery.entries.take(4), onCollection) {
+            FeedStatus(discovery.loading, discovery.error != null, "暂无推荐歌单") {
+                model.loadDiscovery(DiscoveryFeed.Playlists, force = true)
+            }
         }
     }
     item { SectionTitle("排行榜") { open(PhonePage.Charts) } }
@@ -564,7 +579,7 @@ private fun ProviderPicker(provider: MusicProvider, select: (MusicProvider) -> U
             Text(provider.label, fontSize = 14.sp)
             Icon(Icons.Default.ArrowDropDown, "切换音乐平台", Modifier.size(18.dp))
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        DropdownMenu(expanded = LocalPhoneTabVisible.current && menu, onDismissRequest = { menu = false }) {
             MusicProvider.entries.forEach { item ->
                 DropdownMenuItem(text = { Text(item.label) }, trailingIcon = { if (item == provider) Icon(Icons.Default.Check, "已选择") },
                     onClick = { menu = false; select(item) })

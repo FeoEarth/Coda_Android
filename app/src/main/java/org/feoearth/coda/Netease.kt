@@ -355,8 +355,8 @@ internal object Netease {
         }
     }
 
-    fun recommended(): List<CatalogEntry> = entries(
-        request("/personalized/playlist", JSONObject().put("limit", 30).put("total", true).put("n", 1000))
+    fun recommended(cookies: Map<String, String> = session): List<CatalogEntry> = entries(
+        request("/personalized/playlist", JSONObject().put("limit", 30).put("total", true).put("n", 1000), cookies)
             .optJSONArray("result"), CatalogKind.Playlists,
     )
 
@@ -394,11 +394,12 @@ internal object Netease {
                     cover, CatalogKind.Playlists)
             }.distinctBy { it.id }
 
-    fun dailySongs(): List<Track> = tracks(
-        request("/v3/discovery/recommend/songs", JSONObject()).optJSONObject("data")?.optJSONArray("dailySongs"),
+    fun dailySongs(cookies: Map<String, String> = session): List<Track> = tracks(
+        request("/v3/discovery/recommend/songs", JSONObject(), cookies).optJSONObject("data")?.optJSONArray("dailySongs"),
     )
 
-    fun personalRadio(): List<Track> = tracks(request("/v1/radio/get", JSONObject()).optJSONArray("data"))
+    fun personalRadio(cookies: Map<String, String> = session): List<Track> =
+        tracks(request("/v1/radio/get", JSONObject(), cookies).optJSONArray("data"))
 
     private fun authCookies(headers: Map<String?, List<String>>): Map<String, String> =
         headers.entries.filter { it.key.equals("Set-Cookie", ignoreCase = true) }
