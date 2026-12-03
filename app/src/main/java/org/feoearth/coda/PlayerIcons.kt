@@ -19,6 +19,7 @@ internal object PlayerIcons {
     val Note = glyph("Note", "M9,5 L21,2.5 V16.8 C21,20.5 14,21.6 14,18 C14,15.6 17,14.5 19,15 V7 L11,8.8 V19 C11,22.7 4,23.5 4,20 C4,17.6 7,16.5 9,17 Z")
     val Lyrics = glyph("Lyrics", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H12 L7,22 V18 H4 Q2,18 2,16 V5 Q2,3 4,3 Z M5,5 V15.8 H9 V18 L11.4,15.8 H19.8 V5 Z M7,8 H11 L9,12 H7.4 L8.3,10 H7 Z M13,8 H17 L15,12 H13.4 L14.3,10 H13 Z")
     val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
+    val PlaylistAdd = outlined("Add to playlist", "M4 6h15 M4 11h10 M4 16h7 M18 12v8 M14 16h8")
     val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")
     val Cloud = glyph("Cloud", "M6.7,19 C3.6,19 1.4,17 1.4,14.1 C1.4,11.4 3.3,9.4 5.8,9.1 C6.4,6.1 8.7,4.1 11.8,4.1 C15.4,4.1 17.9,6.8 18.2,9.8 C21,10 22.6,11.9 22.6,14.5 C22.6,17.1 20.5,19 17.7,19 Z")
     val Clock = glyph("Clock",

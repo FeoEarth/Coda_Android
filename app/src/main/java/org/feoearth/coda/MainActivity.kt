@@ -291,6 +291,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var lyricOffset by mutableStateOf(0L)
         private set
+    var showPlayerLyrics by mutableStateOf(library.preferences.getBoolean("player-lyrics-visible", true))
+        private set
     var showTranslation by mutableStateOf(library.preferences.getBoolean("lyrics-translation", true))
         private set
     var showRomanization by mutableStateOf(library.preferences.getBoolean("lyrics-romanization", true))
@@ -1377,6 +1379,12 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         val editor = library.preferences.edit()
         if (lyricOffset == 0L) editor.remove("lyric-offset:$id") else editor.putLong("lyric-offset:$id", lyricOffset)
         editor.apply()
+    }
+
+    fun changePlayerLyrics(value: Boolean) {
+        if (showPlayerLyrics == value) return
+        showPlayerLyrics = value
+        library.preferences.edit().putBoolean("player-lyrics-visible", value).apply()
     }
 
     fun changeLyricTranslation(value: Boolean) {

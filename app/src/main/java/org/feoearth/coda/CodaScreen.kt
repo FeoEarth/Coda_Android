@@ -1,5 +1,6 @@
 package org.feoearth.coda
 
+import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
@@ -16,12 +17,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -55,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
@@ -65,6 +71,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
@@ -319,7 +326,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 }
             }
         }
-        PlayerPresentation(model, expanded, if (keyboardVisible) null else playerSource) { expanded = false }
+        PlayerPresentation(model, expanded, if (keyboardVisible) null else playerSource,
+            onNeteaseLogin = { accountProvider = MusicProvider.Netease }) { expanded = false }
         if (showSettings) AppSettings(
             model, sidebar, selectProvider, manageAccount = { accountProvider = it },
             openDownloads = {
@@ -733,75 +741,71 @@ internal fun coverUrl(url: String, pixels: Int): String {
 }
 
 @Composable
-internal fun LyricsPanel(model: CodaModel, track: Track?) {
-    val timing = model.position + model.lyricOffset
-    val active = Lyrics.activeIndex(model.lyrics, timing)
-    var offsetMenu by remember(track?.id) { mutableStateOf(false) }
-    var sourceMenu by remember(track?.id) { mutableStateOf(false) }
-    if (track != null) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Box {
-                TextButton(onClick = { sourceMenu = true }) { Text(model.lyricSource.label) }
-                DropdownMenu(expanded = sourceMenu, onDismissRequest = { sourceMenu = false }) {
-                    LyricSource.entries.filter { it != LyricSource.Qishui || track.id.startsWith("qishui:") }.forEach { source ->
-                        DropdownMenuItem(text = { Text(source.label) }, onClick = {
-                            sourceMenu = false
-                            model.changeLyricSource(track, source)
-                        })
-                    }
-                }
-            }
-            TextButton(onClick = { offsetMenu = true }) { Text("调整歌词时间") }
-        }
-    }
-    if (offsetMenu) AlertDialog(
-        onDismissRequest = { offsetMenu = false },
-        title = { Text("调整歌词时间") },
-        text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                Text(String.format(Locale.ROOT, "%+.1f 秒", model.lyricOffset / 1000.0))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset - 100) }) { Text("延后") }
-                    OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset + 100) }) { Text("提前") }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { offsetMenu = false }) { Text("完成") } },
-        dismissButton = { TextButton(onClick = { model.changeLyricOffset(0) }) { Text("重置") } },
-    )
-    if (model.lyrics.isNotEmpty()) model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-    val state = rememberLazyListState()
-    LaunchedEffect(active, model.lyrics) {
-        if (active >= 0) state.animateScrollToItem((active - 1).coerceAtLeast(0))
-    }
+internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState) {
+    val lines = model.lyrics
     when {
-        model.loadingLyrics -> CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) }
-        model.lyricsError != null && model.lyrics.isEmpty() -> CenterMessage {
+        model.loadingLyrics && lines.isEmpty() -> CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) }
+        model.lyricsError != null && lines.isEmpty() -> CenterMessage {
             Text(model.lyricsError.orEmpty())
             TextButton(onClick = { model.loadLyrics(track, retry = true) }) { Text("重试") }
         }
-        model.lyrics.isEmpty() -> CenterMessage { Text("暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        else -> LazyColumn(state = state, contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp)) {
-            itemsIndexed(model.lyrics) { index, line ->
-                Column(Modifier.fillMaxWidth().clickable { model.seek((line.time - model.lyricOffset).coerceAtLeast(0L)) }.padding(vertical = 9.dp)) {
-                    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-                    val highlighted = Color.White
-                    if (index == active && line.syllables.isNotEmpty()) {
-                        val annotated = buildAnnotatedString {
-                            line.syllables.forEach { unit ->
-                                withStyle(SpanStyle(color = if (unit.time <= timing) highlighted else muted)) {
-                                    append(unit.text)
+        lines.isEmpty() -> CenterMessage { Text("暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        else -> Column(Modifier.fillMaxSize()) {
+            model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            val active by remember(model) { derivedStateOf { Lyrics.activeIndex(model.lyrics, model.position + model.lyricOffset) } }
+            val dragging by state.interactionSource.collectIsDraggedAsState()
+            var following by remember(track?.id) { mutableStateOf(true) }
+            var positioned by remember(track?.id, lines) { mutableStateOf(false) }
+            LaunchedEffect(dragging) {
+                if (dragging) {
+                    following = false
+                } else if (!following) {
+                    snapshotFlow { state.isScrollInProgress }.first { !it }
+                    delay(3_000)
+                    following = true
+                }
+            }
+            LaunchedEffect(active, lines, following) {
+                if (!following) return@LaunchedEffect
+                val target = active.coerceIn(lines.indices)
+                if (!positioned || !ValueAnimator.areAnimatorsEnabled()) {
+                    state.scrollToItem(target)
+                    positioned = true
+                } else if (state.firstVisibleItemIndex != target || state.firstVisibleItemScrollOffset != 0) {
+                    state.animateScrollToItem(target)
+                }
+            }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                LazyColumn(state = state, contentPadding = PaddingValues(top = maxHeight * .36f, bottom = maxHeight * .64f)) {
+                    itemsIndexed(lines, key = { index, line -> "$index/${line.time}" }) { index, line ->
+                        val current = index == active
+                        val muted = Color.White.copy(alpha = .38f)
+                        Column(Modifier.fillMaxWidth().clickable {
+                            following = true
+                            model.seek((line.time - model.lyricOffset).coerceAtLeast(0L))
+                        }.padding(vertical = 9.dp)) {
+                            if (current && line.syllables.isNotEmpty()) {
+                                val timing = model.position + model.lyricOffset
+                                val annotated = buildAnnotatedString {
+                                    line.syllables.forEach { unit ->
+                                        withStyle(SpanStyle(color = if (unit.time <= timing) Color.White else muted)) {
+                                            append(unit.text)
+                                        }
+                                    }
                                 }
+                                Text(annotated, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold)
+                            } else {
+                                Text(line.text, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold,
+                                    color = if (current) Color.White else muted)
+                            }
+                            if (model.showRomanization) line.romanization?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = if (current) Color.White else muted)
+                            }
+                            if (model.showTranslation) line.translation?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = if (current) Color.White else muted)
                             }
                         }
-                        Text(annotated, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold)
-                    } else {
-                        Text(line.text, fontSize = 28.sp, lineHeight = 35.sp,
-                            fontWeight = if (index == active) FontWeight.Bold else FontWeight.Normal,
-                            color = if (index == active) highlighted else muted)
                     }
-                    if (model.showRomanization) line.romanization?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    if (model.showTranslation) line.translation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         }
@@ -809,16 +813,17 @@ internal fun LyricsPanel(model: CodaModel, track: Track?) {
 }
 
 @Composable
-internal fun CommentsPanel(model: CodaModel, track: Track?) {
+internal fun CommentsPanel(model: CodaModel, track: Track?, onNeteaseLogin: () -> Unit) {
     if (track == null || track.localUri != null) {
         CenterMessage { Text("本地歌曲没有平台评论") }
         return
     }
-    var hot by rememberSaveable { mutableStateOf(false) }
+    var hot by rememberSaveable { mutableStateOf(true) }
     var editor by rememberSaveable(track.id) { mutableStateOf("") }
     var replying by remember(track.id) { mutableStateOf<SongComment?>(null) }
     var deleting by remember(track.id) { mutableStateOf<SongComment?>(null) }
-    val editable = track.id.toLongOrNull() != null && model.account != null
+    val netease = track.id.toLongOrNull() != null
+    val editable = netease && model.account != null
     LaunchedEffect(track.id, hot) { model.loadComments(track, hot) }
     val saved = model.commentSaved
     var observed by remember { mutableIntStateOf(saved) }
@@ -841,11 +846,13 @@ internal fun CommentsPanel(model: CodaModel, track: Track?) {
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
         )
     }
-    if (!track.id.startsWith("kugou:")) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(!hot, { hot = false }, label = { Text("最新") })
-        FilterChip(hot, { hot = true }, label = { Text("热门") })
-    }
     Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("歌曲评论", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!track.id.startsWith("kugou:")) CommentSort(hot, !model.commentPosting) { hot = it }
+        }
         model.commentsError?.let { error ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(error, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
@@ -893,6 +900,24 @@ internal fun CommentsPanel(model: CodaModel, track: Track?) {
                     label = { Text("写评论") }, maxLines = 3, enabled = !model.commentPosting)
                 Button(onClick = { model.sendComment(track, hot, editor, replying) },
                     enabled = editor.isNotBlank() && !model.commentPosting) { Text("发送") }
+            }
+        } else if (netease) TextButton(onClick = onNeteaseLogin) { Text("登录网易云音乐后发表评论") }
+    }
+}
+
+@Composable
+private fun CommentSort(hot: Boolean, enabled: Boolean, select: (Boolean) -> Unit) {
+    Row(Modifier.width(156.dp).height(44.dp).padding(vertical = 5.dp)
+        .background(Color.Black.copy(alpha = .14f), RoundedCornerShape(8.dp)).padding(3.dp)
+        .selectableGroup()) {
+        listOf(true, false).forEach { option ->
+            val selected = hot == option
+            Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(6.dp))
+                .background(if (selected) Color.White.copy(alpha = .18f) else Color.Transparent)
+                .selectable(selected, enabled = enabled, role = Role.Tab) { select(option) },
+                contentAlignment = Alignment.Center) {
+                Text(if (option) "热门" else "最新", fontSize = 12.sp,
+                    color = Color.White.copy(alpha = if (selected) 1f else .7f))
             }
         }
     }

@@ -11,13 +11,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import kotlin.math.abs
 
 private val playerEntrance = CubicBezierEasing(.16f, 1f, .3f, 1f)
 
@@ -62,15 +64,15 @@ internal fun Modifier.playerVerticalDrag(
             val down = awaitFirstDown(requireUnconsumed = false)
             if (!accepts(down.position)) return@awaitEachGesture
             val tracker = VelocityTracker()
-            var distance = 0f
-            val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
-                if (overSlop * direction > 0) {
-                    change.consume()
-                    distance = change.position.y - down.position.y
-                }
+            var eligible = true
+            val drag = awaitTouchSlopOrCancellation(down.id) { change, _ ->
+                val movement = change.position - down.position
+                eligible = eligible && abs(movement.y) > abs(movement.x) && movement.y * direction > 0
+                if (eligible) change.consume()
             } ?: return@awaitEachGesture
             tracker.addPosition(down.uptimeMillis, down.position)
             tracker.addPosition(drag.uptimeMillis, drag.position)
+            var distance = drag.position.y - down.position.y
             dragBy(distance)
             val released = verticalDrag(drag.id) { change ->
                 distance += change.position.y - change.previousPosition.y
@@ -89,7 +91,9 @@ internal fun Modifier.playerVerticalDrag(
 }
 
 @Composable
-internal fun PlayerPresentation(model: CodaModel, expanded: Boolean, source: Rect?, close: () -> Unit) {
+internal fun PlayerPresentation(
+    model: CodaModel, expanded: Boolean, source: Rect?, onNeteaseLogin: () -> Unit, close: () -> Unit,
+) {
     val transition = updateTransition(expanded, label = "Player presentation")
     val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
     val progress by transition.animateFloat(transitionSpec = {
@@ -108,6 +112,12 @@ internal fun PlayerPresentation(model: CodaModel, expanded: Boolean, source: Rec
     val predictionDistance = with(density) { 190.dp.toPx() }
     var dragDistance by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            dragging = false
+            dragDistance = 0f
+        }
+    }
     val pull by animateFloatAsState(dragDistance, if (dragging) snap() else spring(.86f, 273f),
         label = "Player drag")
     val mask = remember { Path() }
@@ -162,7 +172,7 @@ internal fun PlayerPresentation(model: CodaModel, expanded: Boolean, source: Rec
                 }
             }
         }) {
-            PlayerScreen(model, expanded, dismiss)
+            PlayerScreen(model, expanded, dismiss, onNeteaseLogin)
         }
     }
 }
