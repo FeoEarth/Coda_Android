@@ -23,7 +23,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -70,11 +70,13 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
 internal fun PhoneDock(
-    model: CodaModel, haze: HazeState, selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
+    model: CodaModel, haze: HazeState, insets: WindowInsets, selected: PhoneTab,
+    onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
     openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit, showTabs: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -83,9 +85,9 @@ internal fun PhoneDock(
     val density = LocalDensity.current
     val travel = with(density) { 28.dp.toPx() }
     val prediction = with(density) { 72.dp.toPx() }
-    Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
+    Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
-        Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             DockSurface(haze, Modifier.onGloballyPositioned { onPlayerBounds(Rect(it.positionInRoot(), it.size.toSize())) }) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
                     .playerVerticalDrag(track != null, direction = -1, onEnd = { distance, velocity ->
@@ -144,8 +146,10 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (
     BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp).pointerInput(direction) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
-            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+            val drag = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
                 ?: return@awaitEachGesture
+            val movement = drag.position - down.position
+            if (abs(movement.x) <= abs(movement.y)) return@awaitEachGesture
             var lastTab = activeTab
             fun trackDrag(x: Float) {
                 val start = if (direction == LayoutDirection.Ltr) x else size.width - x
@@ -192,14 +196,13 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (
 private fun DockTab(tab: PhoneTab, selected: Boolean, dragging: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val colorAnimation = if (dragging) snap<Color>() else tween<Color>(150)
-    val tint by animateColorAsState(if (selected) colors.primary else colors.onSurface, colorAnimation, label = "Tab icon")
-    val labelTint by animateColorAsState(if (selected) colors.onPrimaryContainer else colors.onSurface,
-        colorAnimation, label = "Tab text")
-    Column(modifier.heightIn(min = 46.dp).clip(CircleShape)
+    val tint by animateColorAsState(if (selected) colors.primary else colors.onSurface.copy(alpha = .8f),
+        colorAnimation, label = "Tab tint")
+    Column(modifier.heightIn(min = 56.dp).clip(CircleShape)
         .selectable(selected, interactionSource = null, indication = null, role = Role.Tab, onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Icon(tab.icon, null, Modifier.size(22.dp), tint = tint)
-        Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp, color = labelTint, fontWeight = FontWeight.SemiBold)
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
+        Icon(tab.icon, null, Modifier.size(23.dp), tint = tint)
+        Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp, color = tint, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -227,7 +230,10 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
     } else Modifier.background(tint.copy(alpha = .90f))
     Box(modifier.fillMaxWidth().shadow(5.dp, CircleShape).clip(CircleShape).border(1.dp, rim, CircleShape)) {
         // Keep label and indicator redraws out of the live backdrop effect.
-        Spacer(Modifier.matchParentSize().graphicsLayer().then(material))
+        Spacer(Modifier.matchParentSize().graphicsLayer().then(material).pointerInput(Unit) {
+            // Own touches between controls so they cannot reach the scrolling page underneath.
+            awaitPointerEventScope { while (true) awaitPointerEvent() }
+        })
         CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
     }
 }

@@ -103,20 +103,17 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val activity = androidx.activity.compose.LocalActivity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val displayedDark = route.collectionStateKey?.let(detailSchemes::get) ?: dark
+    val dockColors = if (displayedDark) CodaNight else CodaDay
     val immersive = expanded || route.collection != null
-    LaunchedEffect(activity, view, displayedDark, expanded, immersive, dark) {
+    LaunchedEffect(activity, view, displayedDark, expanded) {
         activity?.window?.let { window ->
             val bars = androidx.core.view.WindowCompat.getInsetsController(window, view)
             bars.isAppearanceLightStatusBars = !displayedDark && !expanded
             bars.isAppearanceLightNavigationBars = !displayedDark && !expanded
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                window.isNavigationBarContrastEnforced = !immersive
+                window.isNavigationBarContrastEnforced = false
             } else {
-                window.navigationBarColor = when {
-                    immersive -> android.graphics.Color.TRANSPARENT
-                    dark -> 0xB31B1B1B.toInt()
-                    else -> 0xE6FFFFFF.toInt()
-                }
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
             }
         }
     }
@@ -208,6 +205,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         navigation = navigation.replace(navigation.current.copy(collection = entry, ancestors = null, artistSection = null))
     }
     val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+    val dockInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+        .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
     val selectTab: (PhoneTab) -> Unit = {
         focus.clearFocus()
         navigation = navigation.select(it)
@@ -228,12 +227,12 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
         Scaffold(
             modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = dockColors.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                if (!keyboardVisible) MaterialTheme(colorScheme = if (displayedDark) CodaNight else CodaDay) {
-                    PhoneDock(model, dockHaze, tab, onTab = selectTab, onDragTab = dragToTab,
+                if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
+                    PhoneDock(model, dockHaze, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
                         openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it },
                         showTabs = !sidebar)
                 }
@@ -241,11 +240,14 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         ) { padding ->
             val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
             val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled) Modifier.hazeSource(dockHaze) else Modifier
-            Row(Modifier.fillMaxSize().then(dockBackdrop)) {
+            // The dock's measured height includes the system inset. Reserve it once in the content area.
+            val bottom = (padding.calculateBottomPadding() - dockInsets.asPaddingValues().calculateBottomPadding())
+                .coerceAtLeast(0.dp)
+            Row(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).then(dockBackdrop)) {
                 if (sidebar) {
                     TabletNavigation(tab, provider, selectTab, selectProvider,
                         onAccount = openAccount, onSettings = { showSettings = true },
-                        bottom = padding.calculateBottomPadding())
+                        bottom = bottom)
                     VerticalDivider()
                 }
                 RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight()) { mountedTab ->
@@ -270,7 +272,6 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                 slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
                         }
                     }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
-                        val bottom = padding.calculateBottomPadding()
                         val entry = destination.collection
                         val current = selected && destination == route
                         val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
