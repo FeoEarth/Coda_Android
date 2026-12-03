@@ -19,7 +19,7 @@ internal val CodaNight = darkColorScheme(
     surfaceContainerHigh = Color(0xFF29292C), outlineVariant = Color(0xFF353537),
     surfaceTint = Color.Transparent,
 )
-private val CodaDay = lightColorScheme(
+internal val CodaDay = lightColorScheme(
     primary = CodaRed, onPrimary = Color.White,
     primaryContainer = Color(0xFFFFE9E7), onPrimaryContainer = Color(0xFFAC302C),
     secondary = Color(0xFF66656B), secondaryContainer = Color(0xFFF0F0F2),

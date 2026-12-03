@@ -237,7 +237,8 @@ internal object Bodian {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         val name = item.text("name") ?: return null
         return CatalogEntry(number, name, item.optString("artist"), image(item.text("pic")), kind,
-            MusicProvider.Bodian, source ?: item.optInt("sourceType", item.optInt("source", 4)))
+            MusicProvider.Bodian, source ?: item.optInt("sourceType", item.optInt("source", 4)),
+            trackCount = item.optInt("musicCount"))
     }
 
     private fun image(url: String?): String? =

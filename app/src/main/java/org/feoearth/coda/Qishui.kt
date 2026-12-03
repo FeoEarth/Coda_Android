@@ -156,8 +156,10 @@ internal object Qishui {
         val entries = albums.objects().mapNotNull { row ->
             val id = row.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
             val name = row.string("name", "title") ?: return@mapNotNull null
+            val date = row.optLong("release_date")
             CatalogEntry(id, name, entry.title, image(row.opt("url_cover") ?: row.opt("cover_url")), CatalogKind.Albums,
-                MusicProvider.Qishui, remoteKey = id.toString())
+                MusicProvider.Qishui, remoteKey = id.toString(), trackCount = row.optInt("count_tracks"),
+                releaseTime = if (date in 1 until 10_000_000_000L) date * 1000 else date)
         }.distinctBy(CatalogEntry::id)
         val next = returnedCursor?.takeIf {
             it != "0" && it != cursor && albums.length() > 0 && (!body.has("has_more") || body.flag("has_more"))

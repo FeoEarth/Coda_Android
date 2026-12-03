@@ -1,0 +1,272 @@
+package org.feoearth.coda
+
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+internal enum class SearchTab(val title: String, val kind: CatalogKind? = null) {
+    All("综合"), Songs("单曲", CatalogKind.Songs), Artists("歌手", CatalogKind.Artists),
+    Albums("专辑", CatalogKind.Albums), Playlists("歌单", CatalogKind.Playlists),
+}
+
+// ExploreShelves.swift shows categories in this order and leaves charts on Home.
+private val neteaseExploreCategories = listOf(
+    "全部", "推荐歌单", "精品歌单", "官方", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐",
+    "说唱", "爵士", "古典", "影视原声", "ACG", "古风", "怀旧", "治愈", "放松", "伤感", "快乐",
+    "学习", "工作", "运动", "驾车", "夜晚",
+)
+
+@Composable
+internal fun ExploreRoot(
+    model: CodaModel, query: String, searchTab: SearchTab, bottom: Dp, wide: Boolean,
+    searchKeywords: Result<List<SearchKeyword>>?, onQuery: (String) -> Unit, onSubmit: (String) -> Unit,
+    selectTab: (SearchTab) -> Unit, open: (CatalogEntry) -> Unit,
+    openCategory: (String) -> Unit, openCharts: () -> Unit,
+) {
+    val provider = model.selectedProvider
+    val suggestionsOnly = provider == MusicProvider.Qishui
+    val keyword = query.trim()
+    val inset = catalogInset(wide)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val width = maxWidth
+        LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
+            item(key = "search") {
+                Column(Modifier.padding(horizontal = inset)) {
+                    if (!wide) PageTitle(if (keyword.isEmpty()) "探索" else "搜索：$keyword")
+                    SearchField(query, onQuery, "搜索歌曲、歌手、专辑、歌单", { onSubmit(query) },
+                        Modifier.padding(top = if (wide) 8.dp else 0.dp), height = 48.dp)
+                }
+            }
+            val keywords = searchKeywords?.getOrNull().orEmpty().filter {
+                suggestionsOnly || it.text != keyword
+            }.distinctBy(SearchKeyword::text).take(8)
+            if (keywords.isNotEmpty()) item(key = "keywords") {
+                LazyRow(
+                    Modifier.fillMaxWidth().padding(top = 12.dp),
+                    contentPadding = PaddingValues(horizontal = inset),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(keywords, key = SearchKeyword::text) { suggestion ->
+                        val colors = MaterialTheme.colorScheme
+                        TextButton(
+                            onClick = {
+                                val collection = suggestion.collection
+                                val track = suggestion.track
+                                when {
+                                    collection != null -> open(collection)
+                                    track != null -> { onSubmit(query); model.play(listOf(track), 0) }
+                                    else -> onSubmit(suggestion.text)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                                containerColor = colors.primary.copy(alpha = .16f), contentColor = colors.primary,
+                            ),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(suggestion.text, Modifier.widthIn(min = 34.dp, max = 228.dp), fontSize = 16.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+            when {
+                keyword.isEmpty() && provider == MusicProvider.Netease -> {
+                    items(neteaseExploreCategories, key = { "category:$it" }) { category ->
+                        ExploreShelf(model, category, inset, { openCategory(category) }, open)
+                    }
+                }
+                keyword.isEmpty() -> {
+                    item { CatalogSectionHeader("排行榜", Modifier.padding(start = inset, top = 12.dp), openCharts) }
+                    if (model.charts.isEmpty()) item {
+                        FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
+                    } else catalogGrid(model.charts, width, inset, open)
+                }
+                suggestionsOnly -> item {
+                    when {
+                        searchKeywords == null -> FeedStatus(true, false, "") {}
+                        searchKeywords.isFailure -> MutedText("汽水音乐暂时无法返回搜索联想")
+                        keywords.isEmpty() -> MutedText("没有找到相关联想")
+                    }
+                }
+                else -> {
+                    val tabs = if (provider.hasCollections) SearchTab.entries else listOf(SearchTab.Songs)
+                    val selected = searchTab.takeIf { it in tabs } ?: SearchTab.Songs
+                    if (tabs.size > 1) item(key = "search tabs") {
+                        SearchTabPicker(tabs, selected, selectTab, Modifier.padding(horizontal = inset).padding(top = 20.dp))
+                    }
+                    searchResults(model, keyword, provider, selected, width, wide, open, selectTab)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchTabPicker(
+    tabs: List<SearchTab>, selected: SearchTab, select: (SearchTab) -> Unit, modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(modifier.fillMaxWidth().clip(shape).background(colors.onSurface.copy(alpha = .08f))
+        .padding(2.dp).selectableGroup()) {
+        val itemWidth = maxWidth / tabs.size
+        val offset by animateDpAsState(itemWidth * tabs.indexOf(selected), label = "Search tab selection")
+        Box(Modifier.offset(x = offset).width(itemWidth).height(30.dp).clip(RoundedCornerShape(6.dp))
+            .background(colors.surface))
+        Row(Modifier.fillMaxWidth()) {
+            tabs.forEach { tab ->
+                Box(Modifier.weight(1f).heightIn(min = 30.dp)
+                    .selectable(tab == selected, role = Role.Tab, onClick = { select(tab) }), contentAlignment = Alignment.Center) {
+                    Text(tab.title, fontSize = 13.sp, fontWeight = if (tab == selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.searchResults(
+    model: CodaModel, keyword: String, provider: MusicProvider, tab: SearchTab, width: Dp, wide: Boolean,
+    open: (CatalogEntry) -> Unit, select: (SearchTab) -> Unit,
+) {
+    val sections = if (tab == SearchTab.All) SearchTab.entries.drop(1) else listOf(tab)
+    val results = sections.associateWith { model.searchResult(keyword, requireNotNull(it.kind), provider) }
+    val inset = catalogInset(wide)
+    results.forEach { (section, result) ->
+        val tracks = result.data?.tracks.orEmpty()
+        val entries = result.data?.entries.orEmpty()
+        if (tracks.isNotEmpty() || entries.isNotEmpty()) {
+            if (tab == SearchTab.All) {
+                item(key = "heading:${section.name}") {
+                    CatalogSectionHeader(section.title, Modifier.padding(start = inset, top = 16.dp)) { select(section) }
+                }
+                if (tracks.isNotEmpty()) item(key = "tracks") { CatalogTrackShelf(tracks, model, wide) }
+                else item(key = "shelf:${section.name}") {
+                    LazyRow(contentPadding = PaddingValues(horizontal = inset),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        items(entries, key = { it.remoteKey ?: it.id.toString() }) { entry ->
+                            val cardWidth = if (entry.kind == CatalogKind.Artists) 140.dp else CatalogCoverSize
+                            CatalogCoverCard(entry, Modifier.width(cardWidth), open, subtitle = entry.subtitle.takeIf {
+                                entry.kind == CatalogKind.Albums
+                            })
+                        }
+                    }
+                }
+            } else {
+                if (tracks.isNotEmpty()) catalogTrackList(tracks, model, width, wide)
+                else catalogGrid(entries, width, inset, open) { entry ->
+                    entry.subtitle.takeIf { entry.kind == CatalogKind.Albums }
+                }
+            }
+        }
+    }
+    val loading = results.values.any { it.loading }
+    val error = results.values.any { it.error != null }
+    val empty = results.values.none { !it.data?.tracks.isNullOrEmpty() || !it.data?.entries.isNullOrEmpty() }
+    if (loading || error || empty) item {
+        FeedStatus(loading, error, "没有找到相关结果") { model.search(keyword, tab, provider) }
+    }
+}
+
+@Composable
+private fun ExploreShelf(
+    model: CodaModel, category: String, inset: Dp, openCategory: () -> Unit, open: (CatalogEntry) -> Unit,
+) {
+    val state = exploreCategoryState(model, category)
+    LaunchedEffect(category) {
+        if (category != "推荐歌单") model.loadExplorePlaylists(category)
+    }
+    val more = { loadExploreCategory(model, category) }
+    Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        CatalogSectionHeader(category, Modifier.padding(start = inset), openCategory)
+        if (state.entries.isEmpty() && state.error) {
+            FeedStatus(false, true, "", more)
+        } else if (state.entries.isEmpty() && !state.loading) {
+            Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { MutedText("暂无歌单") }
+        } else {
+            LazyRow(contentPadding = PaddingValues(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                val columns = if (state.entries.isEmpty()) 2 else (state.entries.size + 1) / 2
+                items(columns) { column ->
+                    Column(Modifier.width(CatalogCoverSize), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                        repeat(2) { row ->
+                            val entry = state.entries.getOrNull(column * 2 + row)
+                            if (entry != null) CatalogCoverCard(entry, Modifier.fillMaxWidth(), open, reserveTitleSpace = true)
+                            else if (state.entries.isEmpty()) {
+                                Spacer(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(CatalogCoverRadius))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant))
+                                Spacer(Modifier.height(28.dp))
+                            }
+                        }
+                    }
+                }
+                if (state.entries.isNotEmpty() && (state.loading || state.error || state.next != null)) item(key = "more") {
+                    Box(Modifier.width(136.dp).height(CatalogCoverSize), contentAlignment = Alignment.Center) {
+                        ExplorePageFooter(state, more)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ExploreCategoryPage(
+    model: CodaModel, category: String, bottom: Dp, wide: Boolean, back: () -> Unit, open: (CatalogEntry) -> Unit,
+) {
+    val state = exploreCategoryState(model, category)
+    LaunchedEffect(category) {
+        if (category != "推荐歌单") model.loadExplorePlaylists(category)
+    }
+    Column(Modifier.fillMaxSize()) {
+        CatalogBackBar("探索", category, back)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val width = maxWidth
+            LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = bottom + 16.dp)) {
+                catalogGrid(state.entries, width, catalogInset(wide), open)
+                item(key = "more") { ExplorePageFooter(state) { loadExploreCategory(model, category) } }
+            }
+        }
+    }
+}
+
+private fun exploreCategoryState(model: CodaModel, category: String): CatalogPageState = if (category == "推荐歌单") {
+    CatalogPageState(model.discovery.entries, loading = model.discovery.loading, error = model.discovery.error != null)
+} else model.explorePlaylistContent(category)
+
+private fun loadExploreCategory(model: CodaModel, category: String) {
+    if (category == "推荐歌单") model.loadDiscovery("歌单推荐", true)
+    else model.loadExplorePlaylists(category, more = true)
+}
+
+@Composable
+private fun ExplorePageFooter(state: CatalogPageState, load: () -> Unit) {
+    if (state.loading || state.error || state.entries.isEmpty()) {
+        FeedStatus(state.loading, state.error, if (state.entries.isEmpty()) "暂无歌单" else "", load)
+    } else if (state.next != null) {
+        LaunchedEffect(state.next) { load() }
+        Spacer(Modifier.height(1.dp))
+    }
+}

@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -43,14 +44,8 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
     Home("推荐", Icons.Default.Home), Explore("探索", Icons.Default.Search), Library("我的", Icons.Default.AccountCircle)
 }
 
-private val neteaseExploreCategories = listOf(
-    "全部", "推荐歌单", "精品歌单", "排行榜", "官方", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐",
-    "说唱", "爵士", "古典", "影视原声", "ACG", "古风", "怀旧", "治愈", "放松", "伤感", "快乐",
-    "学习", "工作", "运动", "驾车", "夜晚",
-)
-
 internal enum class PhonePage(val title: String) {
-    Charts("排行榜"), Playlists("推荐歌单"), Daily("每日推荐"), Radio("私人漫游"),
+    Charts("排行榜"), Playlists("推荐歌单"), ExploreCategory("歌单"), Daily("每日推荐"), Radio("私人漫游"),
     Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), OnlineHistory("云端最近播放"), ListeningRank("听歌排行"),
     Cloud("音乐云盘"),
     Files("本地音乐"), Downloads("下载管理");
@@ -64,11 +59,15 @@ internal enum class PhonePage(val title: String) {
 
 @Composable
 internal fun PhonePages(
-    model: CodaModel, pageStates: SaveableStateHolder, tab: PhoneTab, page: PhonePage?, query: String, kind: CatalogKind, bottom: Dp,
+    model: CodaModel, pageStates: SaveableStateHolder, destination: PhoneDestination,
+    query: String, searchTab: SearchTab, bottom: Dp, wide: Boolean,
     searchKeywords: Result<List<SearchKeyword>>?,
-    onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, onBack: () -> Unit, onQuery: (String) -> Unit, onKind: (CatalogKind) -> Unit,
+    onPage: (PhonePage) -> Unit, onExploreCategory: (String) -> Unit, onCollection: (CatalogEntry) -> Unit,
+    onBack: () -> Unit, onQuery: (String) -> Unit, onSearchTab: (SearchTab) -> Unit,
     onSubmit: (String) -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
 ) {
+    val tab = destination.tab
+    val page = destination.page
     val provider = model.selectedProvider
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
     val listeningPeriod = when (page) {
@@ -111,13 +110,17 @@ internal fun PhonePages(
     LaunchedEffect(tab, page, trending) {
         if (tab == PhoneTab.Home && page == null && trending != null) model.loadChartPreview(trending)
     }
-    pageStates.SaveableStateProvider("${tab.name}/${page?.name.orEmpty()}/${provider.name}") {
-        var exploreCategory by rememberSaveable { mutableStateOf("全部") }
-        LaunchedEffect(query.isBlank(), exploreCategory) {
-            if (tab == PhoneTab.Explore && page == null && provider == MusicProvider.Netease && query.isBlank() &&
-                exploreCategory != "推荐歌单" && exploreCategory != "排行榜") {
-                model.loadExplorePlaylists(exploreCategory)
-            }
+    val stateKey = "${tab.name}/${page?.name.orEmpty()}/${provider.name}"
+    val exploreCategory = destination.exploreCategory
+    pageStates.SaveableStateProvider(if (exploreCategory == null) stateKey else "$stateKey/$exploreCategory") {
+        if (page == null && tab == PhoneTab.Explore) {
+            ExploreRoot(model, query, searchTab, bottom, wide, searchKeywords, onQuery, onSubmit,
+                onSearchTab, onCollection, onExploreCategory) { onPage(PhonePage.Charts) }
+            return@SaveableStateProvider
+        }
+        if (page == PhonePage.ExploreCategory && exploreCategory != null) {
+            ExploreCategoryPage(model, exploreCategory, bottom, wide, onBack, onCollection)
+            return@SaveableStateProvider
         }
         Column(Modifier.widthIn(max = 700.dp).fillMaxSize()) {
             if (page != null) BackLabel(tab.title, onBack)
@@ -128,7 +131,7 @@ internal fun PhonePages(
             }
             LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = bottom + 16.dp)) {
                 item {
-                    val title = page?.title ?: if (tab == PhoneTab.Explore && query.isNotBlank()) "搜索：${query.trim()}" else tab.title
+                    val title = page?.title ?: tab.title
                     PageTitle(title, root = page == null) {
                         when {
                             subscriptionKind != null && model.account != null ->
@@ -262,84 +265,6 @@ internal fun PhonePages(
                         } else trackRows(tracks, model, allowRemoval = page == PhonePage.Files)
                     }
                     tab == PhoneTab.Home -> homeFeed(model, trending, onPage, onCollection, onAccount)
-                    tab == PhoneTab.Explore -> {
-                        val directSuggestions = provider == MusicProvider.Qishui
-                        val hasQuery = query.isNotBlank()
-                        item {
-                            val hint = if (provider.hasCollections || directSuggestions) "搜索歌曲、歌手、专辑、歌单" else "搜索歌曲"
-                            SearchField(query, onQuery, hint, { onSubmit(query) }, Modifier.padding(bottom = 12.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ProviderPicker(provider, onProvider)
-                                if (!hasQuery) AccentPill("排行榜") { onPage(PhonePage.Charts) }
-                            }
-                        }
-                        val keywords = searchKeywords?.getOrNull().orEmpty()
-                        if (keywords.isNotEmpty()) item {
-                            val caption = when {
-                                hasQuery -> "搜索联想"
-                                provider == MusicProvider.Netease -> "推荐搜索"
-                                else -> "热门搜索"
-                            }
-                            Text(caption, Modifier.padding(top = 14.dp), style = MaterialTheme.typography.titleSmall)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
-                                itemsIndexed(keywords, key = { _, item -> item.text }) { _, word ->
-                                    AssistChip(
-                                        onClick = {
-                                            val collection = word.collection
-                                            val track = word.track
-                                            when {
-                                                collection != null -> onCollection(collection)
-                                                track != null -> {
-                                                    onSubmit(query)
-                                                    model.play(listOf(track), 0)
-                                                }
-                                                else -> onSubmit(word.text)
-                                            }
-                                        },
-                                        label = { Text(word.text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                        modifier = Modifier.widthIn(max = 220.dp),
-                                    )
-                                }
-                            }
-                        }
-                        if (hasQuery && directSuggestions) item {
-                            when {
-                                searchKeywords == null -> FeedStatus(true, false, "") {}
-                                searchKeywords.isFailure -> MutedText("汽水音乐暂时无法返回搜索联想")
-                                keywords.isEmpty() -> MutedText("没有找到相关联想")
-                            }
-                        } else if (!hasQuery) {
-                            if (provider == MusicProvider.Netease) {
-                                neteaseExplore(model, exploreCategory, { exploreCategory = it }, onCollection)
-                            } else {
-                                item { SectionTitle("排行榜") { onPage(PhonePage.Charts) } }
-                                catalogRows(model.charts, onCollection) {
-                                    FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
-                                }
-                            }
-                        } else {
-                            item {
-                                if (provider.hasCollections) Row(Modifier.fillMaxWidth().padding(top = 12.dp)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp)).padding(3.dp)) {
-                                    CatalogKind.entries.forEach { category ->
-                                        Box(Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
-                                            .background(if (category == kind) MaterialTheme.colorScheme.surface else Color.Transparent)
-                                            .clickable { onKind(category) }.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
-                                            Text(if (category == CatalogKind.Songs) "单曲" else category.label, fontSize = 13.sp)
-                                        }
-                                    }
-                                }
-                                SectionTitle(if (kind == CatalogKind.Songs) "单曲" else kind.label)
-                            }
-                            when {
-                                model.searching || model.submitted != CatalogSearch(query.trim(), kind, provider) -> item { FeedStatus(true, false, "") {} }
-                                model.searchError != null -> item { FeedStatus(false, true, "") { model.search(query, kind, provider) } }
-                                model.entries.isNotEmpty() -> catalogRows(model.entries, onCollection) {}
-                                model.results.isNotEmpty() -> trackRows(model.results, model)
-                                else -> item { MutedText("没有找到相关结果") }
-                            }
-                        }
-                    }
                     else -> libraryFeed(model, onPage, onCollection, onAccount, onProvider)
                 }
             }
@@ -479,37 +404,6 @@ private fun LazyListScope.trackRows(tracks: List<Track>, model: CodaModel, allow
     }
 }
 
-private fun LazyListScope.neteaseExplore(
-    model: CodaModel, category: String, select: (String) -> Unit, open: (CatalogEntry) -> Unit,
-) {
-    item {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
-            itemsIndexed(neteaseExploreCategories, key = { _, value -> value }) { _, value ->
-                FilterChip(selected = value == category, onClick = { select(value) }, label = { Text(value) })
-            }
-        }
-    }
-    when (category) {
-        "排行榜" -> catalogRows(model.charts, open) {
-            FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(MusicProvider.Netease) }
-        }
-        "推荐歌单" -> catalogRows(model.discovery.entries, open) {
-            FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
-        }
-        else -> {
-            val state = model.explorePlaylistContent(category)
-            val loadMore = { model.loadExplorePlaylists(category, more = true) }
-            catalogRows(state.entries, open) { FeedStatus(state.loading, state.error, "暂无歌单", loadMore) }
-            if (state.entries.isNotEmpty()) item {
-                when {
-                    state.loading || state.error -> FeedStatus(state.loading, state.error, "", loadMore)
-                    state.next != null -> TextButton(onClick = loadMore) { Text("加载更多歌单") }
-                }
-            }
-        }
-    }
-}
-
 private fun LazyListScope.catalogRows(entries: List<CatalogEntry>, open: (CatalogEntry) -> Unit,
     empty: @Composable () -> Unit) {
     if (entries.isEmpty()) item { empty() }
@@ -547,7 +441,7 @@ private fun FeatureTile(title: String, subtitle: String, url: String?, modifier:
 }
 
 @Composable
-private fun PageTitle(title: String, root: Boolean = true, trailing: @Composable () -> Unit = {}) {
+internal fun PageTitle(title: String, root: Boolean = true, trailing: @Composable () -> Unit = {}) {
     Row(Modifier.fillMaxWidth().padding(top = if (root) 32.dp else 6.dp, bottom = 20.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f).semantics { heading() }, fontSize = 34.sp, lineHeight = 40.sp,
@@ -581,7 +475,7 @@ internal fun MutedText(text: String) {
 }
 
 @Composable
-private fun FeedStatus(loading: Boolean, failed: Boolean, empty: String, retry: () -> Unit) {
+internal fun FeedStatus(loading: Boolean, failed: Boolean, empty: String, retry: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 18.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center) {
         when {
@@ -590,13 +484,6 @@ private fun FeedStatus(loading: Boolean, failed: Boolean, empty: String, retry: 
             empty.isNotBlank() -> MutedText(empty)
         }
     }
-}
-
-@Composable
-private fun AccentPill(label: String, onClick: () -> Unit) {
-    Text(label, Modifier.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.primaryContainer)
-        .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp),
-        color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 14.sp, fontWeight = FontWeight.Medium)
 }
 
 @Composable
@@ -618,22 +505,31 @@ private fun ProviderPicker(provider: MusicProvider, select: (MusicProvider) -> U
 }
 
 @Composable
-internal fun SearchField(value: String, change: (String) -> Unit, hint: String, submit: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SearchField(
+    value: String, change: (String) -> Unit, hint: String, submit: () -> Unit,
+    modifier: Modifier = Modifier, height: Dp = 44.dp, capsule: Boolean = false,
+) {
     val colors = MaterialTheme.colorScheme
+    val shape = if (capsule) CircleShape else RoundedCornerShape(12.dp)
     BasicTextField(value = value, onValueChange = change, singleLine = true, modifier = modifier.fillMaxWidth(),
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
         cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { submit() }), decorationBox = { field ->
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceVariant)
-                .heightIn(min = 44.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().clip(shape)
+                .background(if (capsule) colors.surface.copy(alpha = .36f) else colors.onSurface.copy(alpha = .06f))
+                .heightIn(min = height).padding(start = 16.dp, end = if (value.isEmpty()) 16.dp else 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Search, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                Box(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                Box(Modifier.weight(1f).padding(start = 8.dp)) {
                     if (value.isEmpty()) Text(hint, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = colors.onSurfaceVariant)
+                        color = colors.onSurfaceVariant.copy(alpha = .68f))
                     field()
                 }
-                if (value.isNotEmpty()) IconButton(onClick = { change("") }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, "清空搜索", Modifier.size(17.dp))
+                if (value.isNotEmpty()) IconButton(onClick = { change("") }, modifier = Modifier.size(40.dp)) {
+                    Box(Modifier.size(17.dp).clip(CircleShape).background(colors.onSurfaceVariant.copy(alpha = .72f)),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Close, "清空搜索", Modifier.size(12.dp), tint = colors.surface)
+                    }
                 }
             }
         })

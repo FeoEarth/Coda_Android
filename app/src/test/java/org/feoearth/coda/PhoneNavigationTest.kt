@@ -57,6 +57,31 @@ class PhoneNavigationTest {
     }
 
     @Test
+    fun closingAnExplorePlaylistReturnsToItsCategory() {
+        val category = PhoneDestination(PhoneTab.Explore, PhonePage.ExploreCategory, exploreCategory = "精品歌单")
+        val detail = category.copy(collection = playlist)
+
+        assertEquals("精品歌单", detail.pageTitle)
+        assertEquals(category, detail.parent())
+        assertEquals(PhoneDestination(PhoneTab.Explore), category.parent())
+    }
+
+    @Test
+    fun openingAnAlbumFromTheFullArtistSectionRetainsBothScrollPositions() {
+        val artist = CatalogEntry(8, "歌手", "", null, CatalogKind.Artists)
+        val album = CatalogEntry(9, "专辑", "", null, CatalogKind.Albums)
+        val artistRoute = PhoneDestination(PhoneTab.Explore, collection = artist)
+        val section = artistRoute.copy(artistSection = ArtistSectionDestination(artist, ArtistSection.Albums))
+        val albumRoute = section.openRelated(album)
+
+        assertEquals(3, albumRoute.depth)
+        assertEquals(section, albumRoute.parent())
+        assertEquals(artistRoute, section.parent())
+        assertEquals(setOf(artistRoute.collectionStateKey, section.collectionStateKey, albumRoute.collectionStateKey),
+            albumRoute.collectionStateKeys.toSet())
+    }
+
+    @Test
     fun navigationSurvivesSavedStateSerialization() {
         val before = PhoneNavigation()
             .replace(PhoneDestination(PhoneTab.Home, PhonePage.Charts))

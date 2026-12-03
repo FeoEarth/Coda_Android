@@ -22,7 +22,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
@@ -42,16 +41,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
@@ -68,9 +66,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
 import androidx.media3.common.Player
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
-import coil3.size.Precision
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeState
@@ -158,7 +153,7 @@ internal fun PhoneDock(
                     val offset by animateDpAsState(target, if (dragged != null) snap() else spring(.82f, 322f), label = "Tab position")
                     Spacer(Modifier.matchParentSize().wrapContentSize(Alignment.CenterStart).offset { IntOffset(offset.roundToPx(), 0) }
                         .width(cell).fillMaxHeight().padding(horizontal = 4.dp)
-                        .background(colors.onSurface.copy(alpha = if (isSystemInDarkTheme()) .10f else .075f), CircleShape))
+                        .background(colors.onSurface.copy(alpha = if (colors.background.luminance() < .5f) .10f else .075f), CircleShape))
                     Row(Modifier.fillMaxWidth().selectableGroup()) {
                         PhoneTab.entries.forEach { tab ->
                             val active = selected == tab
@@ -188,7 +183,7 @@ private fun tabIndex(fraction: Float): Int =
 @Composable
 private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
+    val dark = colors.background.luminance() < .5f
     val tint = if (dark) Color(0xFF202023) else Color(0xFFFAFAFC)
     val glass = remember(colors.background, dark) {
         HazeStyle(backgroundColor = colors.background, tint = HazeTint(tint.copy(alpha = .64f)),
@@ -197,8 +192,11 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
     val rim = remember(dark) { Brush.verticalGradient(listOf(
         Color.White.copy(alpha = if (dark) .36f else .90f), Color.White.copy(alpha = .18f),
         Color.Black.copy(alpha = if (dark) .28f else .09f))) }
+    val material = if (haze.blurEnabled) {
+        Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
+    } else Modifier.background(tint.copy(alpha = .90f))
     Box(modifier.fillMaxWidth().shadow(5.dp, CircleShape).clip(CircleShape)
-        .hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }.border(1.dp, rim, CircleShape)) {
+        .then(material).border(1.dp, rim, CircleShape)) {
         CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
     }
 }
@@ -207,20 +205,6 @@ private fun DockSurface(haze: HazeState, modifier: Modifier = Modifier, content:
 private fun DockControl(icon: ImageVector, label: String, enabled: Boolean, action: () -> Unit) {
     IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(42.dp)) {
         Icon(icon, label, Modifier.size(23.dp), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .65f))
-    }
-}
-
-@Composable
-internal fun ArtworkBackdrop(url: String?) {
-    val context = LocalContext.current
-    Box(Modifier.fillMaxSize().background(Color(0xFF313139))) {
-        if (url != null) {
-            // Decode a small sample for a soft, cover-coloured backdrop even on Android 8–11.
-            val request = remember(context, url) { ImageRequest.Builder(context).data(coverUrl(url, 128)).size(12, 12).precision(Precision.EXACT).build() }
-            AsyncImage(request, null, Modifier.fillMaxSize().blur(32.dp), contentScale = ContentScale.Crop)
-        }
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
-            Color.Black.copy(alpha = .39f), Color.Black.copy(alpha = .49f), Color.Black.copy(alpha = .74f)))))
     }
 }
 

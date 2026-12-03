@@ -69,12 +69,22 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-data class CatalogSearch(val keyword: String, val kind: CatalogKind, val provider: MusicProvider)
+private data class CatalogSearch(val keyword: String, val provider: MusicProvider)
+
+internal data class CatalogSearchResult(val data: CatalogResults? = null, val error: String? = null) {
+    val loading: Boolean get() = data == null && error == null
+}
 
 data class DiscoveryState(
     val entries: List<CatalogEntry> = emptyList(), val tracks: List<Track> = emptyList(),
     val loading: Boolean = false, val error: String? = null,
 )
+
+internal data class CollectionState(
+    val details: CollectionDetails = CollectionDetails(), val loading: Boolean = false, val error: String? = null,
+) {
+    val tracks: List<Track> get() = details.tracks
+}
 
 internal data class CatalogPageState(
     val entries: List<CatalogEntry> = emptyList(),
@@ -128,7 +138,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val controllerFuture = MediaController.Builder(
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
     ).buildAsync()
-    private var searchJob: Job? = null
+    private val searchJobs = mutableMapOf<CatalogKind, Job>()
+    private val searchResults = mutableStateMapOf<CatalogKind, CatalogSearchResult>()
+    private var searchRequest by mutableStateOf<CatalogSearch?>(null)
     private var commentsJob: Job? = null
     private var commentWrite: Job? = null
     private var commentsRevision = 0L
@@ -163,7 +175,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val providerJobs = mutableMapOf<MusicProvider, Job>()
     private var accountJob: Job? = null
     private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
-    private val collections = mutableStateMapOf<CatalogEntry, DiscoveryState>()
+    private val collections = mutableStateMapOf<CatalogEntry, CollectionState>()
     private val artistAlbumJobs = mutableMapOf<CatalogEntry, Job>()
     private val artistAlbums = mutableStateMapOf<CatalogEntry, CatalogPageState>()
     private val explorePlaylists = mutableStateMapOf<String, CatalogPageState>()
@@ -187,10 +199,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     var accountStatus by mutableStateOf<String?>(null)
         private set
     var loginWorking by mutableStateOf(false)
-        private set
-    var results by mutableStateOf<List<Track>>(emptyList())
-        private set
-    var entries by mutableStateOf<List<CatalogEntry>>(emptyList())
         private set
     var charts by mutableStateOf<List<CatalogEntry>>(emptyList())
         private set
@@ -292,12 +300,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var lyricsError by mutableStateOf<String?>(null)
         private set
-    var searching by mutableStateOf(false)
-        private set
-    var submitted by mutableStateOf<CatalogSearch?>(null)
-        private set
-    var searchError by mutableStateOf<String?>(null)
-        private set
     var playbackError by mutableStateOf<String?>(null)
         private set
     var libraryError by mutableStateOf<String?>(null)
@@ -391,44 +393,46 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun clearSearch() {
-        searchJob?.cancel()
-        submitted = null
-        results = emptyList()
-        entries = emptyList()
-        searchError = null
-        searching = false
+        searchJobs.values.forEach(Job::cancel)
+        searchJobs.clear()
+        searchRequest = null
+        searchResults.clear()
     }
 
-    fun search(raw: String, kind: CatalogKind, provider: MusicProvider = MusicProvider.Netease) {
+    internal fun searchResult(raw: String, kind: CatalogKind, provider: MusicProvider): CatalogSearchResult =
+        searchResults[kind]?.takeIf { searchRequest == CatalogSearch(raw.trim(), provider) } ?: CatalogSearchResult()
+
+    internal fun search(raw: String, tab: SearchTab, provider: MusicProvider) {
         val keyword = raw.trim()
-        if (keyword.isEmpty()) return
-        val request = CatalogSearch(keyword, kind, provider)
-        if (request == submitted && searchError == null) return
-        searchJob?.cancel()
-        submitted = request
-        results = emptyList()
-        entries = emptyList()
-        searchError = null
-        searching = true
-        searchJob = viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    when (provider) {
-                        MusicProvider.Netease -> Netease.search(keyword, kind)
-                        MusicProvider.QQ -> QQMusic.searchCatalog(keyword, kind)
-                        MusicProvider.Bodian -> Bodian.search(keyword, kind)
-                        MusicProvider.Kugou -> Kugou.searchCatalog(keyword, kind)
-                        MusicProvider.Qishui -> CatalogResults()
+        if (keyword.isEmpty() || provider == MusicProvider.Qishui) return
+        val request = CatalogSearch(keyword, provider)
+        if (searchRequest != request) {
+            clearSearch()
+            searchRequest = request
+        }
+        val kinds = tab.kind?.let(::listOf) ?: CatalogKind.entries
+        kinds.forEach { kind ->
+            if (searchJobs[kind]?.isActive == true || searchResults[kind]?.data != null) return@forEach
+            searchResults[kind] = CatalogSearchResult()
+            searchJobs[kind] = viewModelScope.launch {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        when (provider) {
+                            MusicProvider.Netease -> Netease.search(keyword, kind)
+                            MusicProvider.QQ -> QQMusic.searchCatalog(keyword, kind)
+                            MusicProvider.Bodian -> Bodian.search(keyword, kind)
+                            MusicProvider.Kugou -> Kugou.searchCatalog(keyword, kind)
+                            MusicProvider.Qishui -> CatalogResults()
+                        }
                     }
+                    searchResults[kind] = CatalogSearchResult(data = result)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    searchResults[kind] = CatalogSearchResult(error = error.localizedMessage ?: "搜索失败，请重试")
+                } finally {
+                    if (isActive) searchJobs.remove(kind)
                 }
-                results = result.tracks
-                entries = result.entries
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                searchError = error.localizedMessage ?: "搜索失败，请重试"
-            } finally {
-                if (isActive) searching = false
             }
         }
     }
@@ -1181,7 +1185,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         chartPreview = DiscoveryState(loading = true)
         previewJob = viewModelScope.launch {
             try {
-                chartPreview = DiscoveryState(tracks = tracksFor(entry))
+                chartPreview = DiscoveryState(tracks = detailsFor(entry).tracks)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1190,18 +1194,18 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    private suspend fun tracksFor(entry: CatalogEntry): List<Track> = withContext(Dispatchers.IO) {
+    private suspend fun detailsFor(entry: CatalogEntry): CollectionDetails = withContext(Dispatchers.IO) {
         when (entry.provider) {
-            MusicProvider.Netease -> Netease.collection(entry) { ensureActive() }
-            MusicProvider.Bodian -> Bodian.collection(entry)
-            MusicProvider.Kugou -> Kugou.collection(entry)
-            MusicProvider.Qishui -> Qishui.collection(entry)
-            MusicProvider.QQ -> QQMusic.collection(entry)
+            MusicProvider.Netease -> Netease.collectionDetails(entry) { ensureActive() }
+            MusicProvider.Bodian -> CollectionDetails(Bodian.collection(entry))
+            MusicProvider.Kugou -> CollectionDetails(Kugou.collection(entry))
+            MusicProvider.Qishui -> CollectionDetails(Qishui.collection(entry))
+            MusicProvider.QQ -> CollectionDetails(QQMusic.collection(entry))
         }
     }
 
-    internal fun collectionContent(entry: CatalogEntry): DiscoveryState =
-        collections[entry] ?: DiscoveryState(loading = true)
+    internal fun collectionContent(entry: CatalogEntry): CollectionState =
+        collections[entry] ?: CollectionState(loading = true)
 
     internal fun retainCollections(entries: Set<CatalogEntry>) {
         (collections.keys - entries).forEach { old ->
@@ -1253,15 +1257,15 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     internal fun loadCollection(entry: CatalogEntry, refresh: Boolean = false) {
         if (!refresh && entry in collections) return
         collectionJobs.remove(entry)?.cancel()
-        val cachedTracks = collections[entry]?.tracks.orEmpty()
-        collections[entry] = DiscoveryState(tracks = cachedTracks, loading = true)
+        val cached = collections[entry] ?: CollectionState()
+        collections[entry] = cached.copy(loading = true, error = null)
         collectionJobs[entry] = viewModelScope.launch {
             try {
-                collections[entry] = DiscoveryState(tracks = tracksFor(entry))
+                collections[entry] = CollectionState(details = detailsFor(entry))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                collections[entry] = DiscoveryState(tracks = cachedTracks, error = error.localizedMessage ?: "曲目加载失败")
+                collections[entry] = cached.copy(loading = false, error = error.localizedMessage ?: "曲目加载失败")
             } finally {
                 if (isActive) collectionJobs.remove(entry)
             }

@@ -2,6 +2,7 @@ package org.feoearth.coda
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
@@ -19,6 +20,10 @@ internal object PlayerIcons {
     val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
     val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")
     val Volume = glyph("Volume", "M2,9 H6 L12,4 V20 L6,15 H2 Z M15,7 Q21,12 15,17 L14,15.5 Q18.5,12 14,8.5 Z M17,4 Q26,12 17,20 L16,18.5 Q23,12 16,5.5 Z")
+    val Star = ImageVector.Builder("Star", 24.dp, 24.dp, 24f, 24f).apply {
+        addPath(PathParser().parsePathString("M12,2.8 L14.9,8.7 L21.4,9.6 L16.7,14.2 L17.8,20.7 L12,17.7 L6.2,20.7 L7.3,14.2 L2.6,9.6 L9.1,8.7 Z").toNodes(),
+            stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f, strokeLineJoin = StrokeJoin.Round)
+    }.build()
 
     private fun glyph(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
         addPath(PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black))

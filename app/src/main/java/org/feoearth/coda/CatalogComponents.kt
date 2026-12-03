@@ -1,0 +1,230 @@
+package org.feoearth.coda
+
+import android.animation.ValueAnimator
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.util.Locale
+
+// Coda's shared cover and track layout metrics from DesignSystem/Theme.swift.
+internal val CatalogCoverSize = 178.dp
+internal val CatalogCoverRadius = 22.dp
+
+internal fun catalogInset(wide: Boolean) = if (wide) 24.dp else 20.dp
+
+internal fun dateOf(timestamp: Long): LocalDate? =
+    timestamp.takeIf { it > 0 }?.let { Instant.ofEpochMilli(it).atOffset(ZoneOffset.UTC).toLocalDate() }
+
+internal val CatalogEntry.isEPOrSingle: Boolean
+    get() {
+        val type = releaseType.orEmpty().lowercase(Locale.ROOT)
+        return when {
+            "ep" in type || "single" in type || "单曲" in type -> true
+            "album" in type || "专辑" in type -> false
+            else -> trackCount == 1
+        }
+    }
+
+internal fun playCountText(count: Long): String = when {
+    count >= 1_000_000 -> String.format(Locale.ROOT, "%.1fM", count / 1_000_000.0)
+    count >= 1_000 -> String.format(Locale.ROOT, "%.1fK", count / 1_000.0)
+    else -> count.toString()
+}
+
+@Composable
+internal fun CatalogSectionHeader(title: String, modifier: Modifier = Modifier, open: (() -> Unit)? = null) {
+    Row(
+        modifier.then(if (open == null) Modifier else Modifier.clickable(onClick = open)).heightIn(min = 44.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.semantics { heading() }, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        if (open != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(17.dp),
+            tint = MaterialTheme.colorScheme.primary)
+    }
+}
+
+@Composable
+internal fun CatalogBackBar(origin: String, title: String? = null, back: () -> Unit) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+        if (title != null) Text(title, Modifier.align(Alignment.Center).padding(horizontal = 104.dp).semantics { heading() },
+            fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(
+            Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = back).heightIn(min = 44.dp)
+                .widthIn(max = 132.dp).padding(start = 8.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "返回", Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
+            if (origin.isNotBlank()) Text(origin, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+internal fun CatalogCoverCard(
+    entry: CatalogEntry,
+    modifier: Modifier,
+    open: (CatalogEntry) -> Unit,
+    subtitle: String? = null,
+    reserveTitleSpace: Boolean = false,
+) {
+    val artist = entry.kind == CatalogKind.Artists
+    Column(
+        modifier.clip(RoundedCornerShape(8.dp)).clickable { open(entry) },
+        horizontalAlignment = if (artist) Alignment.CenterHorizontally else Alignment.Start,
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+            Artwork(entry.displayTrack(), Modifier.fillMaxSize(), CatalogCoverRadius, circular = artist)
+            if (entry.kind == CatalogKind.Playlists && entry.playCount > 0) {
+                Row(
+                    Modifier.align(Alignment.TopEnd).padding(8.dp).clip(CircleShape)
+                        .background(Color.Black.copy(alpha = .45f)).padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(PlayerIcons.Play, null, Modifier.size(8.dp), tint = Color.White)
+                    Text(playCountText(entry.playCount), color = Color.White, fontSize = 10.sp,
+                        lineHeight = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        Text(entry.title, Modifier.padding(top = 8.dp), fontSize = 17.sp, lineHeight = 22.sp,
+            fontWeight = FontWeight.SemiBold, minLines = if (reserveTitleSpace && !artist) 2 else 1,
+            maxLines = if (artist) 1 else 2, overflow = TextOverflow.Ellipsis)
+        if (!subtitle.isNullOrBlank()) Text(
+            subtitle, Modifier.padding(top = 4.dp), fontSize = 15.sp, lineHeight = 19.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+internal fun LazyListScope.catalogGrid(
+    entries: List<CatalogEntry>,
+    width: Dp,
+    inset: Dp,
+    open: (CatalogEntry) -> Unit,
+    subtitle: (CatalogEntry) -> String? = { null },
+) {
+    val columns = ((width - inset * 2 + 16.dp) / (CatalogCoverSize + 16.dp)).toInt().coerceAtLeast(2)
+    items((entries.size + columns - 1) / columns) { row ->
+        Row(Modifier.fillMaxWidth().padding(horizontal = inset).padding(bottom = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            repeat(columns) { column ->
+                val entry = entries.getOrNull(row * columns + column)
+                if (entry == null) Spacer(Modifier.weight(1f))
+                else CatalogCoverCard(entry, Modifier.weight(1f), open, subtitle(entry))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CatalogTrackShelf(tracks: List<Track>, model: CodaModel, wide: Boolean) {
+    val inset = catalogInset(wide) - 12.dp
+    val rowsPerColumn = 7
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val available = maxWidth - inset * 2
+        val columnWidth = when {
+            wide && maxWidth >= 700.dp -> (available - 24.dp) / 2
+            wide -> available
+            else -> available - 20.dp
+        }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = inset),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            items((tracks.size + rowsPerColumn - 1) / rowsPerColumn) { column ->
+                val first = column * rowsPerColumn
+                val end = (first + rowsPerColumn).coerceAtMost(tracks.size)
+                Column(Modifier.width(columnWidth.coerceAtLeast(1.dp))) {
+                    for (index in first until end) {
+                        TrackRow(tracks[index], model, { model.play(tracks, index) }, libraryStyle = true)
+                        if (index + 1 < end) CatalogTrackDivider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun LazyListScope.catalogTrackList(
+    tracks: List<Track>, model: CodaModel, width: Dp, wide: Boolean, remove: ((Track) -> Unit)? = null,
+) {
+    val columns = if (wide && width >= 700.dp) 2 else 1
+    val rows = (tracks.size + columns - 1) / columns
+    val inset = catalogInset(wide) - 12.dp
+    items(rows, key = { "track:${tracks[it].id}" }) { row ->
+        Row(Modifier.fillMaxWidth().padding(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+            repeat(columns) { column ->
+                val index = row + rows * column
+                val track = tracks.getOrNull(index)
+                if (track == null) Spacer(Modifier.weight(1f))
+                else Column(Modifier.weight(1f)) {
+                    TrackRow(track, model, { model.play(tracks, index) },
+                        remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true)
+                    if (row + 1 < rows && index + 1 < tracks.size) CatalogTrackDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CatalogTrackDivider() {
+    HorizontalDivider(Modifier.padding(start = 72.dp, end = 12.dp),
+        thickness = Dp.Hairline, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .09f))
+}
+
+@Composable
+internal fun PlayingIndicator(playing: Boolean, modifier: Modifier = Modifier) {
+    val motion = if (playing && ValueAnimator.areAnimatorsEnabled()) rememberInfiniteTransition(label = "Playing indicator") else null
+    val tint = MaterialTheme.colorScheme.primary
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
+        repeat(4) { index ->
+            val scale = motion?.animateFloat(.25f, 1f, infiniteRepeatable(
+                tween(320 + index * 53), repeatMode = RepeatMode.Reverse, initialStartOffset = StartOffset(index * 87),
+            ), label = "Playback bar")
+            Spacer(Modifier.size(2.dp, 12.dp).graphicsLayer {
+                scaleY = scale?.value ?: (.38f + (index % 3) * .21f)
+                transformOrigin = TransformOrigin(.5f, 1f)
+            }.background(tint, RoundedCornerShape(1.dp)))
+        }
+    }
+}

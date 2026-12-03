@@ -131,13 +131,32 @@ data class CatalogEntry(
     val owned: Boolean = false,
     val likedList: Boolean = false,
     val isChart: Boolean = false,
+    val playCount: Long = 0,
+    val trackCount: Int = 0,
+    val releaseTime: Long = 0,
+    val releaseType: String? = null,
 ) : java.io.Serializable {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
+
+    private companion object {
+        const val serialVersionUID = -6952089461989381340L
+    }
 }
 
 internal data class CatalogResults(val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList())
 internal const val ARTIST_ALBUM_PAGE_SIZE = 20
 internal data class CatalogPage(val entries: List<CatalogEntry>, val next: String? = null)
+internal data class CollectionDetails(
+    val tracks: List<Track> = emptyList(),
+    val title: String? = null,
+    val subtitle: String? = null,
+    val artwork: String? = null,
+    val avatar: String? = null,
+    val trackCount: Int? = null,
+    val albumCount: Int? = null,
+    val releaseTime: Long = 0,
+    val playCount: Long = 0,
+)
 
 data class NeteaseAccount(val id: Long, val nickname: String)
 internal data class LoginPoll(val code: Int, val cookies: Map<String, String>)
@@ -416,24 +435,50 @@ internal object Netease {
         return CatalogPage(entries(albums, CatalogKind.Albums), next)
     }
 
-    fun collection(entry: CatalogEntry, checkActive: () -> Unit): List<Track> {
+    fun collection(entry: CatalogEntry, checkActive: () -> Unit): List<Track> =
+        collectionDetails(entry, checkActive).tracks
+
+    fun collectionDetails(entry: CatalogEntry, checkActive: () -> Unit): CollectionDetails {
         val id = entry.id
         return when (entry.kind) {
-            CatalogKind.Albums -> tracks(request("/v1/album/$id", JSONObject()).optJSONArray("songs"))
-            CatalogKind.Artists -> tracks(request("/v1/artist/$id", JSONObject()).optJSONArray("hotSongs"))
-            CatalogKind.Playlists -> playlistTracks(id, checkActive)
-            CatalogKind.Songs -> emptyList()
+            CatalogKind.Albums -> {
+                val body = request("/v1/album/$id", JSONObject())
+                val album = body.optJSONObject("album")
+                val artist = album?.optJSONObject("artist")
+                CollectionDetails(
+                    tracks(body.optJSONArray("songs")), title = album?.stringOrNull("name"),
+                    subtitle = artist?.stringOrNull("name"), artwork = album?.artworkUrl(),
+                    avatar = artist?.artworkUrl(), releaseTime = album?.optLong("publishTime") ?: 0,
+                )
+            }
+            CatalogKind.Artists -> {
+                val body = request("/v1/artist/$id", JSONObject())
+                val artist = body.optJSONObject("artist")
+                CollectionDetails(
+                    tracks(body.optJSONArray("hotSongs")), title = artist?.stringOrNull("name"),
+                    subtitle = artist?.aliases(), artwork = artist?.artworkUrl(),
+                    trackCount = artist?.optInt("musicSize", -1)?.takeIf { it >= 0 },
+                    albumCount = artist?.optInt("albumSize", -1)?.takeIf { it >= 0 },
+                )
+            }
+            CatalogKind.Playlists -> playlistDetails(id, checkActive)
+            CatalogKind.Songs -> CollectionDetails()
         }
     }
 
-    private fun playlistTracks(id: Long, checkActive: () -> Unit): List<Track> {
+    private fun playlistDetails(id: Long, checkActive: () -> Unit): CollectionDetails {
         val cookies = session
         val playlist = request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0), cookies)
             .optJSONObject("playlist") ?: throw IOException("网易云歌单详情响应不完整")
-        return resolvePlaylistTracks(playlist) {
+        val songs = resolvePlaylistTracks(playlist) {
             checkActive()
             songDetails(it, cookies)
         }
+        val creator = playlist.optJSONObject("creator")
+        return CollectionDetails(
+            songs, title = playlist.stringOrNull("name"), subtitle = creator?.stringOrNull("nickname"),
+            artwork = playlist.artworkUrl(), avatar = creator?.artworkUrl(), playCount = playlist.optLong("playCount"),
+        )
     }
 
     internal fun resolvePlaylistTracks(playlist: JSONObject, load: (List<Long>) -> List<Track>): List<Track> {
@@ -469,19 +514,30 @@ internal object Netease {
             val item = items?.optJSONObject(index) ?: return@mapNotNull null
             val id = item.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
             val title = item.stringOrNull("name") ?: return@mapNotNull null
-            val cover = item.stringOrNull("coverImgUrl") ?: item.stringOrNull("picUrl") ?: item.stringOrNull("cover") ?: item.stringOrNull("avatar") ?: item.stringOrNull("img1v1Url")
             val artists = item.optJSONArray("artists")
-            val subtitle = item.optJSONObject("artist")?.stringOrNull("name")
+            val subtitle = (if (kind == CatalogKind.Artists) item.aliases() else null)
+                ?: item.optJSONObject("artist")?.stringOrNull("name")
                 ?: (0 until (artists?.length() ?: 0)).mapNotNull {
                     artists?.optJSONObject(it)?.stringOrNull("name")
                 }.joinToString(" / ").takeIf(String::isNotBlank)
                 ?: item.optJSONObject("creator")?.optString("nickname")
                 ?: item.stringOrNull("updateFrequency").orEmpty()
             val creatorID = item.optLong("userId", item.optJSONObject("creator")?.optLong("userId") ?: 0L)
-            CatalogEntry(id, title, subtitle, cover?.replaceFirst("http://", "https://"), kind,
+            CatalogEntry(id, title, subtitle, item.artworkUrl(), kind,
                 owned = ownerID != null && creatorID == ownerID,
-                likedList = item.optInt("specialType") == 5)
+                likedList = item.optInt("specialType") == 5,
+                playCount = item.optLong("playCount"), trackCount = item.optInt("size", item.optInt("trackCount")),
+                releaseTime = item.optLong("publishTime"), releaseType = item.stringOrNull("subType"))
         }.distinctBy(CatalogEntry::id)
+
+    private fun JSONObject.artworkUrl(): String? = sequenceOf("coverImgUrl", "picUrl", "cover", "avatarUrl", "avatar", "img1v1Url")
+        .firstNotNullOfOrNull(::stringOrNull)?.replaceFirst("http://", "https://")
+
+    private fun JSONObject.aliases(): String? {
+        val aliases = optJSONArray("alias") ?: optJSONArray("alia") ?: return null
+        return (0 until aliases.length()).mapNotNull { index -> aliases.optString(index).takeIf(String::isNotBlank) }
+            .joinToString(" / ").takeIf(String::isNotBlank)
+    }
 
     fun stream(id: Long): URI = stream(id, AudioQuality.Standard)
 

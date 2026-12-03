@@ -138,7 +138,9 @@ internal object QQMusic {
                 row.string("singerName").takeUnless { artist }
                     ?: (row.opt("singer") as? String)?.trim().orEmpty()
             }
-        return CatalogEntry(id, title, subtitle, artwork, kind, MusicProvider.QQ, remoteKey = mid)
+        return CatalogEntry(id, title, subtitle, artwork, kind, MusicProvider.QQ, remoteKey = mid,
+            trackCount = row.string("totalNum", "songnum", "songNum")?.toIntOrNull() ?: 0,
+            releaseType = row.string("albumType"))
     }
 
     private fun photo(value: String?): String? {
