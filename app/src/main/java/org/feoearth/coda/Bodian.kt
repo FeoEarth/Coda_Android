@@ -70,14 +70,14 @@ internal object Bodian {
         return rows.mapNotNull(::song).distinctBy(Track::id)
     }
 
-    fun artistAlbumPage(id: Long, page: Int): ArtistAlbumPage {
+    fun artistAlbumPage(id: Long, page: Int): CatalogPage {
         val body = data("service/artist/album/$id", mapOf("pn" to page.toString(),
             "rn" to ARTIST_ALBUM_PAGE_SIZE.toString()), account = emptyMap())
         val total = body.optInt("total", -1)
         val rows = body.rows("resultList")
         val more = if (total >= 0) page * ARTIST_ALBUM_PAGE_SIZE < total else rows.size == ARTIST_ALBUM_PAGE_SIZE
         val next = (page + 1).toString().takeIf { rows.isNotEmpty() && more }
-        return ArtistAlbumPage(rows.mapNotNull { entry(it, CatalogKind.Albums) }.distinctBy(CatalogEntry::id), next)
+        return CatalogPage(rows.mapNotNull { entry(it, CatalogKind.Albums) }.distinctBy(CatalogEntry::id), next)
     }
 
     fun qrKey(): String = call("/api/ucenter/login/qrCode", signed = true, account = emptyMap())

@@ -137,7 +137,7 @@ data class CatalogEntry(
 
 internal data class CatalogResults(val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList())
 internal const val ARTIST_ALBUM_PAGE_SIZE = 20
-internal data class ArtistAlbumPage(val entries: List<CatalogEntry>, val next: String? = null)
+internal data class CatalogPage(val entries: List<CatalogEntry>, val next: String? = null)
 
 data class NeteaseAccount(val id: Long, val nickname: String)
 internal data class LoginPoll(val code: Int, val cookies: Map<String, String>)
@@ -341,6 +341,20 @@ internal object Netease {
             .optJSONArray("result"), CatalogKind.Playlists,
     )
 
+    fun explorePlaylists(category: String, cursor: Long): CatalogPage {
+        val quality = category == "精品歌单"
+        val size = 50
+        val path = if (quality) "/playlist/highquality/list" else "/playlist/list"
+        val payload = JSONObject().put("cat", if (quality) "全部" else category).put("limit", size).put("total", true)
+        if (quality) payload.put("lasttime", cursor) else payload.put("order", "hot").put("offset", cursor)
+        val body = request(path, payload, cookies = emptyMap())
+        val rows = body.optJSONArray("playlists") ?: throw IOException("网易云歌单目录响应不完整")
+        val next = if (quality) body.optLong("lasttime") else cursor + size
+        val more = rows.length() > 0 && body.optBoolean("more") &&
+            if (quality) next > 0 && next != cursor else next < 500
+        return CatalogPage(entries(rows, CatalogKind.Playlists), next.toString().takeIf { more })
+    }
+
     fun radarPlaylists(): List<CatalogEntry> = radarEntries(request("/pc/customize/block/page", JSONObject().put("newStyle", true)))
 
     internal fun radarEntries(response: JSONObject): List<CatalogEntry> =
@@ -394,12 +408,12 @@ internal object Netease {
     fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
         .map { it.copy(isChart = true) }
 
-    fun artistAlbumPage(id: Long, offset: Int): ArtistAlbumPage {
+    fun artistAlbumPage(id: Long, offset: Int): CatalogPage {
         val body = request("/artist/albums/$id", JSONObject().put("limit", ARTIST_ALBUM_PAGE_SIZE)
             .put("offset", offset).put("total", true))
         val albums = body.optJSONArray("hotAlbums") ?: throw IOException("网易云专辑列表响应不完整")
         val next = (offset + albums.length()).toString().takeIf { albums.length() > 0 && body.optBoolean("more") }
-        return ArtistAlbumPage(entries(albums, CatalogKind.Albums), next)
+        return CatalogPage(entries(albums, CatalogKind.Albums), next)
     }
 
     fun collection(entry: CatalogEntry, checkActive: () -> Unit): List<Track> {

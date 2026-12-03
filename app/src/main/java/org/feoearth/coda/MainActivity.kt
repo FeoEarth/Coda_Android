@@ -76,18 +76,20 @@ data class DiscoveryState(
     val loading: Boolean = false, val error: String? = null,
 )
 
-internal data class ArtistAlbumState(
+internal data class CatalogPageState(
     val entries: List<CatalogEntry> = emptyList(),
     val next: String? = null,
     val loaded: Set<String?> = emptySet(),
     val loading: Boolean = false,
     val error: Boolean = false,
 ) {
-    fun append(page: ArtistAlbumPage): ArtistAlbumState {
+    val canLoadMore: Boolean get() = !loading && (error || next != null)
+
+    fun append(page: CatalogPage): CatalogPageState {
         val visited = loaded + next
         val merged = (entries + page.entries).distinctBy { it.remoteKey ?: it.id.toString() }
         val nextPage = page.next?.takeIf { it !in visited && (merged.size > entries.size || page.entries.isEmpty()) }
-        return ArtistAlbumState(entries = merged, next = nextPage, loaded = visited)
+        return CatalogPageState(entries = merged, next = nextPage, loaded = visited)
     }
 }
 
@@ -163,7 +165,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
     private val collections = mutableStateMapOf<CatalogEntry, DiscoveryState>()
     private val artistAlbumJobs = mutableMapOf<CatalogEntry, Job>()
-    private val artistAlbums = mutableStateMapOf<CatalogEntry, ArtistAlbumState>()
+    private val artistAlbums = mutableStateMapOf<CatalogEntry, CatalogPageState>()
+    private val explorePlaylists = mutableStateMapOf<String, CatalogPageState>()
     private var lyricTrack: String? = null
 
     private var controller: MediaController? = null
@@ -823,6 +826,26 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    internal fun explorePlaylistContent(category: String): CatalogPageState =
+        explorePlaylists[category] ?: CatalogPageState(loading = true)
+
+    internal fun loadExplorePlaylists(category: String, more: Boolean = false) {
+        val cached = explorePlaylists[category]
+        if (cached != null && (!more || !cached.canLoadMore)) return
+        val state = cached ?: CatalogPageState()
+        explorePlaylists[category] = state.copy(loading = true, error = false)
+        viewModelScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { Netease.explorePlaylists(category, state.next?.toLong() ?: 0L) }
+                explorePlaylists[category] = state.append(page)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                explorePlaylists[category] = state.copy(error = true)
+            }
+        }
+    }
+
     internal fun subscriptionContent(kind: CatalogKind): DiscoveryState =
         subscriptions[kind] ?: DiscoveryState(loading = account != null)
 
@@ -1195,14 +1218,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    internal fun artistAlbumContent(entry: CatalogEntry): ArtistAlbumState =
-        artistAlbums[entry] ?: ArtistAlbumState(loading = true)
+    internal fun artistAlbumContent(entry: CatalogEntry): CatalogPageState =
+        artistAlbums[entry] ?: CatalogPageState(loading = true)
 
     internal fun loadArtistAlbums(entry: CatalogEntry, more: Boolean = false) {
         if (!entry.hasArtistDiscography) return
         val cached = artistAlbums[entry]
-        if (cached != null && (!more || cached.loading || (!cached.error && cached.next == null))) return
-        val state = cached ?: ArtistAlbumState()
+        if (cached != null && (!more || !cached.canLoadMore)) return
+        val state = cached ?: CatalogPageState()
         val next = state.next
         artistAlbums[entry] = state.copy(loading = true, error = false)
         artistAlbumJobs[entry] = viewModelScope.launch {
@@ -1213,7 +1236,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         MusicProvider.QQ -> QQMusic.artistAlbumPage(entry, next?.toInt() ?: 0)
                         MusicProvider.Qishui -> Qishui.artistAlbumPage(entry, next.orEmpty())
                         MusicProvider.Bodian -> Bodian.artistAlbumPage(entry.id, next?.toInt() ?: 1)
-                        MusicProvider.Kugou -> ArtistAlbumPage(Kugou.artistAlbums(entry))
+                        MusicProvider.Kugou -> CatalogPage(Kugou.artistAlbums(entry))
                     }
                 }
                 artistAlbums[entry] = state.append(page)

@@ -746,7 +746,7 @@ private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun ArtistDiscography(state: ArtistAlbumState, open: (CatalogEntry) -> Unit, loadMore: () -> Unit) {
+private fun ArtistDiscography(state: CatalogPageState, open: (CatalogEntry) -> Unit, loadMore: () -> Unit) {
     SectionTitle("专辑")
     if (state.entries.isNotEmpty()) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

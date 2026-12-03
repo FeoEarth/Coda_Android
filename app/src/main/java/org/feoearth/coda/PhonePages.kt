@@ -43,6 +43,12 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
     Home("推荐", Icons.Default.Home), Explore("探索", Icons.Default.Search), Library("我的", Icons.Default.AccountCircle)
 }
 
+private val neteaseExploreCategories = listOf(
+    "全部", "推荐歌单", "精品歌单", "排行榜", "官方", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐",
+    "说唱", "爵士", "古典", "影视原声", "ACG", "古风", "怀旧", "治愈", "放松", "伤感", "快乐",
+    "学习", "工作", "运动", "驾车", "夜晚",
+)
+
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), Daily("每日推荐"), Radio("私人漫游"),
     Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), OnlineHistory("云端最近播放"), ListeningRank("听歌排行"),
@@ -106,6 +112,13 @@ internal fun PhonePages(
         if (tab == PhoneTab.Home && page == null && trending != null) model.loadChartPreview(trending)
     }
     pageStates.SaveableStateProvider("${tab.name}/${page?.name.orEmpty()}/${provider.name}") {
+        var exploreCategory by rememberSaveable { mutableStateOf("全部") }
+        LaunchedEffect(query.isBlank(), exploreCategory) {
+            if (tab == PhoneTab.Explore && page == null && provider == MusicProvider.Netease && query.isBlank() &&
+                exploreCategory != "推荐歌单" && exploreCategory != "排行榜") {
+                model.loadExplorePlaylists(exploreCategory)
+            }
+        }
         Column(Modifier.widthIn(max = 700.dp).fillMaxSize()) {
             if (page != null) BackLabel(tab.title, onBack)
             if (page == PhonePage.Downloads) {
@@ -296,16 +309,13 @@ internal fun PhonePages(
                                 keywords.isEmpty() -> MutedText("没有找到相关联想")
                             }
                         } else if (!hasQuery) {
-                            item {
-                                val playlists = provider == MusicProvider.Netease
-                                SectionTitle(if (playlists) "全部" else "排行榜") {
-                                    onPage(if (playlists) PhonePage.Playlists else PhonePage.Charts)
+                            if (provider == MusicProvider.Netease) {
+                                neteaseExplore(model, exploreCategory, { exploreCategory = it }, onCollection)
+                            } else {
+                                item { SectionTitle("排行榜") { onPage(PhonePage.Charts) } }
+                                catalogRows(model.charts, onCollection) {
+                                    FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                                 }
-                            }
-                            if (provider == MusicProvider.Netease) catalogRows(model.discovery.entries, onCollection) {
-                                FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
-                            } else catalogRows(model.charts, onCollection) {
-                                FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                             }
                         } else {
                             item {
@@ -466,6 +476,37 @@ private fun LazyListScope.listeningRows(model: CodaModel, period: ListeningPerio
 private fun LazyListScope.trackRows(tracks: List<Track>, model: CodaModel, allowRemoval: Boolean = false) {
     itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
         TrackRow(track, model, { model.play(tracks, index) }, if (allowRemoval) ({ model.removeLocal(track) }) else null)
+    }
+}
+
+private fun LazyListScope.neteaseExplore(
+    model: CodaModel, category: String, select: (String) -> Unit, open: (CatalogEntry) -> Unit,
+) {
+    item {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            itemsIndexed(neteaseExploreCategories, key = { _, value -> value }) { _, value ->
+                FilterChip(selected = value == category, onClick = { select(value) }, label = { Text(value) })
+            }
+        }
+    }
+    when (category) {
+        "排行榜" -> catalogRows(model.charts, open) {
+            FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(MusicProvider.Netease) }
+        }
+        "推荐歌单" -> catalogRows(model.discovery.entries, open) {
+            FeedStatus(model.discovery.loading, model.discovery.error != null, "暂无推荐歌单") { model.loadDiscovery("歌单推荐", true) }
+        }
+        else -> {
+            val state = model.explorePlaylistContent(category)
+            val loadMore = { model.loadExplorePlaylists(category, more = true) }
+            catalogRows(state.entries, open) { FeedStatus(state.loading, state.error, "暂无歌单", loadMore) }
+            if (state.entries.isNotEmpty()) item {
+                when {
+                    state.loading || state.error -> FeedStatus(state.loading, state.error, "", loadMore)
+                    state.next != null -> TextButton(onClick = loadMore) { Text("加载更多歌单") }
+                }
+            }
+        }
     }
 }
 

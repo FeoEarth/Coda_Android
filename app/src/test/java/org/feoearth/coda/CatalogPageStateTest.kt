@@ -5,14 +5,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-class ArtistAlbumStateTest {
+class CatalogPageStateTest {
     private val first = CatalogEntry(1, "第一张", "", null, CatalogKind.Albums)
     private val second = CatalogEntry(2, "第二张", "", null, CatalogKind.Albums)
 
     @Test
     fun pagesKeepOrderAndSkipDuplicateAlbums() {
-        val pageOne = ArtistAlbumState().append(ArtistAlbumPage(listOf(first), "20"))
-        val pageTwo = pageOne.append(ArtistAlbumPage(listOf(first, second), "40"))
+        val pageOne = CatalogPageState().append(CatalogPage(listOf(first), "20"))
+        val pageTwo = pageOne.append(CatalogPage(listOf(first, second), "40"))
 
         assertEquals(listOf(first, second), pageTwo.entries)
         assertEquals("40", pageTwo.next)
@@ -20,9 +20,9 @@ class ArtistAlbumStateTest {
 
     @Test
     fun repeatingCursorDoesNotAllowAnotherRequest() {
-        val pageOne = ArtistAlbumState().append(ArtistAlbumPage(listOf(first), "a"))
-        val pageTwo = pageOne.append(ArtistAlbumPage(listOf(second), "b"))
-        val pageThree = pageTwo.append(ArtistAlbumPage(emptyList(), "a"))
+        val pageOne = CatalogPageState().append(CatalogPage(listOf(first), "a"))
+        val pageTwo = pageOne.append(CatalogPage(listOf(second), "b"))
+        val pageThree = pageTwo.append(CatalogPage(emptyList(), "a"))
 
         assertEquals(listOf(first, second), pageThree.entries)
         assertNull(pageThree.next)

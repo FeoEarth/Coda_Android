@@ -287,7 +287,7 @@ internal object QQMusic {
         return tracksByID.values.toList()
     }
 
-    fun artistAlbumPage(entry: CatalogEntry, offset: Int): ArtistAlbumPage {
+    fun artistAlbumPage(entry: CatalogEntry, offset: Int): CatalogPage {
         val mid = entry.remoteKey?.takeIf(midFormat::matches) ?: throw IOException("QQ 音乐歌手缺少编号")
         val result = publicOperation("music.musichallAlbum.AlbumListServer", "GetAlbumList", JSONObject()
             .put("singerMid", mid).put("order", 1).put("begin", offset).put("num", ARTIST_ALBUM_PAGE_SIZE))
@@ -296,7 +296,7 @@ internal object QQMusic {
             catalogEntry(raw.optJSONObject("albumInfo") ?: raw, CatalogKind.Albums)?.copy(subtitle = entry.title)
         })
         val next = (offset + rows.length()).toString().takeIf { rows.length() == ARTIST_ALBUM_PAGE_SIZE }
-        return ArtistAlbumPage(albums, next)
+        return CatalogPage(albums, next)
     }
 
     private fun tracks(songs: JSONArray?): List<Track> =

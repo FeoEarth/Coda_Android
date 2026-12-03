@@ -139,18 +139,18 @@ internal object Qishui {
         return (tracks + more).distinctBy(Track::id).take(50)
     }
 
-    fun artistAlbumPage(entry: CatalogEntry, cursor: String): ArtistAlbumPage {
+    fun artistAlbumPage(entry: CatalogEntry, cursor: String): CatalogPage {
         val body = get("$pc/luna/pc/artists/${entry.id}/albums", mapOf("aid" to "386088", "cursor" to cursor, "count" to "50"),
             agent = keywordAgent)
         return parseArtistAlbumPage(entry, cursor, body)
     }
 
-    internal fun parseArtistAlbumPage(entry: CatalogEntry, cursor: String, body: JSONObject): ArtistAlbumPage {
+    internal fun parseArtistAlbumPage(entry: CatalogEntry, cursor: String, body: JSONObject): CatalogPage {
         val returnedCursor = body.text("next_cursor")
         val status = body.optJSONObject("status_info")
         if (!body.has("albums") && status != null && status.optInt("status_code") == 0 && body.optInt("status_code") == 0 &&
             !body.flag("has_more") && (returnedCursor == null || returnedCursor == "0" || returnedCursor == cursor)) {
-            return ArtistAlbumPage(emptyList())
+            return CatalogPage(emptyList())
         }
         val albums = body.optJSONArray("albums") ?: throw IOException("汽水音乐专辑列表响应不完整")
         val entries = albums.objects().mapNotNull { row ->
@@ -162,7 +162,7 @@ internal object Qishui {
         val next = returnedCursor?.takeIf {
             it != "0" && it != cursor && albums.length() > 0 && (!body.has("has_more") || body.flag("has_more"))
         }
-        return ArtistAlbumPage(entries, next)
+        return CatalogPage(entries, next)
     }
 
     fun account(session: Map<String, String>): Pair<Map<String, String>, List<CatalogEntry>> {
