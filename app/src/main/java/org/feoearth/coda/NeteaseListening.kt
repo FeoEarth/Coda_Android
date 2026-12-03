@@ -4,7 +4,13 @@ import org.json.JSONObject
 
 internal enum class ListeningPeriod { Recent, Week, Overall }
 
+internal val MusicProvider.hasOnlineHistory: Boolean get() = this != MusicProvider.QQ
+
 internal data class ListeningEntry(val track: Track, val count: Int? = null, val playedAtMillis: Long? = null)
+
+internal fun playedAtMillis(timestamp: Double): Long? =
+    timestamp.takeIf { it.isFinite() && it > 0 && it < 100_000_000_000_000.0 }
+        ?.let { (if (it > 10_000_000_000.0) it else it * 1_000).toLong() }
 
 internal data class ListeningStatistics(
     val level: Int?, val songs: Int?, val follows: Int?, val followers: Int?, val playlists: Int?,
@@ -33,9 +39,7 @@ internal object NeteaseListening {
     internal fun recent(response: JSONObject): List<ListeningEntry> =
         response.optJSONObject("data")?.optJSONArray("list").objects().mapNotNull { row ->
             val song = row.optJSONObject("data")?.takeIf { it.optLong("id") > 0 } ?: return@mapNotNull null
-            val raw = row.optDouble("playTime").takeIf { it.isFinite() && it > 0 }
-            val time = raw?.let { (if (it > 10_000_000_000.0) it else it * 1_000).toLong() }
-            ListeningEntry(Track.fromNetease(song), playedAtMillis = time)
+            ListeningEntry(Track.fromNetease(song), playedAtMillis = playedAtMillis(row.optDouble("playTime")))
         }.sortedByDescending { it.playedAtMillis }
 
     internal fun rank(response: JSONObject, week: Boolean): List<ListeningEntry> =

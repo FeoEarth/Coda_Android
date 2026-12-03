@@ -239,8 +239,13 @@ internal object Kugou {
         val id = data.first("userid", "user_id", "uid", "kugooid")?.takeIf {
             it.toLongOrNull()?.let { value -> value > 0 } == true
         }
-        if (id != null && token != null) return LoginPoll(803,
-            mapOf("userid" to id, "token" to token, "nickname" to data.first("nickname", "nick", "username").orEmpty()))
+        if (id != null && token != null) return LoginPoll(803, buildMap {
+            put("userid", id)
+            put("token", token)
+            put("nickname", data.first("nickname", "nick", "username").orEmpty())
+            val avatar = data.first("avatar", "pic", "headimg", "headurl")?.replace("{size}", "240")
+            https(avatar)?.toASCIIString()?.let { put("avatar", it) }
+        })
         val code = when (data.optInt("status", response.optInt("status"))) { 2 -> 802; 3 -> 800; else -> 801 }
         return LoginPoll(code, emptyMap())
     }
@@ -258,10 +263,42 @@ internal object Kugou {
             val listID = item.first("listid", "list_id", "specialid", "id")?.toLongOrNull()?.takeIf { it > 0 }
                 ?: return@mapNotNull null
             val title = item.first("name", "listname", "list_name", "specialname") ?: return@mapNotNull null
-            CatalogEntry(listID, title, "", https(item.first("pic", "img", "image"))?.toString(),
+            val count = item.first("count", "song_count", "total", "file_count", "songcount")?.toIntOrNull() ?: 0
+            CatalogEntry(listID, title, "", https(item.first("pic", "img", "image")?.replace("{size}", "240"))?.toString(),
                 CatalogKind.Playlists, MusicProvider.Kugou, remoteKey = item.first("create_gid", "createGid")
-                    ?.takeIf(collectionKeyFormat::matches))
+                    ?.takeIf(collectionKeyFormat::matches), trackCount = count)
         }.distinctBy(CatalogEntry::id)
+    }
+
+    fun recentPlays(account: Map<String, String>): List<ListeningEntry> {
+        val uid = account["userid"]?.toLongOrNull()?.takeIf { it > 0 } ?: throw IOException("请登录酷狗音乐")
+        val token = account["token"]?.takeIf(String::isNotBlank) ?: throw IOException("请登录酷狗音乐")
+        val plays = linkedMapOf<String, ListeningEntry>()
+        val cursors = mutableSetOf<String>()
+        var cursor: String? = null
+        repeat(20) {
+            val body = JSONObject().put("userid", uid).put("token", token)
+                .put("source_classify", "app").put("to_subdivide_sr", 1).put("bp", cursor)
+            val response = request("/playhistory/v1/get_songs", emptyMap(), body, account = account)
+            val page = response.optJSONObject("data")
+            val rows = page?.optJSONArray("songs")
+            if (response.optInt("status") != 1 || response.optInt("error_code") != 0 || page == null || rows == null) {
+                throw IOException("酷狗历史记录读取失败")
+            }
+            for (row in rows.objects()) {
+                val info = row.optJSONObject("info") ?: continue
+                val time = playedAtMillis(row.optDouble("ot")) ?: continue
+                if (!info.has("mixsongid")) info.put("mixsongid", row.opt("mxid"))
+                val track = track(info) ?: continue
+                val duration = info.first("duration", "timelen")?.toLongOrNull()?.coerceAtLeast(0) ?: track.duration
+                plays.putIfAbsent(track.id, ListeningEntry(track.copy(duration = duration), playedAtMillis = time))
+            }
+            val next = page.first("bp")
+            if (plays.size >= 500 || page.optInt("has_more") != 1 || rows.length() == 0 ||
+                next == null || !cursors.add(next)) return plays.values.sortedByDescending { it.playedAtMillis }.take(500)
+            cursor = next
+        }
+        return plays.values.sortedByDescending { it.playedAtMillis }.take(500)
     }
 
     fun collection(entry: CatalogEntry): List<Track> {

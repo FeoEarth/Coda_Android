@@ -1,0 +1,344 @@
+package org.feoearth.coda
+
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.text.NumberFormat
+
+@Composable
+internal fun LibraryProfile(
+    model: CodaModel, bottom: Dp, onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit,
+    onAccount: () -> Unit, onSettings: () -> Unit, onSignOut: () -> Unit,
+) {
+    val provider = model.selectedProvider
+    val netease = provider == MusicProvider.Netease
+    val nickname = model.profileNickname(provider)
+    val playlists = model.profilePlaylists()
+    val classified = provider.separatesSavedPlaylists
+    val stats = model.listeningStatistics
+    val number = NumberFormat.getIntegerInstance()
+    fun count(value: Int?): String = value?.let(number::format) ?: "—"
+    val login = "登录${provider.label}"
+    val subtitle = when {
+        nickname == null -> login
+        netease -> "Lv.${stats?.level ?: "—"} · 累计听歌 ${count(stats?.songs)} 首"
+        else -> provider.label
+    }
+    val metadata = when {
+        nickname == null -> "同步我喜欢的音乐、歌单与收藏"
+        netease -> "${count(stats?.follows)} 关注 · ${count(stats?.followers)} 粉丝 · ${count(stats?.playlists)} 歌单"
+        else -> "${number.format(playlists.size)} 个歌单"
+    }
+    LaunchedEffect(provider, model.subscriptionSessionVersion) {
+        if (netease) {
+            model.loadListeningStatistics()
+            model.loadSubscriptions(CatalogKind.Albums)
+            model.loadSubscriptions(CatalogKind.Artists)
+        }
+    }
+    var creating by rememberSaveable { mutableStateOf(false) }
+    if (creating && netease && nickname != null) CreateCloudPlaylistDialog(model) { creating = false }
+    val scroll = rememberLazyListState()
+    val compactTitle by remember { derivedStateOf { scroll.firstVisibleItemIndex > 0 } }
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
+            Crossfade(compactTitle, animationSpec = tween(160), label = "Library navigation title") { visible ->
+                if (visible) Text("我的", Modifier.semantics { heading() }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
+            IconButton(onClick = onSettings, modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)) {
+                Icon(Icons.Outlined.Settings, "设置", tint = MaterialTheme.colorScheme.onBackground)
+            }
+        }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val width = maxWidth
+            LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = bottom + 16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                item(key = "profile title") {
+                    Box(Modifier.padding(horizontal = catalogInset(false))) { PageTitle("我的", root = false) }
+                }
+                item(key = "profile header") {
+                    val cover = Track("profile:${provider.name}", nickname ?: "我的", subtitle,
+                        artwork = model.profileAvatar(provider))
+                    CoverDetailHero(cover, metadata, width, wide = false, circularArtwork = true, showsAvatar = false) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            if (nickname == null) TextButton(onClick = onAccount) { Text(login, fontSize = 17.sp) }
+                            ProfileActions(model, nickname != null, playlists.firstOrNull(CatalogEntry::likedList),
+                                onPage, onCollection, onAccount, onSignOut)
+                        }
+                    }
+                }
+                if (nickname != null) {
+                    item(key = PhonePage.CreatedPlaylists.name) {
+                        val created = playlists.forSection(PhonePage.CreatedPlaylists, classified)
+                        ProfileShelf(
+                            PhonePage.CreatedPlaylists.titleFor(provider), created, onCollection,
+                            open = { onPage(PhonePage.CreatedPlaylists) },
+                            empty = model.profilePlaylistStatus() ?: "暂无歌单",
+                            addPlaylist = { creating = true },
+                            canAddPlaylist = netease && !model.cloudLibraryUpdating,
+                        )
+                    }
+                    if (classified) item(key = PhonePage.SavedPlaylists.name) {
+                        ProfileShelf(PhonePage.SavedPlaylists.title,
+                            playlists.forSection(PhonePage.SavedPlaylists, classified), onCollection,
+                            { onPage(PhonePage.SavedPlaylists) }, "暂无收藏歌单")
+                    }
+                    if (netease) {
+                        item(key = PhonePage.SavedAlbums.name) {
+                            val saved = model.subscriptionContent(CatalogKind.Albums)
+                            ProfileShelf(PhonePage.SavedAlbums.title, saved.entries, onCollection,
+                                { onPage(PhonePage.SavedAlbums) }, saved.error ?: "还没有收藏专辑", loading = saved.loading)
+                        }
+                        item(key = PhonePage.FollowedArtists.name) {
+                            val saved = model.subscriptionContent(CatalogKind.Artists)
+                            ProfileShelf(PhonePage.FollowedArtists.title, saved.entries, onCollection,
+                                { onPage(PhonePage.FollowedArtists) }, saved.error ?: "还没有收藏歌手", loading = saved.loading)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileActions(
+    model: CodaModel, signedIn: Boolean, liked: CatalogEntry?,
+    onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, onAccount: () -> Unit, onSignOut: () -> Unit,
+) {
+    val provider = model.selectedProvider
+    val netease = provider == MusicProvider.Netease
+    val hasRecent = provider.hasOnlineHistory
+    var menu by remember { mutableStateOf(false) }
+    fun open(page: PhonePage, requiresLogin: Boolean = true) {
+        menu = false
+        if (requiresLogin && !signedIn) onAccount() else onPage(page)
+    }
+    DetailActionRow {
+        if (netease) DetailIconButton(PlayerIcons.Cloud, "云盘") { open(PhonePage.Cloud) }
+        DetailPrimaryButton(
+            if (hasRecent) "最近" else PhonePage.Favorites.title,
+            if (hasRecent) PlayerIcons.Clock else Icons.Default.Favorite,
+            Modifier.weight(1f), enabled = hasRecent || !signedIn || liked != null,
+        ) {
+            when {
+                hasRecent -> open(PhonePage.OnlineHistory)
+                liked != null -> onCollection(liked)
+                else -> onAccount()
+            }
+        }
+        Box {
+            DetailIconButton(PlayerIcons.More, "更多操作") { menu = true }
+            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                if (netease) DropdownMenuItem(
+                    text = { Text(PhonePage.ListeningRank.title) },
+                    leadingIcon = { Icon(PlayerIcons.PlayRanking, null) },
+                    onClick = { open(PhonePage.ListeningRank) },
+                )
+                DropdownMenuItem(text = { Text(PhonePage.Downloads.title) },
+                    leadingIcon = { Icon(PlayerIcons.Downloads, null) }, onClick = { open(PhonePage.Downloads, requiresLogin = false) })
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("本地收藏") }, leadingIcon = { Icon(Icons.Default.FavoriteBorder, null) },
+                    onClick = { open(PhonePage.Favorites, requiresLogin = false) })
+                DropdownMenuItem(text = { Text(PhonePage.History.title) }, leadingIcon = { Icon(PlayerIcons.Clock, null) },
+                    onClick = { open(PhonePage.History, requiresLogin = false) })
+                DropdownMenuItem(text = { Text(PhonePage.Files.title) }, leadingIcon = { Icon(PlayerIcons.Folder, null) },
+                    onClick = { open(PhonePage.Files, requiresLogin = false) })
+                if (signedIn) {
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ExitToApp, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = {
+                            menu = false
+                            if (netease) model.signOut() else model.signOutProvider(provider)
+                            onSignOut()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileShelf(
+    title: String, entries: List<CatalogEntry>, onCollection: (CatalogEntry) -> Unit, open: () -> Unit,
+    empty: String, loading: Boolean = false, addPlaylist: (() -> Unit)? = null, canAddPlaylist: Boolean = false,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            CatalogSectionHeader(title, Modifier.weight(1f, fill = false), open)
+            if (addPlaylist != null) {
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = addPlaylist, enabled = canAddPlaylist, modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Default.Add, "新建歌单", Modifier.size(18.dp))
+                }
+            }
+        }
+        if (entries.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = catalogInset(false)),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                items(entries, key = { it.remoteKey ?: it.id.toString() }) { entry ->
+                    val itemWidth = if (entry.kind == CatalogKind.Artists) 80.dp else CatalogCoverSize
+                    CatalogCoverCard(entry, Modifier.width(itemWidth), onCollection, profileCoverSubtitle(entry),
+                        reserveTitleSpace = entry.kind == CatalogKind.Playlists)
+                }
+            }
+        } else if (loading) {
+            FeedStatus(true, false, "") {}
+        } else {
+            Box(Modifier.padding(horizontal = 16.dp)) { MutedText(empty) }
+        }
+    }
+}
+
+@Composable
+internal fun LibrarySectionPage(
+    model: CodaModel, page: PhonePage, kind: CatalogKind?, bottom: Dp, wide: Boolean,
+    back: () -> Unit, onCollection: (CatalogEntry) -> Unit,
+) {
+    val provider = model.selectedProvider
+    val subscriptions = kind?.let(model::subscriptionContent)
+    val entries = subscriptions?.entries ?: model.profilePlaylists().forSection(page, provider.separatesSavedPlaylists)
+    Column(Modifier.fillMaxSize()) {
+        CatalogBackBar("我的", page.titleFor(provider), back)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val width = maxWidth
+            LazyColumn(contentPadding = PaddingValues(top = 16.dp, bottom = bottom + 16.dp)) {
+                if (entries.isEmpty() || subscriptions?.error != null) item {
+                    Box(Modifier.fillMaxWidth().heightIn(min = if (entries.isEmpty()) 300.dp else 0.dp),
+                        contentAlignment = Alignment.Center) {
+                        FeedStatus(
+                            subscriptions?.loading == true, subscriptions?.error != null,
+                            if (kind == null) model.profilePlaylistStatus() ?: "暂无内容" else "暂无内容",
+                        ) {
+                            if (kind != null) model.loadSubscriptions(kind, refresh = true)
+                        }
+                    }
+                }
+                catalogGrid(entries, width, catalogInset(wide), onCollection, artistSize = if (wide) 100.dp else 80.dp,
+                    reserveTitleSpace = kind == null, subtitle = ::profileCoverSubtitle)
+            }
+        }
+    }
+}
+
+private fun profileCoverSubtitle(entry: CatalogEntry): String? = when (entry.kind) {
+    CatalogKind.Playlists -> if (entry.trackCount > 0 || entry.provider == MusicProvider.Netease) "${entry.trackCount} 首" else null
+    CatalogKind.Albums -> entry.subtitle
+    else -> null
+}
+
+private val MusicProvider.separatesSavedPlaylists: Boolean
+    get() = this == MusicProvider.Netease || this == MusicProvider.QQ || this == MusicProvider.Bodian
+
+private fun List<CatalogEntry>.forSection(page: PhonePage, separatesSaved: Boolean): List<CatalogEntry> {
+    if (page == PhonePage.SavedPlaylists) return filterNot { it.owned || it.likedList }
+    val liked = firstOrNull(CatalogEntry::likedList)
+    return listOfNotNull(liked) + filter { it != liked && (!separatesSaved || it.owned) }
+}
+
+private fun CodaModel.profileNickname(provider: MusicProvider): String? =
+    if (provider == MusicProvider.Netease) account?.nickname else providerAccounts[provider]?.nickname
+
+private fun CodaModel.profileAvatar(provider: MusicProvider): String? =
+    if (provider == MusicProvider.Netease) account?.avatar else providerAccounts[provider]?.avatar
+
+private fun CodaModel.profilePlaylists(): List<CatalogEntry> =
+    if (selectedProvider == MusicProvider.Netease) cloudPlaylists else providerAccounts[selectedProvider]?.playlists.orEmpty()
+
+private fun CodaModel.profilePlaylistStatus(): String? =
+    if (selectedProvider == MusicProvider.Netease) accountStatus else providerAccounts[selectedProvider]?.status
+
+@Composable
+internal fun MusicAccountCards(
+    model: CodaModel, select: (MusicProvider) -> Unit, manage: (MusicProvider) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Text("账号管理", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        val providers = MusicProvider.entries.sortedBy { model.profileNickname(it) == null }
+        items(providers, key = { it.name }) { provider ->
+            val nickname = model.profileNickname(provider)
+            val current = provider == model.selectedProvider
+            val shape = RoundedCornerShape(16.dp)
+            Column(
+                Modifier.width(132.dp).clip(shape)
+                    .background(colors.surfaceVariant.copy(alpha = if (current) .9f else .45f))
+                    .border(1.dp, if (current) colors.primary.copy(alpha = .6f) else colors.outlineVariant, shape)
+                    .selectable(selected = current, role = Role.Button, onClick = { select(provider) })
+                    .padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.size(72.dp), contentAlignment = Alignment.Center) {
+                    if (nickname == null) {
+                        val border = colors.onSurfaceVariant.copy(alpha = .35f)
+                        Box(Modifier.matchParentSize().drawBehind {
+                            drawCircle(border, radius = (size.minDimension - 2.dp.toPx()) / 2,
+                                style = Stroke(width = 1.5.dp.toPx(),
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx()))))
+                        }, contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Person, null, Modifier.size(30.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
+                        }
+                    } else Artwork(
+                        Track("account:${provider.name}", nickname, "", artwork = model.profileAvatar(provider)),
+                        Modifier.fillMaxSize(), pixels = 144, circular = true,
+                    ) {
+                        Text(nickname.take(1), color = colors.onSurfaceVariant, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (current) {
+                        Box(Modifier.align(Alignment.BottomEnd).size(20.dp).background(colors.primary, CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Check, "使用中", Modifier.size(14.dp), tint = colors.onPrimary)
+                        }
+                    }
+                }
+                Text(nickname ?: if (current) "游客" else "未登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(provider.label, color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
+                Text(
+                    if (nickname == null) "登录" else "管理",
+                    Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = { manage(provider) })
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = colors.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}

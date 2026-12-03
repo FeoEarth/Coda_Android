@@ -120,6 +120,7 @@ data class ProviderAccountState(
     val nickname: String? = null, val playlists: List<CatalogEntry> = emptyList(), val qr: String? = null,
     val qrImage: ByteArray? = null,
     val status: String? = null, val working: Boolean = false,
+    val avatar: String? = null,
 )
 
 @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
@@ -151,8 +152,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var libraryUpdateJob: Job? = null
     private val subscriptionJobs = mutableMapOf<CatalogKind, Job>()
     private val subscriptions = mutableStateMapOf<CatalogKind, DiscoveryState>()
-    private val listeningJobs = mutableMapOf<ListeningPeriod, Job>()
-    private val listeningPages = mutableStateMapOf<ListeningPeriod, ListeningState>()
+    private val listeningJobs = mutableMapOf<Pair<MusicProvider, ListeningPeriod>, Job>()
+    private val listeningPages = mutableStateMapOf<Pair<MusicProvider, ListeningPeriod>, ListeningState>()
     private var listeningStatisticsJob: Job? = null
     internal var listeningStatistics by mutableStateOf<ListeningStatistics?>(null)
         private set
@@ -458,7 +459,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         applyProviderCredentials(provider, credentials)
         updateProviderAccount(provider) {
             it.copy(qr = null, qrImage = null, nickname = credentials["nickname"].orEmpty().ifBlank { "${provider.label}账号" },
-                status = "正在载入我的歌单")
+                status = "正在载入我的歌单", avatar = credentials["avatar"]?.takeIf { url -> url.startsWith("https://") })
         }
         val playlists = withContext(Dispatchers.IO) {
             when (provider) {
@@ -538,6 +539,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private fun applyProviderCredentials(provider: MusicProvider, credentials: Map<String, String>) {
+        if (provider.hasOnlineHistory && recentPlayCredentials(provider) != credentials) resetListeningPages(provider)
         when (provider) {
             MusicProvider.QQ -> QQMusic.credentials = credentials
             MusicProvider.Bodian -> Bodian.credentials = credentials
@@ -549,6 +551,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             MusicProvider.Qishui -> Qishui.credentials = credentials
             else -> Unit
         }
+    }
+
+    private fun recentPlayCredentials(provider: MusicProvider): Map<String, String> = when (provider) {
+        MusicProvider.Kugou -> Kugou.credentials
+        MusicProvider.Qishui -> Qishui.credentials
+        MusicProvider.Bodian -> Bodian.credentials
+        else -> emptyMap()
     }
 
     private fun updateProviderAccount(provider: MusicProvider, update: (ProviderAccountState) -> ProviderAccountState) {
@@ -568,7 +577,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 vault.storeProvider(provider, session.first)
                 applyProviderCredentials(provider, session.first)
                 updateProviderAccount(provider) {
-                    it.copy(nickname = session.first["nickname"], playlists = session.second,
+                    it.copy(nickname = session.first["nickname"], avatar = session.first["avatar"], playlists = session.second,
                         status = if (session.second.isEmpty()) "暂无云端歌单" else null)
                 }
             } catch (cancelled: CancellationException) {
@@ -857,9 +866,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         subscriptionJobs.values.forEach { it.cancel() }
         subscriptionJobs.clear()
         subscriptions.clear()
-        listeningJobs.values.forEach { it.cancel() }
-        listeningJobs.clear()
-        listeningPages.clear()
+        resetListeningPages(MusicProvider.Netease)
         listeningStatisticsJob?.cancel()
         listeningStatisticsJob = null
         listeningStatistics = null
@@ -873,33 +880,57 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         subscriptionSessionVersion += 1
     }
 
-    internal fun listeningContent(period: ListeningPeriod): ListeningState = listeningPages[period] ?: ListeningState()
+    private fun resetListeningPages(provider: MusicProvider) {
+        ListeningPeriod.entries.forEach { period ->
+            val key = provider to period
+            listeningJobs.remove(key)?.cancel()
+            listeningPages.remove(key)
+        }
+    }
+
+    internal fun listeningContent(period: ListeningPeriod): ListeningState =
+        listeningPages[selectedProvider to period] ?: ListeningState()
 
     internal fun loadListening(period: ListeningPeriod, refresh: Boolean = false) {
-        val scope = subscriptionSession ?: return
-        val existing = listeningPages[period]
+        val provider = selectedProvider
+        val netease = provider == MusicProvider.Netease
+        val scope = subscriptionSession.takeIf { netease }
+        val credentials = if (netease) emptyMap() else recentPlayCredentials(provider)
+        if (scope == null && (netease || period != ListeningPeriod.Recent || credentials.isEmpty())) return
+        val key = provider to period
+        val existing = listeningPages[key]
         val now = android.os.SystemClock.elapsedRealtime()
         if (!refresh && existing != null && (existing.loading || !existing.error && now - existing.loadedAt < 60_000)) return
-        listeningJobs.remove(period)?.cancel()
+        listeningJobs.remove(key)?.cancel()
         val entries = existing?.entries.orEmpty()
-        listeningPages[period] = ListeningState(entries)
-        listeningJobs[period] = viewModelScope.launch {
+        listeningPages[key] = ListeningState(entries)
+        fun isCurrent() = if (netease) subscriptionSession == scope else recentPlayCredentials(provider) == credentials
+        listeningJobs[key] = viewModelScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { NeteaseListening.entries(period, scope.first, scope.second) }
-                if (subscriptionSession == scope) {
-                    listeningPages[period] = ListeningState(result, loading = false,
+                val result = withContext(Dispatchers.IO) {
+                    when (provider) {
+                        MusicProvider.Netease -> requireNotNull(scope).let { NeteaseListening.entries(period, it.first, it.second) }
+                        MusicProvider.Kugou -> Kugou.recentPlays(credentials)
+                        MusicProvider.Qishui -> Qishui.recentPlays(credentials)
+                        MusicProvider.Bodian -> Bodian.recentPlays(credentials)
+                        MusicProvider.QQ -> emptyList()
+                    }
+                }
+                if (isCurrent()) {
+                    listeningPages[key] = ListeningState(result, loading = false,
                         loadedAt = android.os.SystemClock.elapsedRealtime())
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (subscriptionSession == scope) listeningPages[period] = ListeningState(entries, loading = false, error = true)
+                if (isCurrent()) listeningPages[key] = ListeningState(entries, loading = false, error = true)
             }
         }
-        if (period != ListeningPeriod.Recent) loadListeningStatistics(scope, refresh)
+        if (period != ListeningPeriod.Recent) loadListeningStatistics(refresh)
     }
 
-    private fun loadListeningStatistics(scope: Pair<Long, Map<String, String>>, refresh: Boolean) {
+    internal fun loadListeningStatistics(refresh: Boolean = false) {
+        val scope = subscriptionSession ?: return
         if (listeningStatisticsJob?.isActive == true || (!refresh && listeningStatistics != null)) return
         listeningStatisticsJob = viewModelScope.launch {
             try {

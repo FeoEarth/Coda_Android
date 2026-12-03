@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -130,16 +131,26 @@ private fun CollectionHero(
     val subtitle = details.subtitle ?: entry.subtitle.ifBlank {
         if (artist) "歌手" else if (entry.kind == CatalogKind.Albums) content.tracks.firstOrNull()?.artist.orEmpty() else ""
     }
-    val cover = Track("collection:${entry.id}", title, subtitle, artwork = artwork)
-    val shape = if (artist) CircleShape else RoundedCornerShape(12.dp)
     val metadata = remember(entry, content) { collectionMetadata(entry, content) }
+    val cover = Track("collection:${entry.id}", title, subtitle, artwork = artwork)
+    CoverDetailHero(cover, metadata, width, wide, circularArtwork = artist,
+        showsAvatar = !artist, avatar = details.avatar, actions = actions)
+}
+
+@Composable
+internal fun CoverDetailHero(
+    cover: Track, metadata: String, width: Dp, wide: Boolean,
+    circularArtwork: Boolean, showsAvatar: Boolean, avatar: String? = null,
+    actions: @Composable () -> Unit,
+) {
+    val shape = if (circularArtwork) CircleShape else RoundedCornerShape(12.dp)
     if (wide) {
         val size = (width * .30f).coerceIn(168.dp, 240.dp)
         Row(Modifier.fillMaxWidth().padding(horizontal = catalogInset(true)).padding(top = 16.dp, bottom = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            Artwork(cover, Modifier.size(size), 12.dp, 768, circular = artist)
+            DetailCoverArtwork(cover, Modifier.size(size), circularArtwork)
             Column(Modifier.weight(1f).heightIn(min = size)) {
-                CollectionInformation(title, subtitle, details.avatar, metadata, artist, centered = false)
+                DetailInformation(cover.title, cover.artist, avatar, metadata, showsAvatar, centered = false)
                 Spacer(Modifier.weight(1f).heightIn(min = 16.dp))
                 actions()
             }
@@ -148,9 +159,9 @@ private fun CollectionHero(
         val size = (width * .68f).coerceAtMost(300.dp)
         Column(Modifier.fillMaxWidth().padding(horizontal = catalogInset(false)).padding(vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            Artwork(cover, Modifier.size(size).shadow(18.dp, shape, clip = false), 12.dp, 768, circular = artist)
+            DetailCoverArtwork(cover, Modifier.size(size).shadow(18.dp, shape, clip = false), circularArtwork)
             Spacer(Modifier.height(24.dp))
-            CollectionInformation(title, subtitle, details.avatar, metadata, artist, centered = true)
+            DetailInformation(cover.title, cover.artist, avatar, metadata, showsAvatar, centered = true)
             Spacer(Modifier.height(16.dp))
             actions()
         }
@@ -158,8 +169,16 @@ private fun CollectionHero(
 }
 
 @Composable
-private fun CollectionInformation(
-    title: String, subtitle: String, avatar: String?, metadata: String, artist: Boolean, centered: Boolean,
+private fun DetailCoverArtwork(cover: Track, modifier: Modifier, circular: Boolean) {
+    Artwork(cover, modifier, 12.dp, 1536, circular = circular) {
+        Icon(PlayerIcons.Note, null, Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onBackground.copy(alpha = .14f))
+    }
+}
+
+@Composable
+private fun DetailInformation(
+    title: String, subtitle: String, avatar: String?, metadata: String, showsAvatar: Boolean, centered: Boolean,
 ) {
     val alignment = if (centered) Alignment.CenterHorizontally else Alignment.Start
     Column(Modifier.fillMaxWidth(), horizontalAlignment = alignment, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -169,7 +188,7 @@ private fun CollectionInformation(
         if (subtitle.isNotBlank()) Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!artist) Artwork(Track("", subtitle, "", artwork = avatar), Modifier.size(24.dp), pixels = 80, circular = true)
+            if (showsAvatar) Artwork(Track("", subtitle, "", artwork = avatar), Modifier.size(24.dp), pixels = 80, circular = true)
             Text(subtitle, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (metadata.isNotBlank()) Text(metadata, fontSize = 15.sp, fontWeight = FontWeight.Medium,
@@ -235,7 +254,7 @@ private fun CollectionActions(
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
     )
 
-    Row(Modifier.widthIn(max = 328.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    DetailActionRow {
         DetailIconButton(
             if (saved) Icons.Default.Check else PlayerIcons.Star,
             if (saved) "取消$saveLabel" else saveLabel,
@@ -250,17 +269,8 @@ private fun CollectionActions(
             }
         }
         val colors = MaterialTheme.colorScheme
-        val enabled = tracks.isNotEmpty()
-        Row(
-            Modifier.weight(1f).heightIn(min = 56.dp).clip(CircleShape)
-                .background(colors.onBackground.copy(alpha = if (enabled) 1f else .35f))
-                .clickable(enabled = enabled, role = Role.Button) { model.play(tracks, 0) },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Icon(PlayerIcons.Play, null, Modifier.size(18.dp), tint = colors.background)
-            Text("播放", Modifier.padding(start = 4.dp), color = colors.background,
-                fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        DetailPrimaryButton("播放", PlayerIcons.Play, Modifier.weight(1f), enabled = tracks.isNotEmpty()) {
+            model.play(tracks, 0)
         }
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable) { menu = true }
@@ -280,13 +290,43 @@ private fun CollectionActions(
 }
 
 @Composable
-private fun DetailIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, enabled: Boolean, action: () -> Unit,
+internal fun DetailActionRow(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.widthIn(max = 328.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Bottom, content = content)
+}
+
+@Composable
+internal fun DetailPrimaryButton(
+    title: String, icon: ImageVector, modifier: Modifier, enabled: Boolean = true, action: () -> Unit,
+) {
+    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    val foreground = if (dark) Color.Black else Color.White
+    val background = if (dark) Color.White else Color.Black
+    Row(
+        modifier.heightIn(min = 56.dp).clip(CircleShape)
+            .background(background.copy(alpha = if (enabled) 1f else .35f))
+            .clickable(enabled = enabled, role = Role.Button, onClick = action)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(icon, null, Modifier.size(18.dp), tint = foreground)
+        Text(title, color = foreground, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+internal fun DetailIconButton(
+    icon: ImageVector, label: String, enabled: Boolean = true, action: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val light = colors.background.luminance() >= .5f
     Box(Modifier.size(56.dp).clip(CircleShape)
-        .background(Color.White.copy(alpha = if (light) .38f else .08f))
+        .background(Brush.linearGradient(
+            listOf(Color.White.copy(alpha = if (light) .38f else .12f),
+                colors.onBackground.copy(alpha = if (light) .07f else .04f)),
+        ))
         .border(Dp.Hairline, Color.White.copy(alpha = if (light) .23f else .11f), CircleShape)
         .clickable(enabled = enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
         Icon(icon, label, Modifier.size(24.dp), tint = colors.onBackground.copy(alpha = if (enabled) 1f else .42f))

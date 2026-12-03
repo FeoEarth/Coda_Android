@@ -247,7 +247,10 @@ internal object QQMusic {
                 val title = item.optString("diss_name", item.optString("dissname", item.optString("title"))).takeIf(String::isNotBlank)
                     ?: return@mapNotNull null
                 val art = item.optString("diss_cover", item.optString("logo")).takeIf { it.startsWith("https://") }
-                CatalogEntry(id, title, "", art, CatalogKind.Playlists, MusicProvider.QQ, owned = owned)
+                val liked = owned && item.optInt("dirid", item.optInt("dirId")) == 201
+                val count = item.string("songNum", "song_cnt", "songnum", "total_song_num")?.toIntOrNull() ?: 0
+                CatalogEntry(id, title, "", art, CatalogKind.Playlists, MusicProvider.QQ,
+                    owned = owned, likedList = liked, trackCount = count)
             }
         }
         return (entries(created.getOrNull(), "disslist", true) + entries(saved.getOrNull(), "cdlist", false))

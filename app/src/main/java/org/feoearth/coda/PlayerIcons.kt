@@ -2,6 +2,7 @@ package org.feoearth.coda
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
@@ -19,6 +20,16 @@ internal object PlayerIcons {
     val Lyrics = glyph("Lyrics", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H12 L7,22 V18 H4 Q2,18 2,16 V5 Q2,3 4,3 Z M5,5 V15.8 H9 V18 L11.4,15.8 H19.8 V5 Z M7,8 H11 L9,12 H7.4 L8.3,10 H7 Z M13,8 H17 L15,12 H13.4 L14.3,10 H13 Z")
     val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
     val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")
+    val Cloud = glyph("Cloud", "M6.7,19 C3.6,19 1.4,17 1.4,14.1 C1.4,11.4 3.3,9.4 5.8,9.1 C6.4,6.1 8.7,4.1 11.8,4.1 C15.4,4.1 17.9,6.8 18.2,9.8 C21,10 22.6,11.9 22.6,14.5 C22.6,17.1 20.5,19 17.7,19 Z")
+    val Clock = glyph("Clock",
+        "M12,2 a10,10 0 1 1 0,20 a10,10 0 1 1 0,-20 " +
+            "M11,12.8 L15.9,15.7 L16.9,14 L13,11.7 V6 H11 Z")
+    // The profile menu uses the original Lucide podium and folder-down paths.
+    val PlayRanking = outlined("Play ranking",
+        "M12 6V2h-1 M9 15a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1 M9 21V11a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v10")
+    private const val FolderPath = "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+    val Downloads = outlined("Downloads", "$FolderPath M12 10v6 M15 13l-3 3-3-3")
+    val Folder = outlined("Folder", FolderPath)
     val Volume = glyph("Volume", "M2,9 H6 L12,4 V20 L6,15 H2 Z M15,7 Q21,12 15,17 L14,15.5 Q18.5,12 14,8.5 Z M17,4 Q26,12 17,20 L16,18.5 Q23,12 16,5.5 Z")
     val Star = ImageVector.Builder("Star", 24.dp, 24.dp, 24f, 24f).apply {
         addPath(PathParser().parsePathString("M12,2.8 L14.9,8.7 L21.4,9.6 L16.7,14.2 L17.8,20.7 L12,17.7 L6.2,20.7 L7.3,14.2 L2.6,9.6 L9.1,8.7 Z").toNodes(),
@@ -27,5 +38,10 @@ internal object PlayerIcons {
 
     private fun glyph(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
         addPath(PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black))
+    }.build()
+
+    private fun outlined(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+        addPath(PathParser().parsePathString(path).toNodes(), stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f, strokeLineJoin = StrokeJoin.Round, strokeLineCap = StrokeCap.Round)
     }.build()
 }

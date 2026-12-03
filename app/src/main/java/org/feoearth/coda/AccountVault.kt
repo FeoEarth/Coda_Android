@@ -22,7 +22,8 @@ internal class AccountVault(context: Context) {
     fun profile(): NeteaseAccount? {
         val json = read() ?: return null
         val id = json.optLong("coda_uid").takeIf { it > 0 } ?: return null
-        return NeteaseAccount(id, json.optString("coda_nickname"))
+        val avatar = json.optString("coda_avatar").takeIf { it.startsWith("https://") }
+        return NeteaseAccount(id, json.optString("coda_nickname"), avatar)
     }
 
     private fun read(name: String = "netease"): JSONObject? {
@@ -37,7 +38,8 @@ internal class AccountVault(context: Context) {
     }
 
     fun store(cookies: Map<String, String>, profile: NeteaseAccount) {
-        storePayload("netease", JSONObject(cookies).put("coda_uid", profile.id).put("coda_nickname", profile.nickname))
+        storePayload("netease", JSONObject(cookies).put("coda_uid", profile.id)
+            .put("coda_nickname", profile.nickname).put("coda_avatar", profile.avatar))
     }
 
     fun providerSession(provider: MusicProvider): Map<String, String> {

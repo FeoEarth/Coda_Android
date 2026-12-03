@@ -175,8 +175,15 @@ internal object Qishui {
         val id = user.text("id") ?: user.text("user_id") ?: throw IOException("汽水账号已失效")
         val storedID = session["userid"]
         if (storedID != null && storedID != id) throw IOException("汽水账号与导入凭证不一致")
-        val account = mapOf("userid" to id, "sessionid" to session["sessionid"].orEmpty(),
-            "nickname" to (user.text("nickname") ?: user.text("name") ?: "汽水音乐账号"))
+        val account = buildMap {
+            put("userid", id)
+            put("sessionid", session["sessionid"].orEmpty())
+            put("nickname", user.text("nickname") ?: user.text("name") ?: "汽水音乐账号")
+            val avatar = sequenceOf("medium_avatar_url", "large_avatar_url", "avatar_url", "avatar_medium",
+                "avatar_larger", "avatar_large", "thumb_avatar_url", "avatar_thumb", "url_avatar", "avatar")
+                .firstNotNullOfOrNull { image(user.opt(it)) }
+            avatar?.let { put("avatar", it) }
+        }
         return account to playlists(account)
     }
 
@@ -193,13 +200,44 @@ internal object Qishui {
                 val id = item.text("id")?.toLongOrNull() ?: return@mapNotNull null
                 val title = item.text("public_title") ?: item.text("title") ?: item.text("name") ?: return@mapNotNull null
                 CatalogEntry(id, title, "", image(item.opt("url_cover") ?: item.opt("cover_url")), CatalogKind.Playlists,
-                    MusicProvider.Qishui, remoteKey = id.toString())
+                    MusicProvider.Qishui, remoteKey = id.toString(), trackCount = item.optInt("count_tracks"))
             }
             if (!body.flag("has_more")) return result.distinctBy(CatalogEntry::id)
             cursor = body.text("next_cursor") ?: throw IOException("汽水歌单分页数据不完整")
             if (!visited.add(cursor)) throw IOException("汽水歌单分页未推进")
         }
         throw IOException("汽水歌单超出分页限制")
+    }
+
+    fun recentPlays(session: Map<String, String>): List<ListeningEntry> {
+        if (!validToken(session["sessionid"])) throw IOException("请登录汽水音乐")
+        val seen = mutableSetOf<String>()
+        val cursors = mutableSetOf<String>()
+        val plays = mutableListOf<ListeningEntry>()
+        var cursor = ""
+        repeat(20) {
+            if (!cursors.add(cursor)) throw IOException("汽水历史记录分页无效")
+            val response = get("$pc/luna/pc/me/recently-played-media", mapOf(
+                "aid" to "386088", "iid" to "27960026095955", "version_code" to "30030000",
+                "device_platform" to "windows", "cursor" to cursor, "count" to "50", "media_type" to "track", "scene" to "",
+            ), agent = "LunaPC/3.3.0(359450208)", account = session)
+            val rows = response.optJSONArray("media")
+            val more = response.flag("has_more")
+            if (rows == null && (more || response.optInt("total_num") != 0 || !response.text("next_cursor").isNullOrEmpty())) {
+                throw IOException("汽水历史记录格式无法识别")
+            }
+            for (row in rows.objects()) {
+                val time = playedAtMillis(row.optDouble("play_start_timestamp")) ?: continue
+                val entity = row.optJSONObject("entity") ?: row
+                val track = song(entity.optJSONObject("track_wrapper")?.optJSONObject("track") ?: entity.optJSONObject("track"))
+                    ?: continue
+                if (seen.add(track.id)) plays += ListeningEntry(track, playedAtMillis = time)
+                if (plays.size == 100) return plays
+            }
+            if (!more) return plays
+            cursor = response.text("next_cursor") ?: throw IOException("汽水历史记录分页无效")
+        }
+        return plays
     }
 
     fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {

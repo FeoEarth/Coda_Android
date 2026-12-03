@@ -19,7 +19,7 @@ internal data class PhoneDestination(
     val collections: List<CatalogEntry> get() = ancestors.orEmpty() + listOfNotNull(collection)
     val depth: Int get() = (if (page != null) 1 else 0) + collections.size + (if (artistSection != null) 1 else 0)
     val visibleArtistSection: ArtistSection? get() = artistSection?.takeIf { collection?.matches(it.artist) == true }?.section
-    val pageTitle: String? get() = exploreCategory ?: page?.title
+    val pageTitle: String? get() = exploreCategory ?: page?.titleFor(collection?.provider ?: MusicProvider.Netease)
     val pageStateKey: String get() = exploreCategory?.let { "$tab/$page/$it" } ?: "$tab/$page"
     val collectionStateKey: String? get() = collection?.let { entry ->
         visibleArtistSection?.let { sectionKey(entry, it) } ?: stateKey(entry)

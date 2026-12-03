@@ -158,7 +158,7 @@ internal data class CollectionDetails(
     val playCount: Long = 0,
 )
 
-data class NeteaseAccount(val id: Long, val nickname: String)
+data class NeteaseAccount(val id: Long, val nickname: String, val avatar: String? = null)
 internal data class LoginPoll(val code: Int, val cookies: Map<String, String>)
 
 internal object Netease {
@@ -184,7 +184,7 @@ internal object Netease {
         if (cookies["MUSIC_U"].isNullOrBlank()) return null
         val user = request("/nuser/account/get", JSONObject(), cookies).optJSONObject("profile") ?: return null
         val id = user.optLong("userId").takeIf { it > 0 } ?: return null
-        return NeteaseAccount(id, user.optString("nickname"))
+        return NeteaseAccount(id, user.optString("nickname"), user.artworkUrl()?.takeIf { it.startsWith("https://") })
     }
 
     fun userPlaylists(id: Long, cookies: Map<String, String> = session): List<CatalogEntry> {

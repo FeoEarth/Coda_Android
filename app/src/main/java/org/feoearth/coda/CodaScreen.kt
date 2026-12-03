@@ -84,7 +84,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     var searchTab by rememberSaveable { mutableStateOf(SearchTab.All) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
-    var showAccount by rememberSaveable { mutableStateOf(false) }
+    var accountProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
     val provider = model.selectedProvider
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
@@ -190,16 +190,17 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         }
     }
     BackHandler(immersive || page != null || tab != PhoneTab.Home, onBack = back)
-    if (showSettings) PlaybackSettings(model) { showSettings = false }
+    val openAccount = { accountProvider = provider }
+    val resetNavigation = { navigation = navigation.copy(destinations = emptyMap()) }
     val openCollection: (CatalogEntry) -> Unit = { entry ->
         focus.clearFocus()
         navigation = navigation.replace(navigation.current.copy(collection = entry, ancestors = null, artistSection = null))
     }
-    if (showAccount) AccountDialog(model, provider, openCollection, onSignOut = {
-        navigation = navigation.copy(destinations = emptyMap())
-    }) {
-        showAccount = false
-        if (provider == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(provider)
+    accountProvider?.let { account ->
+        AccountDialog(model, account, openCollection, onSignOut = resetNavigation) {
+            accountProvider = null
+            if (account == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(account)
+        }
     }
     val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
     val selectTab: (PhoneTab) -> Unit = {
@@ -211,6 +212,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider != it) searchTab = SearchTab.All
         model.selectProvider(it)
     }
+    if (showSettings) PlaybackSettings(model, selectProvider, manageAccount = {
+        showSettings = false
+        accountProvider = it
+    }) { showSettings = false }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
         Scaffold(
@@ -231,7 +236,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             Row(Modifier.fillMaxSize().then(dockBackdrop)) {
                 if (sidebar) {
                     TabletNavigation(tab, provider, selectTab, selectProvider,
-                        onAccount = { showAccount = true }, onSettings = { showSettings = true },
+                        onAccount = openAccount, onSettings = { showSettings = true },
                         bottom = padding.calculateBottomPadding())
                     VerticalDivider()
                 }
@@ -262,7 +267,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                             pageStates.SaveableStateProvider(stateKey) {
                                 CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
                                     onColorScheme = { detailScheme = stateKey to it }, current = destination == route,
-                                    onAccount = { showAccount = true }, onDeleted = { navigation = navigation.remove(it) },
+                                    onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
                                     openRelated = { related ->
                                         focus.clearFocus()
                                         navigation = navigation.replace(destination.openRelated(related))
@@ -287,7 +292,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                     if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
                                         model.search(keyword, searchTab, provider)
                                     }
-                                }, onProvider = selectProvider, onAccount = { showAccount = true }, onSettings = { showSettings = true })
+                                }, onProvider = selectProvider, onAccount = openAccount, onSettings = { showSettings = true },
+                                onSignOut = resetNavigation)
                         }
                     }
                 }
@@ -298,7 +304,9 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 }
 
 @Composable
-private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
+private fun PlaybackSettings(
+    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit, dismiss: () -> Unit,
+) {
     var sources by remember { mutableStateOf(false) }
     var sync by remember { mutableStateOf(false) }
     var storage by remember { mutableStateOf(false) }
@@ -324,9 +332,11 @@ private fun PlaybackSettings(model: CodaModel, dismiss: () -> Unit) {
     }
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text("播放设置") },
+        title = { Text("设置") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                MusicAccountCards(model, selectProvider, manageAccount)
+                HorizontalDivider()
                 var qualityMenu by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("播放音质偏好", Modifier.weight(1f))
@@ -555,16 +565,16 @@ private fun AccountDialog(
 }
 
 @Composable
-private fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
+internal fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     var isPrivate by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text("新建网易云歌单") },
+        title = { Text("新建歌单") },
         text = {
             Column {
                 OutlinedTextField(value = name, onValueChange = { if (it.length <= 100) name = it },
-                    label = { Text("名称") }, singleLine = true)
+                    label = { Text("歌单名称") }, singleLine = true)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
                     Text("设为私密歌单")
@@ -752,6 +762,10 @@ internal fun SongText(track: Track, modifier: Modifier = Modifier, libraryStyle:
 internal fun Artwork(
     track: Track, modifier: Modifier = Modifier, radius: androidx.compose.ui.unit.Dp = 6.dp, pixels: Int = 384,
     circular: Boolean = false,
+    placeholder: @Composable () -> Unit = {
+        Icon(if (circular) Icons.Default.Person else PlayerIcons.Note, null, Modifier.fillMaxSize(.38f),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f))
+    },
 ) {
     Box(
         modifier.drawWithCache {
@@ -762,8 +776,7 @@ internal fun Artwork(
         }.background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(if (circular) Icons.Default.Person else PlayerIcons.Note, null, Modifier.fillMaxSize(.38f),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f))
+        placeholder()
         if (track.artwork != null) AsyncImage(
             model = remember(track.artwork, pixels) { coverUrl(track.artwork, pixels) }, contentDescription = null,
             modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,

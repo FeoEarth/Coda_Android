@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -46,9 +48,13 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), ExploreCategory("歌单"), Daily("每日推荐"), Radio("私人漫游"),
-    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("关注的歌手"), History("最近播放"), OnlineHistory("云端最近播放"), ListeningRank("听歌排行"),
-    Cloud("音乐云盘"),
-    Files("本地音乐"), Downloads("下载管理");
+    CreatedPlaylists("创建的歌单"), SavedPlaylists("收藏的歌单"),
+    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("收藏的歌手"),
+    History("本机播放记录"), OnlineHistory("最近播放"), ListeningRank("播放排行"),
+    Cloud("音乐云盘"), Files("本地音乐"), Downloads("我的下载");
+
+    fun titleFor(provider: MusicProvider): String =
+        if (this == CreatedPlaylists && provider != MusicProvider.Netease) "我的歌单" else title
 
     val subscriptionKind: CatalogKind? get() = when (this) {
         SavedAlbums -> CatalogKind.Albums
@@ -65,18 +71,21 @@ internal fun PhonePages(
     onPage: (PhonePage) -> Unit, onExploreCategory: (String) -> Unit, onCollection: (CatalogEntry) -> Unit,
     onBack: () -> Unit, onQuery: (String) -> Unit, onSearchTab: (SearchTab) -> Unit,
     onSubmit: (String) -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
+    onSignOut: () -> Unit,
 ) {
     val tab = destination.tab
     val page = destination.page
     val provider = model.selectedProvider
+    val listeningSignedIn = if (provider == MusicProvider.Netease) model.account != null
+        else model.providerAccounts[provider]?.nickname != null
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
     val listeningPeriod = when (page) {
         PhonePage.OnlineHistory -> ListeningPeriod.Recent
         PhonePage.ListeningRank -> rankPeriod
         else -> null
     }
-    LaunchedEffect(listeningPeriod, model.subscriptionSessionVersion) {
-        if (listeningPeriod != null) model.loadListening(listeningPeriod)
+    LaunchedEffect(provider, listeningPeriod, listeningSignedIn, model.subscriptionSessionVersion) {
+        if (listeningPeriod != null && listeningSignedIn) model.loadListening(listeningPeriod)
     }
     val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease }
     LaunchedEffect(subscriptionKind, model.subscriptionSessionVersion) {
@@ -122,6 +131,19 @@ internal fun PhonePages(
             ExploreCategoryPage(model, exploreCategory, bottom, wide, onBack, onCollection)
             return@SaveableStateProvider
         }
+        if (!wide && tab == PhoneTab.Library && page == null) {
+            LibraryProfile(model, bottom, onPage, onCollection, onAccount, onSettings, onSignOut)
+            return@SaveableStateProvider
+        }
+        if (page != null && (page == PhonePage.CreatedPlaylists || page == PhonePage.SavedPlaylists ||
+                !wide && subscriptionKind != null)) {
+            LibrarySectionPage(model, page, subscriptionKind, bottom, wide, onBack, onCollection)
+            return@SaveableStateProvider
+        }
+        if (!wide && page == PhonePage.OnlineHistory) {
+            LibraryRecents(model, listeningSignedIn, bottom, onAccount, onBack)
+            return@SaveableStateProvider
+        }
         Column(Modifier.widthIn(max = 700.dp).fillMaxSize()) {
             if (page != null) BackLabel(tab.title, onBack)
             if (page == PhonePage.Downloads) {
@@ -139,7 +161,7 @@ internal fun PhonePages(
                                     enabled = !model.subscriptionContent(subscriptionKind).loading) {
                                     Icon(Icons.Default.Refresh, "刷新收藏")
                                 }
-                            listeningPeriod != null && model.account != null ->
+                            listeningPeriod != null && listeningSignedIn ->
                                 IconButton(onClick = { model.loadListening(listeningPeriod, refresh = true) },
                                     enabled = !model.listeningContent(listeningPeriod).loading) {
                                     Icon(Icons.Default.Refresh, "刷新播放记录")
@@ -178,8 +200,8 @@ internal fun PhonePages(
                         }
                     }
                     listeningPeriod != null -> {
-                        if (model.account == null) {
-                            item { TextButton(onClick = onAccount) { Text("登录网易云音乐后查看") } }
+                        if (!listeningSignedIn) {
+                            item { TextButton(onClick = onAccount) { Text("登录${provider.label}后查看") } }
                         } else {
                             if (page == PhonePage.ListeningRank) item {
                                 model.listeningStatistics?.let { stats ->
@@ -266,6 +288,54 @@ internal fun PhonePages(
                     }
                     tab == PhoneTab.Home -> homeFeed(model, trending, onPage, onCollection, onAccount)
                     else -> libraryFeed(model, onPage, onCollection, onAccount, onProvider)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LibraryRecents(model: CodaModel, signedIn: Boolean, bottom: Dp, onAccount: () -> Unit, back: () -> Unit) {
+    val state = model.listeningContent(ListeningPeriod.Recent)
+    val tracks = remember(state.entries) { state.entries.map(ListeningEntry::track) }
+    val refresh = { model.loadListening(ListeningPeriod.Recent, refresh = true) }
+    Column(Modifier.fillMaxSize()) {
+        CatalogBackBar("我的", PhonePage.OnlineHistory.title, back)
+        if (!signedIn) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 300.dp), contentAlignment = Alignment.Center) {
+                TextButton(onClick = onAccount) { Text("登录${model.selectedProvider.label}后查看") }
+            }
+        } else PullToRefreshBox(
+            isRefreshing = state.loading && tracks.isNotEmpty(), onRefresh = refresh, modifier = Modifier.weight(1f),
+        ) {
+            LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
+                if (!(state.loading && tracks.isEmpty())) item(key = "recent controls") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = catalogInset(false)).padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.End) {
+                        Row(Modifier.heightIn(min = 44.dp).clip(CircleShape)
+                            .background(Brush.linearGradient(listOf(Color(0xFFF85B5B), Color(0xFFC92929))),
+                                alpha = if (tracks.isEmpty()) .35f else 1f)
+                            .clickable(enabled = tracks.isNotEmpty(), role = Role.Button) { model.play(tracks, 0) }
+                            .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(PlayerIcons.Play, null, Modifier.size(16.dp), tint = Color.White)
+                            Text("播放全部", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                if (tracks.isEmpty() || state.error) item(key = "recent state") {
+                    Box(Modifier.fillMaxWidth().heightIn(min = if (tracks.isEmpty()) 300.dp else 0.dp),
+                        contentAlignment = Alignment.Center) {
+                        FeedStatus(state.loading, state.error, "暂无播放记录", refresh)
+                    }
+                }
+                itemsIndexed(tracks, key = { index, track -> "$index/${track.id}" }) { index, track ->
+                    Column(Modifier.padding(horizontal = catalogInset(false) - 12.dp)) {
+                        TrackRow(track, model, play = { model.play(tracks, index) }, libraryStyle = true)
+                        if (index + 1 < tracks.size) CatalogTrackDivider()
+                    }
                 }
             }
         }

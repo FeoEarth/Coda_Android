@@ -126,10 +126,11 @@ internal fun CatalogCoverCard(
             }
         }
         Text(entry.title, Modifier.padding(top = 8.dp), fontSize = 17.sp, lineHeight = 22.sp,
-            fontWeight = FontWeight.SemiBold, minLines = if (reserveTitleSpace && !artist) 2 else 1,
+            fontWeight = if (artist) FontWeight.SemiBold else FontWeight.Medium,
+            minLines = if (reserveTitleSpace && !artist) 2 else 1,
             maxLines = if (artist) 1 else 2, overflow = TextOverflow.Ellipsis)
         if (!subtitle.isNullOrBlank()) Text(
-            subtitle, Modifier.padding(top = 4.dp), fontSize = 15.sp, lineHeight = 19.sp,
+            subtitle, Modifier.padding(top = 8.dp), fontSize = 13.sp, lineHeight = 17.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -140,6 +141,8 @@ internal fun LazyListScope.catalogGrid(
     width: Dp,
     inset: Dp,
     open: (CatalogEntry) -> Unit,
+    artistSize: Dp? = null,
+    reserveTitleSpace: Boolean = false,
     subtitle: (CatalogEntry) -> String? = { null },
 ) {
     val columns = ((width - inset * 2 + 16.dp) / (CatalogCoverSize + 16.dp)).toInt().coerceAtLeast(2)
@@ -148,8 +151,14 @@ internal fun LazyListScope.catalogGrid(
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             repeat(columns) { column ->
                 val entry = entries.getOrNull(row * columns + column)
-                if (entry == null) Spacer(Modifier.weight(1f))
-                else CatalogCoverCard(entry, Modifier.weight(1f), open, subtitle(entry))
+                when {
+                    entry == null -> Spacer(Modifier.weight(1f))
+                    entry.kind == CatalogKind.Artists && artistSize != null ->
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
+                            CatalogCoverCard(entry, Modifier.width(artistSize), open)
+                        }
+                    else -> CatalogCoverCard(entry, Modifier.weight(1f), open, subtitle(entry), reserveTitleSpace)
+                }
             }
         }
     }

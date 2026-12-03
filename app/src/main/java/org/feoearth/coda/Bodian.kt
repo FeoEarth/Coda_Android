@@ -107,7 +107,12 @@ internal object Bodian {
             ?: throw IOException("波点账号校验失败")
         val token = login.text("token")?.takeIf(safeToken::matches)
             ?: throw IOException("波点登录凭证无效")
-        return LoginPoll(803, mapOf("userid" to id, "token" to token, "nickname" to user.optString("nickname")))
+        return LoginPoll(803, buildMap {
+            put("userid", id)
+            put("token", token)
+            put("nickname", user.optString("nickname"))
+            image(user.text("headImg") ?: user.text("avatarUrl"))?.let { put("avatar", it) }
+        })
     }
 
     fun playlists(account: Map<String, String> = credentials): List<CatalogEntry> {
@@ -117,9 +122,24 @@ internal object Bodian {
         val own = data("service/playlist/userCreate", query, account).rows("playLists")
         val collected = pages("service/collect/4/list", "playLists", first = 1, extra = query, account = account)
             .filter { it.optInt("sourceType") != 6 }
-        return (listOfNotNull(entry(liked, CatalogKind.Playlists, source = 5)) +
-            own.mapNotNull { entry(it, CatalogKind.Playlists, source = 5) } +
+        return (listOfNotNull(entry(liked, CatalogKind.Playlists, source = 5)?.copy(owned = true, likedList = true)) +
+            own.mapNotNull { entry(it, CatalogKind.Playlists, source = 5)?.copy(owned = true) } +
             collected.mapNotNull { entry(it, CatalogKind.Playlists) }).distinctBy(CatalogEntry::id)
+    }
+
+    fun recentPlays(account: Map<String, String>): List<ListeningEntry> {
+        if (account["userid"].isNullOrBlank() || account["token"].isNullOrBlank()) throw IOException("请登录波点音乐")
+        val tracks = linkedMapOf<String, Track>()
+        for (page in 1..20) {
+            val response = data("playlist/history/page",
+                mapOf("sourceType" to "1", "pn" to page.toString(), "rn" to "200"), account, signed = true)
+            val rows = response.rows("list")
+            val previousSize = tracks.size
+            rows.mapNotNull(::song).forEach { tracks.putIfAbsent(it.id, it) }
+            if (tracks.size >= 100 || tracks.size == previousSize || rows.size < 200 ||
+                page * 200 >= response.optInt("total")) break
+        }
+        return tracks.values.take(100).map { ListeningEntry(it) }
     }
 
     fun stream(id: String, freeSign: String?): URI = stream(id, freeSign, AudioQuality.Standard)
