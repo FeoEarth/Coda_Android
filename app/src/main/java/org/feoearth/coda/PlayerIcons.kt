@@ -18,6 +18,12 @@ internal object PlayerIcons {
     val Repeat = glyph("Repeat", "M16,2 L21,6 L16,10 V7 H7 Q4,7 4,10 V13 H2 V10 Q2,5 7,5 H16 Z M8,22 L3,18 L8,14 V17 H17 Q20,17 20,14 V11 H22 V14 Q22,19 17,19 H8 Z")
     val Note = glyph("Note", "M9,5 L21,2.5 V16.8 C21,20.5 14,21.6 14,18 C14,15.6 17,14.5 19,15 V7 L11,8.8 V19 C11,22.7 4,23.5 4,20 C4,17.6 7,16.5 9,17 Z")
     val Lyrics = glyph("Lyrics", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H12 L7,22 V18 H4 Q2,18 2,16 V5 Q2,3 4,3 Z M5,5 V15.8 H9 V18 L11.4,15.8 H19.8 V5 Z M7,8 H11 L9,12 H7.4 L8.3,10 H7 Z M13,8 H17 L15,12 H13.4 L14.3,10 H13 Z")
+    // Lucide languages and letters from Coda's iPad lyric controls.
+    val Translation = outlined("Lyrics translation", "m5 8 6 6 m-7 0 6-6 2-3 M2 5h12 M7 2h1 m14 20-5-10-5 10 M14 18h6")
+    val Romanization = outlined("Romanization",
+        "M15 8H9 M21 15.354a4 4 0 1 0 0 5.292 " +
+            "M3 18h4a2 2 0 0 1 0 4H3.5a.5 .5 0 0 1-.5-.5v-7a.5 .5 0 0 1 .5-.5H6a2 2 0 0 1 0 4 " +
+            "m2-8 3.453-7.648a.6 .6 0 0 1 1.094 0L16 10")
     val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
     val PlaylistAdd = outlined("Add to playlist", "M4 6h15 M4 11h10 M4 16h7 M18 12v8 M14 16h8")
     val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")

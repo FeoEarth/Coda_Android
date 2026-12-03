@@ -1,6 +1,5 @@
 package org.feoearth.coda
 
-import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
@@ -13,14 +12,11 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,9 +46,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,7 +60,6 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
@@ -530,7 +522,7 @@ internal fun DownloadsScreen(model: CodaModel) {
 }
 
 @Composable
-private fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
+internal fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally, content = content,
@@ -696,78 +688,6 @@ internal fun coverUrl(url: String, pixels: Int): String {
     val parsed = url.toHttpUrlOrNull() ?: return url
     if (!parsed.host.endsWith(".music.126.net")) return url
     return parsed.newBuilder().scheme("https").setQueryParameter("param", "${pixels}y${pixels}").build().toString()
-}
-
-@Composable
-internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState) {
-    val lines = model.lyrics
-    when {
-        model.loadingLyrics && lines.isEmpty() -> CenterMessage { CircularProgressIndicator(Modifier.size(28.dp)) }
-        model.lyricsError != null && lines.isEmpty() -> CenterMessage {
-            Text(model.lyricsError.orEmpty())
-            TextButton(onClick = { model.loadLyrics(track, retry = true) }) { Text("重试") }
-        }
-        lines.isEmpty() -> CenterMessage { Text("暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        else -> Column(Modifier.fillMaxSize()) {
-            model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            val active by remember(model) { derivedStateOf { Lyrics.activeIndex(model.lyrics, model.position + model.lyricOffset) } }
-            val dragging by state.interactionSource.collectIsDraggedAsState()
-            var following by remember(track?.id) { mutableStateOf(true) }
-            var positioned by remember(track?.id, lines) { mutableStateOf(false) }
-            LaunchedEffect(dragging) {
-                if (dragging) {
-                    following = false
-                } else if (!following) {
-                    snapshotFlow { state.isScrollInProgress }.first { !it }
-                    delay(3_000)
-                    following = true
-                }
-            }
-            LaunchedEffect(active, lines, following) {
-                if (!following) return@LaunchedEffect
-                val target = active.coerceIn(lines.indices)
-                if (!positioned || !ValueAnimator.areAnimatorsEnabled()) {
-                    state.scrollToItem(target)
-                    positioned = true
-                } else if (state.firstVisibleItemIndex != target || state.firstVisibleItemScrollOffset != 0) {
-                    state.animateScrollToItem(target)
-                }
-            }
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                LazyColumn(state = state, contentPadding = PaddingValues(top = maxHeight * .36f, bottom = maxHeight * .64f)) {
-                    itemsIndexed(lines, key = { index, line -> "$index/${line.time}" }) { index, line ->
-                        val current = index == active
-                        val muted = Color.White.copy(alpha = .38f)
-                        Column(Modifier.fillMaxWidth().clickable {
-                            following = true
-                            model.seek((line.time - model.lyricOffset).coerceAtLeast(0L))
-                        }.padding(vertical = 9.dp)) {
-                            if (current && line.syllables.isNotEmpty()) {
-                                val timing = model.position + model.lyricOffset
-                                val annotated = buildAnnotatedString {
-                                    line.syllables.forEach { unit ->
-                                        withStyle(SpanStyle(color = if (unit.time <= timing) Color.White else muted)) {
-                                            append(unit.text)
-                                        }
-                                    }
-                                }
-                                Text(annotated, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold)
-                            } else {
-                                Text(line.text, fontSize = 28.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold,
-                                    color = if (current) Color.White else muted)
-                            }
-                            if (model.showRomanization) line.romanization?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = if (current) Color.White else muted)
-                            }
-                            if (model.showTranslation) line.translation?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = if (current) Color.White else muted)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 @Composable

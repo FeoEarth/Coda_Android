@@ -58,12 +58,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,9 +100,9 @@ internal fun PlayerScreen(
         onSurfaceVariant = Color(0xFFBFBFC5))) {
         Surface(color = Color.Black, contentColor = Color.White) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val split = maxWidth >= 560.dp && maxWidth > maxHeight
+                val layout = NowPlayingLayout.forWindow(maxWidth, maxHeight)
                 val showLandscapeVolume = maxHeight >= 420.dp
-                val main = if (model.showPlayerLyrics || split) NowPlayingPage.Lyrics else NowPlayingPage.Cover
+                val main = if (model.showPlayerLyrics || layout.showsSidePanel) NowPlayingPage.Lyrics else NowPlayingPage.Cover
                 val page = if (playlistTrack != null) NowPlayingPage.Playlist else panel ?: main
                 val focus = LocalFocusManager.current
                 var qualityMenu by remember { mutableStateOf(false) }
@@ -108,7 +111,7 @@ internal fun PlayerScreen(
                     qualityMenu = false
                     when (requested) {
                         NowPlayingPage.Lyrics -> {
-                            if (!split) model.changePlayerLyrics(page != NowPlayingPage.Lyrics)
+                            if (!layout.showsSidePanel) model.changePlayerLyrics(page != NowPlayingPage.Lyrics)
                             panel = null
                             playlistTrack = null
                         }
@@ -126,7 +129,8 @@ internal fun PlayerScreen(
                     if (playlistTrack != null) playlistTrack = null else panel = null
                 }
                 val touchExploration = rememberTouchExplorationEnabled()
-                val canCollapse = expanded && page == NowPlayingPage.Lyrics && model.lyrics.isNotEmpty() && !touchExploration
+                val canCollapse = expanded && layout != NowPlayingLayout.TabletLandscape &&
+                    page == NowPlayingPage.Lyrics && model.lyrics.isNotEmpty() && !touchExploration
                 val playing = model.playing
                 var collapsed by remember(canCollapse, playing) { mutableStateOf(false) }
                 var touching by remember { mutableStateOf(false) }
@@ -139,6 +143,11 @@ internal fun PlayerScreen(
                 }
                 val toggleControls by rememberUpdatedState { collapsed = !collapsed }
                 FluidArtwork(track?.artwork, expanded, playing)
+                val horizontalInset = when (layout) {
+                    NowPlayingLayout.Landscape -> 20.dp
+                    NowPlayingLayout.Portrait -> 24.dp
+                    else -> 0.dp
+                }
                 Column(Modifier.fillMaxSize().pointerInput(Unit) {
                     // Observe touches before children consume them. Sliders and scrolls keep their own gestures.
                     awaitEachGesture {
@@ -155,33 +164,45 @@ internal fun PlayerScreen(
                     }
                 }.pointerInput(canCollapse) {
                     if (canCollapse) detectTapGestures { toggleControls() }
-                }.safeDrawingPadding()
-                    .padding(horizontal = if (split) 20.dp else 24.dp).padding(bottom = 8.dp)) {
-                    PlayerHandle(expanded, close)
-                    if (split) {
-                        Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            Column(Modifier.weight(.44f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center) {
-                                    PlayerArtwork(track, minOf(maxWidth, maxHeight, 440.dp), playing = true)
+                }.safeDrawingPadding().padding(start = horizontalInset, end = horizontalInset, bottom = 8.dp)) {
+                    PlayerHandle(expanded, close, if (layout == NowPlayingLayout.TabletLandscape) 44.dp else 54.dp)
+                    when (layout) {
+                        NowPlayingLayout.TabletLandscape -> {
+                            Spacer(Modifier.height(11.dp))
+                            TabletLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                qualityMenu, { qualityMenu = it }, Modifier.weight(1f))
+                        }
+                        NowPlayingLayout.TabletPortrait -> {
+                            Spacer(Modifier.height(30.dp))
+                            TabletPortraitPlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                collapsed, qualityMenu, { qualityMenu = it }, Modifier.weight(1f))
+                        }
+                        NowPlayingLayout.Landscape -> {
+                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                Column(Modifier.weight(.44f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center) {
+                                        PlayerArtwork(track, minOf(maxWidth, maxHeight, 440.dp), playing = true)
+                                    }
+                                    PlayerTrackInfo(model, track, Modifier.fillMaxWidth().padding(top = 6.dp),
+                                        compactCover = false, addSelected = page == NowPlayingPage.Playlist,
+                                        onAdd = { selectPage(NowPlayingPage.Playlist) })
                                 }
-                                PlayerTrackInfo(model, track, Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    compactCover = false, addSelected = page == NowPlayingPage.Playlist,
-                                    onAdd = { selectPage(NowPlayingPage.Playlist) })
-                            }
-                            Column(Modifier.weight(.56f).fillMaxHeight()) {
-                                PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
-                                    { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f))
-                                PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
-                                    compact = true, showVolume = showLandscapeVolume)
+                                Column(Modifier.weight(.56f).fillMaxHeight()) {
+                                    PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
+                                        { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f))
+                                    PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
+                                        layout, showVolume = showLandscapeVolume, modifier = Modifier.widthIn(max = 420.dp))
+                                }
                             }
                         }
-                    } else {
-                        PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                            Modifier.weight(1f))
-                        PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
-                            compact = false, showVolume = true,
-                            modifier = Modifier.align(Alignment.CenterHorizontally))
+                        NowPlayingLayout.Portrait -> {
+                            PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                Modifier.weight(1f))
+                            PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
+                                layout, showVolume = true,
+                                modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 420.dp))
+                        }
                     }
                 }
             }
@@ -203,11 +224,81 @@ private fun rememberTouchExplorationEnabled(): Boolean {
 }
 
 @Composable
-private fun PlayerHandle(expanded: Boolean, close: () -> Unit) {
+private fun PlayerHandle(expanded: Boolean, close: () -> Unit, width: Dp) {
     Box(Modifier.fillMaxWidth().height(34.dp)
         .clickable(enabled = expanded, role = Role.Button, onClickLabel = "收起播放器", onClick = close)
         .semantics { contentDescription = "收起播放器" }, contentAlignment = Alignment.Center) {
-        Spacer(Modifier.size(54.dp, 5.dp).background(Color.White.copy(alpha = .55f), CircleShape))
+        Spacer(Modifier.size(width, 5.dp).background(Color.White.copy(alpha = .55f), CircleShape))
+    }
+}
+
+@Composable
+private fun TabletLandscapePlayer(
+    model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
+    selectPage: (NowPlayingPage) -> Unit, onNeteaseLogin: () -> Unit, qualityMenu: Boolean,
+    onQualityMenuChange: (Boolean) -> Unit, modifier: Modifier,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val columns = tabletPlayerColumns(maxWidth)
+        val compact = maxHeight < 740.dp
+        Row(Modifier.fillMaxSize()) {
+            Column(Modifier.width(columns.playbackWidth).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(Modifier.width(columns.controlsWidth), horizontalAlignment = Alignment.CenterHorizontally) {
+                        BoxWithConstraints(Modifier.weight(1f, fill = false).fillMaxWidth()
+                            .padding(bottom = if (compact) 24.dp else 32.dp), contentAlignment = Alignment.Center) {
+                            val cover = minOf(maxWidth, maxHeight)
+                            if (cover > 0.dp) Box(Modifier.size(cover), contentAlignment = Alignment.Center) {
+                                PlayerArtwork(track, cover, model.playing, pausedScale = .95f)
+                            }
+                        }
+                        PlayerTrackInfo(model, track, Modifier.fillMaxWidth(), compactCover = false,
+                            addSelected = page == NowPlayingPage.Playlist, onAdd = { selectPage(NowPlayingPage.Playlist) })
+                        Spacer(Modifier.height(8.dp))
+                        PlayerPlaybackControls(model, qualityMenu, onQualityMenuChange, compact, showVolume = true)
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                PlayerUtilityBar(model, page, selectPage, allowsCover = false, modifier = Modifier.width(columns.controlsWidth))
+            }
+            Column(Modifier.weight(1f).fillMaxHeight().padding(end = columns.trailingInset)) {
+                PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
+                    { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f), tablet = true)
+                Spacer(Modifier.height(8.dp))
+                LyricAnnotationButtons(model, page == NowPlayingPage.Lyrics, Modifier.height(44.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabletPortraitPlayer(
+    model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
+    selectPage: (NowPlayingPage) -> Unit, onNeteaseLogin: () -> Unit, collapsed: Boolean, qualityMenu: Boolean,
+    onQualityMenuChange: (Boolean) -> Unit, modifier: Modifier,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.width(tabletPortraitPlayerWidth(maxWidth)).fillMaxHeight()) {
+            var footerHeight by remember { mutableIntStateOf(0) }
+            var fullFooterHeight by remember { mutableIntStateOf(0) }
+            val density = LocalDensity.current
+            val visible = with(density) { footerHeight.toDp() }
+            val lyricsVisible = page == NowPlayingPage.Lyrics
+            val lyricsInsets = if (lyricsVisible) {
+                LyricControlsInsets(visible, with(density) { maxOf(footerHeight, fullFooterHeight).toDp() })
+            } else LyricControlsInsets()
+            // Give lyrics a full-height reference. Only their visible bounds
+            // respond to the footer, so hiding it does not move the active row.
+            PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                Modifier.fillMaxSize().padding(bottom = if (lyricsVisible) 0.dp else visible),
+                tablet = true, controls = lyricsInsets)
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { footerHeight = it.height }) {
+                PlayerFooter(model, page, selectPage, collapsed, qualityMenu, onQualityMenuChange,
+                    NowPlayingLayout.TabletPortrait, showVolume = true, contentModifier = Modifier.onSizeChanged {
+                        if (lyricsVisible || page == NowPlayingPage.Cover) fullFooterHeight = it.height
+                    })
+            }
+        }
     }
 }
 
@@ -216,7 +307,10 @@ private fun PlayerHandle(expanded: Boolean, close: () -> Unit) {
 private fun PortraitPlayerContent(
     model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
     selectPage: (NowPlayingPage) -> Unit, onNeteaseLogin: () -> Unit, modifier: Modifier,
+    tablet: Boolean = false, controls: LyricControlsInsets = LyricControlsInsets(),
 ) {
+    val contentWidth = if (tablet) Dp.Infinity else 420.dp
+    val contentInset = if (tablet) 0.dp else 8.dp
     SharedTransitionLayout(modifier.fillMaxWidth()) {
         val sharedScope = this
         AnimatedContent(
@@ -234,19 +328,21 @@ private fun PortraitPlayerContent(
                 if (showingCover) {
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center) {
-                        PlayerArtwork(track, minOf(maxWidth, maxHeight, 510.dp), model.playing, artworkMotion)
+                        val cover = minOf(maxWidth, maxHeight, if (tablet) 960.dp else 510.dp)
+                        PlayerArtwork(track, cover, model.playing, artworkMotion)
                     }
-                    PlayerTrackInfo(model, track, Modifier.widthIn(max = 420.dp).fillMaxWidth()
-                        .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
+                    PlayerTrackInfo(model, track, Modifier.widthIn(max = contentWidth).fillMaxWidth()
+                        .padding(start = contentInset, end = contentInset, top = 12.dp, bottom = 8.dp),
                         compactCover = false, addSelected = false, onAdd = { selectPage(NowPlayingPage.Playlist) })
                 } else {
-                    PlayerTrackInfo(model, track, Modifier.widthIn(max = 420.dp).fillMaxWidth()
-                        .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                    PlayerTrackInfo(model, track, Modifier.widthIn(max = contentWidth).fillMaxWidth()
+                        .padding(start = contentInset, end = contentInset, bottom = if (tablet) 12.dp else 8.dp),
                         compactCover = true, addSelected = displayed == NowPlayingPage.Playlist,
                         onAdd = { selectPage(NowPlayingPage.Playlist) }, artworkMotion = artworkMotion)
                     PlayerContent(model, track, playlistTrack, displayed, lyricList, onNeteaseLogin,
                         { selectPage(NowPlayingPage.Playlist) },
-                        Modifier.widthIn(max = 420.dp).fillMaxWidth().weight(1f).padding(horizontal = 8.dp))
+                        Modifier.widthIn(max = contentWidth).fillMaxWidth().weight(1f).padding(horizontal = contentInset),
+                        tablet, controls)
                 }
             }
         }
@@ -257,12 +353,13 @@ private fun PortraitPlayerContent(
 private fun PlayerContent(
     model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
     onNeteaseLogin: () -> Unit, onClosePlaylist: () -> Unit, modifier: Modifier,
+    tablet: Boolean = false, controls: LyricControlsInsets = LyricControlsInsets(),
 ) {
     AnimatedContent(page, modifier.fillMaxWidth().clipToBounds(), transitionSpec = {
         fadeIn(tween(190)) togetherWith fadeOut(tween(150))
     }, label = "Player panel") { visible ->
         when (visible) {
-            NowPlayingPage.Lyrics -> LyricsPanel(model, track, lyricList)
+            NowPlayingPage.Lyrics -> LyricsPanel(model, track, lyricList, tablet, controls)
             NowPlayingPage.Comments -> CommentsPanel(model, track, onNeteaseLogin)
             NowPlayingPage.Queue -> Column(Modifier.fillMaxSize()) {
                 Text("待播队列", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -278,9 +375,9 @@ private fun PlayerContent(
 }
 
 @Composable
-private fun PlayerArtwork(track: Track?, size: Dp, playing: Boolean, motion: Modifier = Modifier) {
+private fun PlayerArtwork(track: Track?, size: Dp, playing: Boolean, motion: Modifier = Modifier, pausedScale: Float = .74f) {
     if (track == null) return
-    val scale by animateFloatAsState(if (playing) 1f else .74f,
+    val scale by animateFloatAsState(if (playing) 1f else pausedScale,
         if (ValueAnimator.areAnimatorsEnabled()) tween(440) else snap(), label = "Paused cover scale")
     Artwork(track, Modifier.size(size * scale).then(motion).shadow(14.dp, RoundedCornerShape(12.dp)), 12.dp, 768)
 }
@@ -464,41 +561,75 @@ private fun PlayerPlaylistPanel(model: CodaModel, track: Track, onNeteaseLogin: 
 private fun PlayerFooter(
     model: CodaModel, page: NowPlayingPage, select: (NowPlayingPage) -> Unit,
     collapsed: Boolean, qualityMenu: Boolean, onQualityMenuChange: (Boolean) -> Unit,
-    compact: Boolean, showVolume: Boolean, modifier: Modifier = Modifier,
+    layout: NowPlayingLayout, showVolume: Boolean, modifier: Modifier = Modifier, contentModifier: Modifier = Modifier,
 ) {
-    AnimatedVisibility(!collapsed, modifier.widthIn(max = 420.dp).fillMaxWidth(),
-        enter = expandVertically(tween(300)) + fadeIn(tween(240)),
-        exit = shrinkVertically(tween(300)) + fadeOut(tween(200)),
+    val tablet = layout == NowPlayingLayout.TabletPortrait
+    val compact = layout == NowPlayingLayout.Landscape
+    AnimatedVisibility(!collapsed, modifier.fillMaxWidth(),
+        enter = if (tablet) fadeIn(tween(240)) else expandVertically(tween(300)) + fadeIn(tween(240)),
+        exit = if (tablet) fadeOut(tween(200)) else shrinkVertically(tween(300)) + fadeOut(tween(200)),
     ) {
         val visibility = if (collapsed) Modifier.clearAndSetSemantics {} else Modifier
-        Column(visibility.fillMaxWidth().padding(horizontal = if (compact) 0.dp else 8.dp)) {
+        Column(visibility.fillMaxWidth().then(contentModifier).padding(horizontal = if (compact || tablet) 0.dp else 8.dp)) {
+            if (tablet && page == NowPlayingPage.Lyrics) LyricAnnotationButtons(model, visible = true)
             AnimatedVisibility(
                 visible = page == NowPlayingPage.Cover || page == NowPlayingPage.Lyrics,
                 enter = expandVertically(tween(220)) + fadeIn(tween(200)),
                 exit = shrinkVertically(tween(220)) + fadeOut(tween(160)),
             ) {
-                Column(Modifier.fillMaxWidth()) {
-                    PlayerScrubber(model, qualityMenu, onQualityMenuChange)
-                    Spacer(Modifier.height(if (compact) 4.dp else 14.dp))
-                    PlayerTransport(model, compact)
-                    if (showVolume) {
-                        Spacer(Modifier.height(if (compact) 0.dp else 16.dp))
-                        PlayerVolume()
-                    }
-                }
+                PlayerPlaybackControls(model, qualityMenu, onQualityMenuChange, compact, showVolume)
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                AudioOutputButton()
-                Spacer(Modifier.weight(1f))
-                PlayerButton(PlayerIcons.Comments, "歌曲评论", selected = page == NowPlayingPage.Comments,
-                    enabled = model.current != null) { select(NowPlayingPage.Comments) }
-                PlayerButton(Icons.AutoMirrored.Filled.List, "待播队列", selected = page == NowPlayingPage.Queue) {
-                    select(NowPlayingPage.Queue)
-                }
-                PlayerButton(PlayerIcons.Lyrics, if (page == NowPlayingPage.Lyrics && !compact) "显示封面" else "显示歌词",
-                    selected = page == NowPlayingPage.Lyrics) {
-                    select(NowPlayingPage.Lyrics)
-                }
+            PlayerUtilityBar(model, page, select, allowsCover = !compact)
+        }
+    }
+}
+
+@Composable
+private fun PlayerPlaybackControls(
+    model: CodaModel, qualityMenu: Boolean, onQualityMenuChange: (Boolean) -> Unit, compact: Boolean, showVolume: Boolean,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        PlayerScrubber(model, qualityMenu, onQualityMenuChange)
+        Spacer(Modifier.height(if (compact) 4.dp else 14.dp))
+        PlayerTransport(model, compact)
+        if (showVolume) {
+            Spacer(Modifier.height(if (compact) 0.dp else 16.dp))
+            PlayerVolume()
+        }
+    }
+}
+
+@Composable
+private fun PlayerUtilityBar(
+    model: CodaModel, page: NowPlayingPage, select: (NowPlayingPage) -> Unit, allowsCover: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { AudioOutputButton() }
+        PlayerButton(PlayerIcons.Comments, "歌曲评论", selected = page == NowPlayingPage.Comments,
+            enabled = model.current != null) { select(NowPlayingPage.Comments) }
+        PlayerButton(Icons.AutoMirrored.Filled.List, "待播队列", selected = page == NowPlayingPage.Queue) {
+            select(NowPlayingPage.Queue)
+        }
+        PlayerButton(PlayerIcons.Lyrics, if (page == NowPlayingPage.Lyrics && allowsCover) "显示封面" else "显示歌词",
+            selected = page == NowPlayingPage.Lyrics) {
+            select(NowPlayingPage.Lyrics)
+        }
+    }
+}
+
+@Composable
+private fun LyricAnnotationButtons(model: CodaModel, visible: Boolean, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+        if (visible) {
+            val lines = model.lyrics
+            val hasRomanization = remember(lines) { lines.any { !it.romanization.isNullOrBlank() } }
+            val hasTranslation = remember(lines) { lines.any { !it.translation.isNullOrBlank() } }
+            if (hasRomanization) PlayerButton(PlayerIcons.Romanization, "罗马音", selected = model.showRomanization) {
+                model.changeLyricRomanization(!model.showRomanization)
+            }
+            if (hasTranslation) PlayerButton(PlayerIcons.Translation, "歌词翻译", selected = model.showTranslation) {
+                model.changeLyricTranslation(!model.showTranslation)
             }
         }
     }
@@ -567,7 +698,9 @@ private fun PlayerButton(
     icon: ImageVector, label: String, selected: Boolean = false, tint: Color = Color.White, enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp).semantics {
+        if (selected) this.selected = true
+    }) {
         Box(Modifier.size(33.dp).background(if (selected) Color.White.copy(alpha = .16f) else Color.Transparent,
             RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
             Icon(icon, label, Modifier.size(21.dp), tint = tint.copy(alpha = if (enabled) 1f else .4f))
@@ -602,7 +735,7 @@ private fun AudioOutputButton() {
     }, contentPadding = PaddingValues(horizontal = 2.dp)) {
         Icon(PlayerIcons.Volume, null, Modifier.size(16.dp), tint = Color.White.copy(alpha = .7f))
         Text(if (canSwitch) "音频输出" else "媒体音量", Modifier.padding(start = 5.dp),
-            fontSize = 11.sp, color = Color.White.copy(alpha = .7f), maxLines = 1)
+            fontSize = 11.sp, color = Color.White.copy(alpha = .7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
