@@ -188,6 +188,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     private var chartProvider: MusicProvider? = null
     private var previewJob: Job? = null
+    private var sidebarPlaybackJob: Job? = null
     private var previewEntry: CatalogEntry? = null
     private var personalHomeJob: Job? = null
     private var personalHomeKey: Pair<Long, java.time.LocalDate>? = null
@@ -444,6 +445,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun selectProvider(provider: MusicProvider) {
         if (selectedProvider == provider) return
+        cancelSidebarPlayback()
         selectedProvider = provider
         library.preferences.edit().putString("browse-provider", provider.name).apply()
         clearSearch()
@@ -612,6 +614,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun signOutProvider(provider: MusicProvider) {
+        if (selectedProvider == provider) cancelSidebarPlayback()
         providerJobs[provider]?.cancel()
         if (runCatching { vault.clear(provider) }.isFailure) {
             updateProviderAccount(provider) { it.copy(status = "清除登录数据失败") }
@@ -796,6 +799,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun signOut() {
+        if (selectedProvider == MusicProvider.Netease) cancelSidebarPlayback()
         accountJob?.cancel()
         libraryUpdateJob?.cancel()
         handoffJob?.cancel()
@@ -1195,7 +1199,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun deleteCloudPlaylist(entry: CatalogEntry, onDeleted: (CatalogEntry) -> Unit) {
-        if (!canEdit(entry)) return
+        if (!canEditPlaylist(entry)) return
         updateCloudLibrary("已删除歌单") { profile, cookies ->
             Netease.deletePlaylist(entry.id, cookies)
             val entries = Netease.userPlaylists(profile.id, cookies)
@@ -1209,7 +1213,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun changeCloudPlaylist(entry: CatalogEntry, track: Track, add: Boolean) {
         val id = track.id.toLongOrNull() ?: return
-        if (!canEdit(entry)) return
+        if (!canEditPlaylist(entry)) return
         updateCloudLibrary(if (add) "已加入歌单" else "已移除歌曲") { _, cookies ->
             Netease.playlistTrack(entry.id, id, add, cookies)
             val apply: () -> Unit = {
@@ -1219,8 +1223,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    private fun canEdit(entry: CatalogEntry) =
-        entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList &&
+    internal fun canEditPlaylist(entry: CatalogEntry) =
+        account != null && entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList &&
             cloudPlaylists.any { it.id == entry.id && it.owned }
 
     private fun updateCloudLibrary(
@@ -1402,13 +1406,46 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    internal fun playSidebarPlaylist(entry: CatalogEntry) {
+        if (entry.provider != selectedProvider || profilePlaylists().none { it.matches(entry) }) return
+        val cached = collections[entry]?.tracks.orEmpty()
+        if (cached.isNotEmpty()) {
+            play(cached, 0)
+            return
+        }
+        sidebarPlaybackJob?.cancel()
+        val queueRevision = playbackQueue.generation
+        val playingTrack = current?.id
+        sidebarPlaybackJob = viewModelScope.launch {
+            try {
+                val tracks = detailsFor(entry).tracks
+                if (selectedProvider != entry.provider || profilePlaylists().none { it.matches(entry) } ||
+                    playbackQueue.generation != queueRevision || current?.id != playingTrack) return@launch
+                sidebarPlaybackJob = null
+                if (tracks.isNotEmpty()) play(tracks, 0) else playbackError = "歌单暂无歌曲"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                playbackError = "歌单加载失败"
+            } finally {
+                if (isActive) sidebarPlaybackJob = null
+            }
+        }
+    }
+
     fun play(tracks: List<Track>, index: Int) {
         if (index !in tracks.indices) return
+        cancelSidebarPlayback()
         val player = controller ?: run { playbackError = "播放器正在连接，请稍后重试"; return }
         playbackError = null
         player.setMediaItems(tracks.map(Track::mediaItem), index, 0)
         player.prepare()
         player.play()
+    }
+
+    private fun cancelSidebarPlayback() {
+        sidebarPlaybackJob?.cancel()
+        sidebarPlaybackJob = null
     }
 
     fun togglePlay() {

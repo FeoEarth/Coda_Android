@@ -66,7 +66,7 @@ internal fun PhoneDock(
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            DockSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds)) {
+            FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds)) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
                     .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -74,7 +74,7 @@ internal fun PhoneDock(
                     DockTransport(model, track != null)
                 }
             }
-            DockSurface(haze) { DockTabs(selected, onTab, onDragTab) }
+            FloatingChromeSurface(haze) { DockTabs(selected, onTab, onDragTab) }
         }
     }
 }
@@ -89,7 +89,7 @@ internal fun TabletPlayerDock(
     val favorite = track != null && model.favorites.any { it.id == track.id }
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets)
         .padding(start = layout.detailStart + TabletDockInset, end = TabletDockInset, bottom = 10.dp)) {
-        DockSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds), shape = RoundedCornerShape(26.dp)) {
+        FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds), shape = RoundedCornerShape(26.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).openPlayerOnSwipe(track != null, openPlayer)
                 .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 val summaryWidth = if (layout.showsDockProgress) Modifier.width(180.dp) else Modifier.weight(1f)
@@ -250,8 +250,8 @@ private fun capsulePosition(fraction: Float): Float =
 
 @OptIn(ExperimentalHazeApi::class)
 @Composable
-private fun DockSurface(
-    haze: HazeState, modifier: Modifier = Modifier, shape: Shape = CircleShape, content: @Composable () -> Unit,
+internal fun FloatingChromeSurface(
+    haze: HazeState? = null, modifier: Modifier = Modifier, shape: Shape = CircleShape, content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < .5f
@@ -263,7 +263,7 @@ private fun DockSurface(
     val rim = remember(dark) { Brush.verticalGradient(listOf(
         Color.White.copy(alpha = if (dark) .36f else .90f), Color.White.copy(alpha = .18f),
         Color.Black.copy(alpha = if (dark) .28f else .09f))) }
-    val material = if (haze.blurEnabled) {
+    val material = if (haze?.blurEnabled == true) {
         Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
     } else Modifier.background(tint.copy(alpha = .90f))
     Box(modifier.fillMaxWidth().shadow(5.dp, shape).clip(shape).border(1.dp, rim, shape)) {

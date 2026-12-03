@@ -55,7 +55,7 @@ internal fun CollectionScreen(
     model: CodaModel, entry: CatalogEntry, section: ArtistSection?, modifier: Modifier, bottom: Dp, wide: Boolean,
     origin: String, back: () -> Unit, onColorScheme: (Boolean) -> Unit, current: Boolean,
     onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit, openRelated: (CatalogEntry) -> Unit,
-    openSection: (ArtistSection) -> Unit,
+    openSection: (ArtistSection) -> Unit, showBack: Boolean = true,
 ) {
     val content = model.collectionContent(entry)
     val dark = isSystemInDarkTheme()
@@ -82,7 +82,7 @@ internal fun CollectionScreen(
             track.title.contains(query, true) || track.artist.contains(query, true) || track.album.contains(query, true)
         }
     }
-    val editable = model.account != null && entry.provider == MusicProvider.Netease && entry.owned && !entry.likedList
+    val editable = model.canEditPlaylist(entry)
     val inset = catalogInset(wide)
     MaterialTheme(colorScheme = if (appearance.dark) CodaNight else CodaDay) {
         val colors = MaterialTheme.colorScheme
@@ -90,7 +90,7 @@ internal fun CollectionScreen(
             Box {
                 if (!wide) DetailBackdrop(appearance)
                 Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
-                    CatalogBackBar(if (wide) "" else origin, back = back)
+                    if (showBack) CatalogBackBar(if (wide) "" else origin, back = back)
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         val width = maxWidth
                         LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
@@ -244,16 +244,7 @@ private fun CollectionActions(
             dismissButton = { TextButton(onClick = { batchDownload = false }) { Text("取消") } },
         )
     }
-    if (tabVisible && confirmDelete) AlertDialog(
-        onDismissRequest = { confirmDelete = false },
-        title = { Text("删除网易云歌单？") },
-        text = { Text(entry.title) },
-        confirmButton = { TextButton(enabled = !model.cloudLibraryUpdating, onClick = {
-            confirmDelete = false
-            model.deleteCloudPlaylist(entry, onDeleted)
-        }) { Text("删除") } },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
-    )
+    if (tabVisible && confirmDelete) DeleteCloudPlaylistDialog(model, entry, onDeleted) { confirmDelete = false }
 
     DetailActionRow {
         DetailIconButton(
@@ -289,6 +280,20 @@ private fun CollectionActions(
             }
         }
     }
+}
+
+@Composable
+internal fun DeleteCloudPlaylistDialog(model: CodaModel, entry: CatalogEntry, onDeleted: (CatalogEntry) -> Unit, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("删除网易云歌单？") },
+        text = { Text(entry.title) },
+        confirmButton = { TextButton(enabled = !model.cloudLibraryUpdating && model.canEditPlaylist(entry), onClick = {
+            dismiss()
+            model.deleteCloudPlaylist(entry, onDeleted)
+        }) { Text("删除") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
 }
 
 @Composable

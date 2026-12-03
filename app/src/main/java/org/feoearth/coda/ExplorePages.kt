@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -16,8 +17,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -43,20 +47,32 @@ internal fun ExploreRoot(
     model: CodaModel, query: String, searchTab: SearchTab, bottom: Dp, wide: Boolean,
     searchKeywords: Result<List<SearchKeyword>>?, onQuery: (String) -> Unit, onSubmit: (String) -> Unit,
     selectTab: (SearchTab) -> Unit, open: (CatalogEntry) -> Unit,
-    openCategory: (String) -> Unit, openCharts: () -> Unit,
+    openCategory: (String) -> Unit, searchFocus: (() -> Unit)? = null, openCharts: () -> Unit,
 ) {
     val provider = model.selectedProvider
     val suggestionsOnly = provider == MusicProvider.Qishui
     val keyword = query.trim()
     val inset = catalogInset(wide)
+    val scroll = rememberLazyListState()
+    val searchRequester = remember { FocusRequester() }
+    val focusRequested = searchFocus != null
+    LaunchedEffect(focusRequested) {
+        if (focusRequested) scroll.scrollToItem(0)
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = maxWidth
-        LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
+        LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
             item(key = "search") {
                 Column(Modifier.padding(horizontal = inset)) {
                     if (!wide) PageTitle(if (keyword.isEmpty()) "探索" else "搜索：$keyword")
                     SearchField(query, onQuery, "搜索歌曲、歌手、专辑、歌单", { onSubmit(query) },
-                        Modifier.padding(top = if (wide) 8.dp else 0.dp), height = 48.dp)
+                        Modifier.padding(top = if (wide) 8.dp else 0.dp).focusRequester(searchRequester), height = 48.dp)
+                }
+                LaunchedEffect(focusRequested) {
+                    if (searchFocus != null) {
+                        searchRequester.requestFocus()
+                        searchFocus()
+                    }
                 }
             }
             val keywords = searchKeywords?.getOrNull().orEmpty().filter {

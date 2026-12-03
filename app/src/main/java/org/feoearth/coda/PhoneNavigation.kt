@@ -8,6 +8,12 @@ internal enum class ArtistSection(val title: String) {
 
 internal data class ArtistSectionDestination(val artist: CatalogEntry, val section: ArtistSection) : Serializable
 
+internal data class TabletSidebarRoot(val key: String, val depth: Int) : Serializable {
+    private companion object {
+        const val serialVersionUID = 1L
+    }
+}
+
 internal data class PhoneDestination(
     val tab: PhoneTab,
     val page: PhonePage? = null,
@@ -15,9 +21,11 @@ internal data class PhoneDestination(
     val ancestors: List<CatalogEntry>? = null,
     val exploreCategory: String? = null,
     val artistSection: ArtistSectionDestination? = null,
+    val sidebarRoot: TabletSidebarRoot? = null,
 ) : Serializable {
     val collections: List<CatalogEntry> get() = ancestors.orEmpty() + listOfNotNull(collection)
     val depth: Int get() = (if (page != null) 1 else 0) + collections.size + (if (artistSection != null) 1 else 0)
+    val isSidebarRoot: Boolean get() = sidebarRoot?.depth == depth
     val visibleArtistSection: ArtistSection? get() = artistSection?.takeIf { collection?.matches(it.artist) == true }?.section
     val pageTitle: String? get() = exploreCategory ?: page?.titleFor(collection?.provider ?: MusicProvider.Netease)
     val pageStateKey: String get() = exploreCategory?.let { "$tab/$page/$it" } ?: "$tab/$page"
@@ -42,9 +50,12 @@ internal data class PhoneDestination(
 
     fun parent(): PhoneDestination {
         val trail = ancestors.orEmpty()
-        if (visibleArtistSection != null) return copy(artistSection = null)
-        return if (collection != null) copy(collection = trail.lastOrNull(), ancestors = trail.dropLast(1).takeIf { it.isNotEmpty() })
-        else copy(page = null, exploreCategory = null)
+        val parent = when {
+            visibleArtistSection != null -> copy(artistSection = null)
+            collection != null -> copy(collection = trail.lastOrNull(), ancestors = trail.dropLast(1).takeIf { it.isNotEmpty() })
+            else -> copy(page = null, exploreCategory = null)
+        }
+        return if (sidebarRoot != null && parent.depth < sidebarRoot.depth) parent.copy(sidebarRoot = null) else parent
     }
 
     private companion object {
@@ -72,11 +83,20 @@ internal data class PhoneNavigation(
         return copy(destinations = next)
     }
 
-    fun remove(entry: CatalogEntry): PhoneNavigation = copy(destinations = destinations.mapValues { (_, route) ->
-        var remaining = route
-        while (remaining.collections.any { it.matches(entry) }) remaining = remaining.parent()
-        remaining
-    }.filterValues { it.depth > 0 })
+    fun openSidebar(destination: PhoneDestination, key: String): PhoneNavigation =
+        replace(destination.copy(sidebarRoot = TabletSidebarRoot(key, destination.depth))).copy(tab = destination.tab)
+
+    fun remove(entry: CatalogEntry): PhoneNavigation {
+        val openedFromSidebar = current.sidebarRoot?.key == sidebarPlaylistKey(entry)
+        val pruned = copy(destinations = destinations.mapValues { (_, route) ->
+            var remaining = route
+            while (remaining.collections.any { it.matches(entry) }) remaining = remaining.parent()
+            remaining
+        }.filterValues { it.depth > 0 })
+        return if (openedFromSidebar) {
+            pruned.openSidebar(PhoneDestination(PhoneTab.Home), sidebarTabKey(PhoneTab.Home))
+        } else pruned
+    }
 
     private companion object {
         const val serialVersionUID = -6368156566399766404L

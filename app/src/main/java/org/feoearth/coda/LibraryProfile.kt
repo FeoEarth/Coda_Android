@@ -43,7 +43,7 @@ import java.text.NumberFormat
 @Composable
 internal fun LibraryProfile(
     model: CodaModel, bottom: Dp, onPage: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit,
-    onAccount: () -> Unit, onSettings: () -> Unit, onSignOut: () -> Unit,
+    onAccount: () -> Unit, onSettings: () -> Unit, onSignOut: () -> Unit, wide: Boolean = false,
 ) {
     val provider = model.selectedProvider
     val netease = provider == MusicProvider.Netease
@@ -77,7 +77,7 @@ internal fun LibraryProfile(
     val scroll = rememberLazyListState()
     val compactTitle by remember { derivedStateOf { scroll.firstVisibleItemIndex > 0 } }
     Column(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
+        if (!wide) Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
             Crossfade(compactTitle, animationSpec = tween(160), label = "Library navigation title") { visible ->
                 if (visible) Text("我的", Modifier.semantics { heading() }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -89,14 +89,14 @@ internal fun LibraryProfile(
             val width = maxWidth
             LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = bottom + 16.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                item(key = "profile title") {
+                if (!wide) item(key = "profile title") {
                     Box(Modifier.padding(horizontal = catalogInset(false))) { PageTitle("我的", root = false) }
                 }
                 item(key = "profile header") {
                     val cover = Track("profile:${provider.name}", nickname ?: "我的", subtitle,
                         artwork = model.profileAvatar(provider))
-                    CoverDetailHero(cover, metadata, width, wide = false, circularArtwork = true, showsAvatar = false) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally,
+                    CoverDetailHero(cover, metadata, width, wide, circularArtwork = true, showsAvatar = false) {
+                        Column(horizontalAlignment = if (wide) Alignment.Start else Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             if (nickname == null) TextButton(onClick = onAccount) { Text(login, fontSize = 17.sp) }
                             ProfileActions(model, nickname != null, playlists.firstOrNull(CatalogEntry::likedList),
@@ -251,13 +251,68 @@ internal fun LibrarySectionPage(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun LibraryCollections(
+    model: CodaModel, bottom: Dp, wide: Boolean, showBack: Boolean, back: () -> Unit,
+    open: (CatalogEntry) -> Unit, onAccount: () -> Unit,
+) {
+    val visible = LocalPhoneTabVisible.current
+    val signedIn = model.selectedProvider == MusicProvider.Netease && model.account != null
+    val kinds = listOf(CatalogKind.Albums, CatalogKind.Artists)
+    var kind by rememberSaveable { mutableStateOf(CatalogKind.Albums) }
+    LaunchedEffect(visible, signedIn, model.subscriptionSessionVersion) {
+        if (visible && signedIn) kinds.forEach { model.loadSubscriptions(it) }
+    }
+    val albums = model.subscriptionContent(CatalogKind.Albums)
+    val artists = model.subscriptionContent(CatalogKind.Artists)
+    val content = if (kind == CatalogKind.Albums) albums else artists
+    Column(Modifier.fillMaxSize()) {
+        if (showBack) CatalogBackBar("账户", PhonePage.Collections.title, back)
+        if (!signedIn) {
+            CenterMessage {
+                Text("登录网易云音乐后查看我的收藏")
+                TextButton(onClick = onAccount) { Text("登录") }
+            }
+        } else BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val width = maxWidth
+            LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
+                item(key = "collections header") {
+                    val cover = Track("saved-collections", PhonePage.Collections.title, "我的音乐",
+                        artwork = albums.entries.firstOrNull()?.artwork)
+                    CoverDetailHero(cover, "${albums.entries.size} 张专辑 · ${artists.entries.size} 位歌手",
+                        width, wide, circularArtwork = false, showsAvatar = false) {
+                        SingleChoiceSegmentedButtonRow(Modifier.widthIn(max = 240.dp).fillMaxWidth()) {
+                            kinds.forEachIndexed { index, choice ->
+                                SegmentedButton(shape = SegmentedButtonDefaults.itemShape(index, kinds.size),
+                                    onClick = { kind = choice }, selected = kind == choice) { Text(choice.label) }
+                            }
+                        }
+                    }
+                }
+                if (content.loading || content.error != null || content.entries.isEmpty()) item(key = "collection status") {
+                    Box(Modifier.fillMaxWidth().heightIn(min = if (content.entries.isEmpty()) 200.dp else 0.dp),
+                        contentAlignment = Alignment.Center) {
+                        FeedStatus(content.loading, content.error != null,
+                            if (content.entries.isNotEmpty()) "" else if (kind == CatalogKind.Albums) "还没有收藏专辑" else "还没有关注歌手") {
+                            model.loadSubscriptions(kind, refresh = true)
+                        }
+                    }
+                }
+                catalogGrid(content.entries, width, catalogInset(wide), open,
+                    artistSize = if (wide) 100.dp else 80.dp, subtitle = ::profileCoverSubtitle)
+            }
+        }
+    }
+}
+
 private fun profileCoverSubtitle(entry: CatalogEntry): String? = when (entry.kind) {
     CatalogKind.Playlists -> if (entry.trackCount > 0 || entry.provider == MusicProvider.Netease) "${entry.trackCount} 首" else null
     CatalogKind.Albums -> entry.subtitle
     else -> null
 }
 
-private val MusicProvider.separatesSavedPlaylists: Boolean
+internal val MusicProvider.separatesSavedPlaylists: Boolean
     get() = this == MusicProvider.Netease || this == MusicProvider.QQ || this == MusicProvider.Bodian
 
 private fun List<CatalogEntry>.forSection(page: PhonePage, separatesSaved: Boolean): List<CatalogEntry> {
@@ -272,7 +327,7 @@ internal fun CodaModel.profileNickname(provider: MusicProvider): String? =
 internal fun CodaModel.profileAvatar(provider: MusicProvider): String? =
     if (provider == MusicProvider.Netease) account?.avatar else providerAccounts[provider]?.avatar
 
-private fun CodaModel.profilePlaylists(): List<CatalogEntry> =
+internal fun CodaModel.profilePlaylists(): List<CatalogEntry> =
     if (selectedProvider == MusicProvider.Netease) cloudPlaylists else providerAccounts[selectedProvider]?.playlists.orEmpty()
 
 private fun CodaModel.profilePlaylistStatus(): String? =

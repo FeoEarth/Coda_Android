@@ -74,6 +74,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val page = route.page
     var query by rememberSaveable { mutableStateOf("") }
     var searchTab by rememberSaveable { mutableStateOf(SearchTab.All) }
+    var focusSidebarSearch by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var accountProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
@@ -121,11 +122,21 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (pendingSearch != null) {
             expanded = false
             showSettings = false
+            focusSidebarSearch = false
+            if (provider != MusicProvider.Netease) navigation = navigation.copy(destinations = emptyMap())
             navigation = navigation.replace(PhoneDestination(PhoneTab.Explore)).copy(tab = PhoneTab.Explore)
             model.selectProvider(MusicProvider.Netease)
             searchTab = SearchTab.All
             query = pendingSearch
             consumeSearch()
+        }
+    }
+    if (page == PhonePage.LikedSongs) {
+        val liked = model.profilePlaylists().firstOrNull(CatalogEntry::likedList)
+        LaunchedEffect(route, liked) {
+            if (liked != null && navigation.current == route) {
+                navigation = navigation.replace(route.copy(page = null, collection = liked))
+            }
         }
     }
     LaunchedEffect(tab, page, route.exploreCategory, provider, model.account?.id, model.subscriptionSessionVersion) {
@@ -205,6 +216,11 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         when {
             expanded -> expanded = false
             showSettings -> showSettings = false
+            route.isSidebarRoot -> {
+                focus.clearFocus()
+                focusSidebarSearch = false
+                navigation = navigation.openSidebar(PhoneDestination(PhoneTab.Home), sidebarTabKey(PhoneTab.Home))
+            }
             route.depth > 0 -> {
                 focus.clearFocus()
                 navigation = navigation.replace(route.parent())
@@ -226,6 +242,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val selectTab: (PhoneTab) -> Unit = {
         focus.clearFocus()
         showSettings = false
+        focusSidebarSearch = false
         navigation = navigation.select(it)
     }
     val dragToTab: (PhoneTab) -> Unit = {
@@ -233,16 +250,19 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (navigation != next) {
             focus.clearFocus()
             showSettings = false
+            focusSidebarSearch = false
             navigation = next
         }
     }
     val selectProvider: (MusicProvider) -> Unit = {
         if (provider != it) navigation = navigation.copy(destinations = emptyMap())
         if (provider != it) searchTab = SearchTab.All
+        focusSidebarSearch = false
         model.selectProvider(it)
     }
     val openSettings = {
         focus.clearFocus()
+        focusSidebarSearch = false
         showSettings = true
     }
     val closeSettings = { showSettings = false }
@@ -283,9 +303,15 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 .coerceAtLeast(0.dp)
             Row(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).then(dockBackdrop)) {
                 if (tablet != null) {
-                    TabletNavigation(model, tab, settingsSelected = inlineSettings, onTab = selectTab,
+                    TabletNavigation(model, route, settingsSelected = inlineSettings,
+                        onDestination = { destination, key ->
+                            focus.clearFocus()
+                            showSettings = false
+                            focusSidebarSearch = destination.tab == PhoneTab.Explore
+                            navigation = navigation.openSidebar(destination, key)
+                        },
                         onProvider = { source -> closeSettings(); selectProvider(source) },
-                        onAccount = openAccount, onSettings = openSettings,
+                        onAccount = openAccount, onSettings = openSettings, onDeleted = { navigation = navigation.remove(it) },
                         modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
                             .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
                 }
@@ -339,7 +365,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                     }, openSection = {
                                         focus.clearFocus()
                                         navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
-                                    })
+                                    }, showBack = !sidebar || !destination.isSidebarRoot)
                             }
                         } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
                             .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
@@ -358,7 +384,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                         model.search(keyword, searchTab, provider)
                                     }
                                 }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
-                                onSignOut = resetNavigation)
+                                onSignOut = resetNavigation,
+                                searchFocus = if (current && focusSidebarSearch) ({ focusSidebarSearch = false }) else null)
                         }
                     }
                 }

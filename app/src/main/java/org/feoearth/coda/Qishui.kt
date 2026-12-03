@@ -200,7 +200,8 @@ internal object Qishui {
                 val id = item.text("id")?.toLongOrNull() ?: return@mapNotNull null
                 val title = item.text("public_title") ?: item.text("title") ?: item.text("name") ?: return@mapNotNull null
                 CatalogEntry(id, title, "", image(item.opt("url_cover") ?: item.opt("cover_url")), CatalogKind.Playlists,
-                    MusicProvider.Qishui, remoteKey = id.toString(), trackCount = item.optInt("count_tracks"))
+                    MusicProvider.Qishui, remoteKey = id.toString(), likedList = item.optInt("type", item.optInt("playlist_type")) == 1,
+                    trackCount = item.optInt("count_tracks"))
             }
             if (!body.flag("has_more")) return result.distinctBy(CatalogEntry::id)
             cursor = body.text("next_cursor") ?: throw IOException("汽水歌单分页数据不完整")

@@ -51,7 +51,8 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), ExploreCategory("歌单"), Daily("每日推荐"), Radio("私人漫游"),
     CreatedPlaylists("创建的歌单"), SavedPlaylists("收藏的歌单"),
-    Favorites("我喜欢的音乐"), SavedAlbums("收藏的专辑"), FollowedArtists("收藏的歌手"),
+    Favorites("我喜欢的音乐"), LikedSongs("我喜欢的音乐"), Collections("我的收藏"),
+    SavedAlbums("收藏的专辑"), FollowedArtists("收藏的歌手"),
     History("本机播放记录"), OnlineHistory("最近播放"), ListeningRank("播放排行"),
     Cloud("音乐云盘"), Files("本地音乐"), Downloads("我的下载");
 
@@ -73,7 +74,7 @@ internal fun PhonePages(
     onPage: (PhonePage) -> Unit, onExploreCategory: (String) -> Unit, onCollection: (CatalogEntry) -> Unit,
     onBack: () -> Unit, onQuery: (String) -> Unit, onSearchTab: (SearchTab) -> Unit,
     onSubmit: (String) -> Unit, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, onSettings: () -> Unit,
-    onSignOut: () -> Unit,
+    onSignOut: () -> Unit, searchFocus: (() -> Unit)? = null,
 ) {
     val tab = destination.tab
     val page = destination.page
@@ -130,7 +131,7 @@ internal fun PhonePages(
     pageStates.SaveableStateProvider(if (exploreCategory == null) stateKey else "$stateKey/$exploreCategory") {
         if (page == null && tab == PhoneTab.Explore) {
             ExploreRoot(model, query, searchTab, bottom, wide, searchKeywords, onQuery, onSubmit,
-                onSearchTab, onCollection, onExploreCategory) { onPage(PhonePage.Charts) }
+                onSearchTab, onCollection, onExploreCategory, searchFocus) { onPage(PhonePage.Charts) }
             return@SaveableStateProvider
         }
         if (page == PhonePage.ExploreCategory && exploreCategory != null) {
@@ -161,8 +162,27 @@ internal fun PhonePages(
             }
             return@SaveableStateProvider
         }
-        if (!wide && tab == PhoneTab.Library && page == null) {
-            LibraryProfile(model, bottom, onPage, onCollection, onAccount, onSettings, onSignOut)
+        if (tab == PhoneTab.Library && page == null) {
+            LibraryProfile(model, bottom, onPage, onCollection, onAccount, onSettings, onSignOut, wide = wide)
+            return@SaveableStateProvider
+        }
+        if (page == PhonePage.Collections) {
+            LibraryCollections(model, bottom, wide, showBack = !wide || !destination.isSidebarRoot, onBack, onCollection, onAccount)
+            return@SaveableStateProvider
+        }
+        if (page == PhonePage.LikedSongs) {
+            Column(Modifier.fillMaxSize().padding(bottom = bottom)) {
+                if (!wide || !destination.isSidebarRoot) CatalogBackBar("账户", page.title, onBack)
+                CenterMessage {
+                    if (!listeningSignedIn) {
+                        Text("登录后查看你喜欢的音乐")
+                        TextButton(onClick = onAccount) { Text("登录") }
+                    } else {
+                        Text(model.accountStatus ?: "暂无喜欢的歌单")
+                        TextButton(onClick = model::refreshCloudPlaylists) { Text("刷新") }
+                    }
+                }
+            }
             return@SaveableStateProvider
         }
         if (page != null && (page == PhonePage.CreatedPlaylists || page == PhonePage.SavedPlaylists ||
@@ -175,7 +195,7 @@ internal fun PhonePages(
             return@SaveableStateProvider
         }
         Column(Modifier.widthIn(max = 700.dp).fillMaxSize()) {
-            if (page != null) BackLabel(tab.title, onBack)
+            if (page != null && (!wide || !destination.isSidebarRoot)) BackLabel(tab.title, onBack)
             if (page == PhonePage.Downloads) {
                 PageTitle(page.title)
                 Box(Modifier.fillMaxSize().padding(bottom = bottom)) { DownloadsScreen(model) }

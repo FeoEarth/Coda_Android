@@ -263,10 +263,11 @@ internal object Kugou {
             val listID = item.first("listid", "list_id", "specialid", "id")?.toLongOrNull()?.takeIf { it > 0 }
                 ?: return@mapNotNull null
             val title = item.first("name", "listname", "list_name", "specialname") ?: return@mapNotNull null
+            val liked = title in setOf("我喜欢", "我的喜欢", "我喜欢的音乐", "喜欢的音乐")
             val count = item.first("count", "song_count", "total", "file_count", "songcount")?.toIntOrNull() ?: 0
             CatalogEntry(listID, title, "", https(item.first("pic", "img", "image")?.replace("{size}", "240"))?.toString(),
                 CatalogKind.Playlists, MusicProvider.Kugou, remoteKey = item.first("create_gid", "createGid")
-                    ?.takeIf(collectionKeyFormat::matches), trackCount = count)
+                    ?.takeIf(collectionKeyFormat::matches), likedList = liked, trackCount = count)
         }.distinctBy(CatalogEntry::id)
     }
 
