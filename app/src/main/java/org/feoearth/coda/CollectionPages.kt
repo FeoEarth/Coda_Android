@@ -269,22 +269,23 @@ private fun CollectionActions(
                 else -> model.togglePlaylistSubscription(entry)
             }
         }
-        val colors = MaterialTheme.colorScheme
         DetailPrimaryButton("播放", PlayerIcons.Play, Modifier.weight(1f), enabled = tracks.isNotEmpty()) {
             model.play(tracks, 0)
         }
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable) { menu = true }
-            DropdownMenu(expanded = tabVisible && menu, onDismissRequest = { menu = false }) {
-                if (downloadable) DropdownMenuItem(text = { Text("下载全部") }, onClick = {
+            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = tabVisible && (downloadable || editable), width = 206.dp) {
+                if (downloadable) CodaMenuItem("下载全部", icon = PlayerIcons.Downloads) {
                     menu = false
                     batchDownload = true
-                })
-                if (editable) DropdownMenuItem(text = { Text("删除歌单", color = colors.error) },
-                    enabled = !model.cloudLibraryUpdating, onClick = {
+                }
+                if (editable) {
+                    if (downloadable) CodaMenuDivider()
+                    CodaMenuItem("删除歌单", destructive = true, enabled = !model.cloudLibraryUpdating) {
                         menu = false
                         confirmDelete = true
-                    })
+                    }
+                }
             }
         }
     }

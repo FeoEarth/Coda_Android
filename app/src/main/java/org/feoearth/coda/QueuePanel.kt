@@ -12,6 +12,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
@@ -162,19 +165,20 @@ internal fun QueuePanel(model: CodaModel) {
                             IconButton(onClick = { menu = true }, enabled = active == null) {
                                 Icon(Icons.Default.MoreVert, "待播操作")
                             }
-                            DropdownMenu(expanded = menu && active == null, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("上移") }, enabled = index > 0, onClick = {
+                            CodaMenu(menu, { menu = false }, "待播操作", anchorVisible = active == null, width = 178.dp) {
+                                CodaMenuItem("上移", icon = Icons.Default.KeyboardArrowUp, enabled = index > 0) {
                                     menu = false
                                     model.moveInQueue(queue, index, index - 1)
-                                })
-                                DropdownMenuItem(text = { Text("下移") }, enabled = index < rows.lastIndex, onClick = {
+                                }
+                                CodaMenuItem("下移", icon = Icons.Default.KeyboardArrowDown, enabled = index < rows.lastIndex) {
                                     menu = false
                                     model.moveInQueue(queue, index, index + 1)
-                                })
-                                DropdownMenuItem(text = { Text("移出待播") }, onClick = {
+                                }
+                                CodaMenuDivider()
+                                CodaMenuItem("移出待播", icon = Icons.Default.Close, destructive = true) {
                                     menu = false
                                     model.removeFromQueue(slot.timelineIndex)
-                                })
+                                }
                             }
                         }
                     },

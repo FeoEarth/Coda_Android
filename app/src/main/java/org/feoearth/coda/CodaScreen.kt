@@ -29,6 +29,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -230,7 +231,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider != it) searchTab = SearchTab.All
         model.selectProvider(it)
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    CodaMenuHost(Modifier.fillMaxSize()) {
         val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
         Scaffold(
             modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
@@ -588,8 +589,8 @@ internal fun TrackRow(
 ) {
     val selected = model.current?.id == track.id
     val tabVisible = LocalPhoneTabVisible.current
-    var actions by remember { mutableStateOf(false) }
-    var choosePlaylist by remember { mutableStateOf(false) }
+    var actions by remember(track.id) { mutableStateOf(false) }
+    var choosePlaylist by remember(track.id) { mutableStateOf(false) }
     if (tabVisible && choosePlaylist) {
         val available = model.cloudPlaylists.filter { it.owned && !it.likedList }
         AlertDialog(
@@ -617,77 +618,79 @@ internal fun TrackRow(
         Modifier.clip(RoundedCornerShape(14.dp)).background(if (selected) colors.surfaceVariant else Color.Transparent)
             .clickable(onClick = play).padding(vertical = 7.dp)
     }
-    Row(
-        Modifier.fillMaxWidth().then(rowStyle),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    val menu: @Composable () -> Unit = {
+        CodaMenu(actions, { actions = false }, "歌曲操作", anchorVisible = tabVisible, width = 256.dp) {
+            val favorite = model.favorites.any { it.id == track.id }
+            CodaMenuItem(if (favorite) "取消收藏" else "收藏歌曲",
+                icon = if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder) {
+                actions = false
+                model.favorite(track)
+            }
+            CodaMenuItem("下一首播放", icon = PlayerIcons.Next) {
+                actions = false
+                model.playNext(track)
+            }
+            CodaMenuItem("加入待播", icon = Icons.AutoMirrored.Filled.List) {
+                actions = false
+                model.append(track)
+            }
+            val neteaseID = track.id.toLongOrNull()
+            if (neteaseID != null && model.account != null) {
+                CodaMenuDivider()
+                val liked = neteaseID in model.cloudLikedIDs
+                CodaMenuItem(if (liked) "取消网易云喜欢" else "加入网易云喜欢",
+                    icon = if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    enabled = !model.cloudLibraryUpdating) {
+                    actions = false
+                    model.toggleCloudLike(track)
+                }
+                CodaMenuItem("加入网易云歌单", icon = PlayerIcons.PlaylistAdd, enabled = !model.cloudLibraryUpdating) {
+                    actions = false
+                    choosePlaylist = true
+                }
+            }
+            val downloadable = model.canDownload(track)
+            if (downloadable || remove != null) CodaMenuDivider()
+            if (downloadable) {
+                val work = model.downloads[track.id]
+                val downloaded = model.downloaded.any { it.id == track.id }
+                val active = work?.state?.isFinished == false
+                val label = when {
+                    downloaded -> "删除下载"
+                    active -> "取消下载（${work?.progress?.getInt("percent", 0) ?: 0}%）"
+                    work?.state == WorkInfo.State.FAILED -> "重试下载"
+                    else -> "下载到本地（无线网络）"
+                }
+                val failure = if (work?.state == WorkInfo.State.FAILED && !downloaded) {
+                    work.outputData.getString("message") ?: "下载失败"
+                } else null
+                CodaMenuItem(label, icon = if (downloaded) Icons.Default.Delete else PlayerIcons.Downloads,
+                    destructive = downloaded, subtitle = failure) {
+                    actions = false
+                    when {
+                        downloaded -> model.removeDownload(track)
+                        active -> model.cancelDownload(track)
+                        else -> model.download(track)
+                    }
+                }
+            }
+            if (remove != null) CodaMenuItem(removeLabel, icon = Icons.Default.Close, destructive = true) {
+                actions = false
+                remove()
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().then(rowStyle), verticalAlignment = Alignment.CenterVertically) {
         Artwork(track, Modifier.size(if (libraryStyle) 48.dp else 44.dp), pixels = 128)
         SongText(track, Modifier.weight(1f).padding(start = 12.dp), libraryStyle, selected)
         if (libraryStyle && selected) PlayingIndicator(model.playing, Modifier.padding(start = 8.dp))
         else if (track.duration > 0) Text(timeText(track.duration), fontSize = if (libraryStyle) 13.sp else 12.sp,
             color = colors.onSurfaceVariant.copy(alpha = if (libraryStyle) .74f else 1f), modifier = Modifier.padding(start = 8.dp))
-        Box {
-            if (!libraryStyle) IconButton(onClick = { actions = true }, modifier = Modifier.size(36.dp)) {
+        if (libraryStyle) menu() else Box {
+            IconButton(onClick = { actions = true }, modifier = Modifier.size(36.dp)) {
                 Icon(PlayerIcons.More, "歌曲操作", Modifier.size(20.dp))
             }
-            DropdownMenu(expanded = tabVisible && actions, onDismissRequest = { actions = false }) {
-                val favorite = model.favorites.any { it.id == track.id }
-                DropdownMenuItem(text = { Text(if (favorite) "取消收藏" else "收藏歌曲") }, onClick = {
-                    actions = false
-                    model.favorite(track)
-                })
-                DropdownMenuItem(text = { Text("下一首播放") }, onClick = {
-                    actions = false
-                    model.playNext(track)
-                })
-                DropdownMenuItem(text = { Text("加入待播") }, onClick = {
-                    actions = false
-                    model.append(track)
-                })
-                val neteaseID = track.id.toLongOrNull()
-                if (neteaseID != null && model.account != null) {
-                    val liked = neteaseID in model.cloudLikedIDs
-                    DropdownMenuItem(text = { Text(if (liked) "取消网易云喜欢" else "加入网易云喜欢") },
-                        enabled = !model.cloudLibraryUpdating, onClick = {
-                            actions = false
-                            model.toggleCloudLike(track)
-                        })
-                    DropdownMenuItem(text = { Text("加入网易云歌单") }, enabled = !model.cloudLibraryUpdating, onClick = {
-                        actions = false
-                        choosePlaylist = true
-                    })
-                }
-                if (model.canDownload(track)) {
-                    val work = model.downloads[track.id]
-                    val downloaded = model.downloaded.any { it.id == track.id }
-                    val active = work?.state?.isFinished == false
-                    val label = when {
-                        downloaded -> "删除下载"
-                        active -> "取消下载（${work?.progress?.getInt("percent", 0) ?: 0}%）"
-                        work?.state == WorkInfo.State.FAILED -> "重试下载"
-                        else -> "下载到本地（无线网络）"
-                    }
-                    DropdownMenuItem(text = {
-                        Column {
-                            Text(label)
-                            if (work?.state == WorkInfo.State.FAILED && !downloaded) {
-                                Text(work.outputData.getString("message") ?: "下载失败", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }, onClick = {
-                        actions = false
-                        when {
-                            downloaded -> model.removeDownload(track)
-                            active -> model.cancelDownload(track)
-                            else -> model.download(track)
-                        }
-                    })
-                }
-                if (remove != null) DropdownMenuItem(text = { Text(removeLabel) }, onClick = {
-                    actions = false
-                    remove()
-                })
-            }
+            menu()
         }
     }
 }

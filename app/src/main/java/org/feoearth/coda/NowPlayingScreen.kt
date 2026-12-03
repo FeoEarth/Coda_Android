@@ -34,12 +34,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -75,7 +77,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class NowPlayingPage { Cover, Lyrics, Comments, Queue, Playlist }
-private enum class PlayerMenu { LyricSource, LyricTiming, SleepTimer }
+private enum class PlayerMenu(val title: String) {
+    Actions("更多播放操作"), LyricSource("歌词来源"), LyricTiming("调整歌词时间"), SleepTimer("定时停止"),
+}
 private val PlaylistTrackSaver = Saver<Track?, String>(
     save = { it?.toJson()?.toString() }, restore = { Track.fromJson(JSONObject(it)) },
 )
@@ -127,8 +131,9 @@ internal fun PlayerScreen(
                 var collapsed by remember(canCollapse, playing) { mutableStateOf(false) }
                 var touching by remember { mutableStateOf(false) }
                 val accessibility = LocalAccessibilityManager.current
-                LaunchedEffect(canCollapse, playing, collapsed, touching, qualityMenu) {
-                    if (!canCollapse || !playing || collapsed || touching || qualityMenu) return@LaunchedEffect
+                val menuOpen = codaMenuIsOpen() || qualityMenu
+                LaunchedEffect(canCollapse, playing, collapsed, touching, menuOpen) {
+                    if (!canCollapse || !playing || collapsed || touching || menuOpen) return@LaunchedEffect
                     delay(accessibility?.calculateRecommendedTimeoutMillis(3_000, containsControls = true) ?: 3_000)
                     collapsed = true
                 }
@@ -314,72 +319,93 @@ private fun PlayerTrackInfo(
 @Composable
 private fun PlayerTrackMenu(model: CodaModel, track: Track) {
     var menu by remember(track.id) { mutableStateOf(false) }
-    var settings by rememberSaveable(track.id) { mutableStateOf<PlayerMenu?>(null) }
+    var section by remember(track.id) { mutableStateOf(PlayerMenu.Actions) }
     Box {
-        PlayerButton(PlayerIcons.More, "更多播放操作") { menu = true }
-        DropdownMenu(menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("歌词来源") }, onClick = { menu = false; settings = PlayerMenu.LyricSource })
-            DropdownMenuItem(text = { Text("调整歌词时间") }, enabled = model.lyrics.isNotEmpty(),
-                onClick = { menu = false; settings = PlayerMenu.LyricTiming })
-            if (model.lyrics.any { !it.translation.isNullOrBlank() }) {
-                DropdownMenuItem(text = { Text(if (model.showTranslation) "隐藏歌词翻译" else "显示歌词翻译") },
-                    onClick = { menu = false; model.changeLyricTranslation(!model.showTranslation) })
-            }
-            if (model.lyrics.any { !it.romanization.isNullOrBlank() }) {
-                DropdownMenuItem(text = { Text(if (model.showRomanization) "隐藏罗马音" else "显示罗马音") },
-                    onClick = { menu = false; model.changeLyricRomanization(!model.showRomanization) })
-            }
-            HorizontalDivider()
-            DropdownMenuItem(text = { Text("定时停止") }, onClick = { menu = false; settings = PlayerMenu.SleepTimer })
-            if (model.canDownload(track)) DropdownMenuItem(text = { Text("下载歌曲") },
-                onClick = { menu = false; model.download(track) })
+        PlayerButton(PlayerIcons.More, PlayerMenu.Actions.title, selected = menu) {
+            section = PlayerMenu.Actions
+            menu = true
         }
-    }
-    val dismiss = { settings = null }
-    when (settings) {
-        PlayerMenu.LyricSource -> AlertDialog(
-            onDismissRequest = dismiss, title = { Text("歌词来源") },
-            text = {
-                Column {
+        CodaMenu(menu, { menu = false }, section.title, preferAbove = true, contentKey = section) {
+            if (section != PlayerMenu.Actions) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(13.dp))
+                    .clickable(enabled = menu, role = Role.Button, onClickLabel = "返回更多播放操作") {
+                        section = PlayerMenu.Actions
+                    }.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null, Modifier.size(18.dp))
+                    Text(section.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                CodaMenuDivider()
+            }
+            val disclosure = Icons.AutoMirrored.Filled.KeyboardArrowRight
+            when (section) {
+                PlayerMenu.Actions -> {
+                    CodaMenuItem(PlayerMenu.LyricSource.title, icon = disclosure, subtitle = model.lyricSource.label) {
+                        section = PlayerMenu.LyricSource
+                    }
+                    CodaMenuItem(PlayerMenu.LyricTiming.title, icon = disclosure, enabled = model.lyrics.isNotEmpty()) {
+                        section = PlayerMenu.LyricTiming
+                    }
+                    if (model.lyrics.any { !it.translation.isNullOrBlank() }) {
+                        CodaMenuItem(if (model.showTranslation) "隐藏歌词翻译" else "显示歌词翻译") {
+                            model.changeLyricTranslation(!model.showTranslation)
+                            menu = false
+                        }
+                    }
+                    if (model.lyrics.any { !it.romanization.isNullOrBlank() }) {
+                        CodaMenuItem(if (model.showRomanization) "隐藏罗马音" else "显示罗马音") {
+                            model.changeLyricRomanization(!model.showRomanization)
+                            menu = false
+                        }
+                    }
+                    CodaMenuDivider()
+                    CodaMenuItem(PlayerMenu.SleepTimer.title, icon = disclosure) { section = PlayerMenu.SleepTimer }
+                    if (model.canDownload(track)) CodaMenuItem("下载歌曲", icon = PlayerIcons.Downloads) {
+                        menu = false
+                        model.download(track)
+                    }
+                }
+                PlayerMenu.LyricSource -> Column(Modifier.selectableGroup()) {
                     LyricSource.entries.filter { it != LyricSource.Qishui || track.id.startsWith("qishui:") }.forEach { source ->
-                        DropdownMenuItem(text = { Text(source.label) },
-                            trailingIcon = { if (source == model.lyricSource) Icon(Icons.Default.Check, "已选择") },
-                            onClick = { model.changeLyricSource(track, source); dismiss() })
+                        CodaMenuItem(source.label, selected = source == model.lyricSource) {
+                            menu = false
+                            model.changeLyricSource(track, source)
+                        }
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } },
-        )
-        PlayerMenu.LyricTiming -> AlertDialog(
-            onDismissRequest = dismiss, title = { Text("调整歌词时间") },
-            text = {
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(String.format(Locale.ROOT, "%+.1f 秒", model.lyricOffset / 1000.0))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset - 100) }) { Text("延后") }
-                        OutlinedButton(onClick = { model.changeLyricOffset(model.lyricOffset + 100) }) { Text("提前") }
+                PlayerMenu.LyricTiming -> {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween) {
+                        TextButton(enabled = menu && model.lyricOffset > -15_000,
+                            onClick = { model.changeLyricOffset(model.lyricOffset - 100) }) { Text("延后") }
+                        Text(String.format(Locale.ROOT, "%+.1f 秒", model.lyricOffset / 1000.0), fontSize = 15.sp)
+                        TextButton(enabled = menu && model.lyricOffset < 15_000,
+                            onClick = { model.changeLyricOffset(model.lyricOffset + 100) }) { Text("提前") }
+                    }
+                    CodaMenuItem("重置歌词时间", enabled = model.lyricOffset != 0L) { model.changeLyricOffset(0) }
+                }
+                PlayerMenu.SleepTimer -> {
+                    val remaining = rememberSleepTimerRemaining(model.sleepDeadline)
+                    if (remaining > 0) {
+                        Text("剩余 ${timeText(remaining)}", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    for (minutes in listOf(15, 30, 45, 60, 90)) {
+                        CodaMenuItem("${minutes} 分钟") {
+                            menu = false
+                            model.setSleepTimer(minutes)
+                        }
+                    }
+                    if (remaining > 0) {
+                        CodaMenuDivider()
+                        CodaMenuItem("取消定时", destructive = true) {
+                            menu = false
+                            model.setSleepTimer(0)
+                        }
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
-            dismissButton = { TextButton(onClick = { model.changeLyricOffset(0) }) { Text("重置") } },
-        )
-        PlayerMenu.SleepTimer -> AlertDialog(
-            onDismissRequest = dismiss, title = { Text("定时停止") },
-            text = {
-                Column {
-                    listOf(15, 30, 60).forEach { minutes ->
-                        DropdownMenuItem(text = { Text("${minutes} 分钟") },
-                            onClick = { model.setSleepTimer(minutes); dismiss() })
-                    }
-                    if (model.sleepDeadline > android.os.SystemClock.elapsedRealtime()) {
-                        DropdownMenuItem(text = { Text("取消定时") }, onClick = { model.setSleepTimer(0); dismiss() })
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } },
-        )
-        null -> Unit
+            }
+        }
     }
 }
 
@@ -506,16 +532,11 @@ private fun PlayerQualityMenu(model: CodaModel, menu: Boolean, onMenuChange: (Bo
         Box(Modifier.heightIn(min = 28.dp).clip(CircleShape)
             .clickable(role = Role.Button, onClickLabel = "播放音质偏好") { onMenuChange(true) },
             contentAlignment = Alignment.Center) {
-            Text("音质", Modifier.border(Dp.Hairline, color.copy(alpha = .38f), CircleShape)
+            Text("音质", Modifier.background(if (menu) Color.White.copy(alpha = .14f) else Color.Transparent, CircleShape)
+                .border(Dp.Hairline, color.copy(alpha = .38f), CircleShape)
                 .padding(horizontal = 9.dp, vertical = 3.dp), fontSize = 11.sp, color = color)
         }
-        DropdownMenu(menu, onDismissRequest = { onMenuChange(false) }) {
-            AudioQuality.entries.forEach { quality ->
-                DropdownMenuItem(text = { Text(quality.label) },
-                    trailingIcon = { if (quality == model.audioQuality) Icon(Icons.Default.Check, "已选择") },
-                    onClick = { onMenuChange(false); model.changeAudioQuality(quality) })
-            }
-        }
+        AudioQualityMenu(model, menu, onDismissRequest = { onMenuChange(false) }, atPlayer = true)
     }
 }
 

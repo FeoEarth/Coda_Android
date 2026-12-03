@@ -162,32 +162,20 @@ private fun ProfileActions(
         }
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作") { menu = true }
-            DropdownMenu(LocalPhoneTabVisible.current && menu, onDismissRequest = { menu = false }) {
-                if (netease) DropdownMenuItem(
-                    text = { Text(PhonePage.ListeningRank.title) },
-                    leadingIcon = { Icon(PlayerIcons.PlayRanking, null) },
-                    onClick = { open(PhonePage.ListeningRank) },
-                )
-                DropdownMenuItem(text = { Text(PhonePage.Downloads.title) },
-                    leadingIcon = { Icon(PlayerIcons.Downloads, null) }, onClick = { open(PhonePage.Downloads, requiresLogin = false) })
-                HorizontalDivider()
-                DropdownMenuItem(text = { Text("本地收藏") }, leadingIcon = { Icon(Icons.Default.FavoriteBorder, null) },
-                    onClick = { open(PhonePage.Favorites, requiresLogin = false) })
-                DropdownMenuItem(text = { Text(PhonePage.History.title) }, leadingIcon = { Icon(PlayerIcons.Clock, null) },
-                    onClick = { open(PhonePage.History, requiresLogin = false) })
-                DropdownMenuItem(text = { Text(PhonePage.Files.title) }, leadingIcon = { Icon(PlayerIcons.Folder, null) },
-                    onClick = { open(PhonePage.Files, requiresLogin = false) })
+            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = LocalPhoneTabVisible.current, width = 220.dp) {
+                if (netease) CodaMenuItem(PhonePage.ListeningRank.title, icon = PlayerIcons.PlayRanking) { open(PhonePage.ListeningRank) }
+                CodaMenuItem(PhonePage.Downloads.title, icon = PlayerIcons.Downloads) { open(PhonePage.Downloads, requiresLogin = false) }
+                CodaMenuDivider()
+                CodaMenuItem("本地收藏", icon = Icons.Default.FavoriteBorder) { open(PhonePage.Favorites, requiresLogin = false) }
+                CodaMenuItem(PhonePage.History.title, icon = PlayerIcons.Clock) { open(PhonePage.History, requiresLogin = false) }
+                CodaMenuItem(PhonePage.Files.title, icon = PlayerIcons.Folder) { open(PhonePage.Files, requiresLogin = false) }
                 if (signedIn) {
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ExitToApp, null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = {
-                            menu = false
-                            if (netease) model.signOut() else model.signOutProvider(provider)
-                            onSignOut()
-                        },
-                    )
+                    CodaMenuDivider()
+                    CodaMenuItem("退出登录", icon = Icons.AutoMirrored.Filled.ExitToApp, destructive = true) {
+                        menu = false
+                        if (netease) model.signOut() else model.signOutProvider(provider)
+                        onSignOut()
+                    }
                 }
             }
         }

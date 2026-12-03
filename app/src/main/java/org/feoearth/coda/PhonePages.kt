@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -579,10 +580,15 @@ private fun ProviderPicker(provider: MusicProvider, select: (MusicProvider) -> U
             Text(provider.label, fontSize = 14.sp)
             Icon(Icons.Default.ArrowDropDown, "切换音乐平台", Modifier.size(18.dp))
         }
-        DropdownMenu(expanded = LocalPhoneTabVisible.current && menu, onDismissRequest = { menu = false }) {
-            MusicProvider.entries.forEach { item ->
-                DropdownMenuItem(text = { Text(item.label) }, trailingIcon = { if (item == provider) Icon(Icons.Default.Check, "已选择") },
-                    onClick = { menu = false; select(item) })
+        CodaMenu(menu, { menu = false }, "切换音乐平台", anchorVisible = LocalPhoneTabVisible.current,
+            alignment = Alignment.Start, width = 194.dp) {
+            Column(Modifier.selectableGroup()) {
+                MusicProvider.entries.forEach { item ->
+                    CodaMenuItem(item.label, selected = item == provider) {
+                        menu = false
+                        select(item)
+                    }
+                }
             }
         }
     }

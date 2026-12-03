@@ -40,7 +40,9 @@ internal fun AppSettings(
 ) {
     var showSync by rememberSaveable { mutableStateOf(false) }
     val form: @Composable (Modifier, Dp) -> Unit = { modifier, inset ->
-        SettingsForm(model, selectProvider, manageAccount, openDownloads, { showSync = true }, modifier, inset)
+        CodaMenuHost(modifier.fillMaxWidth()) {
+            SettingsForm(model, selectProvider, manageAccount, openDownloads, { showSync = true }, Modifier, inset)
+        }
     }
     if (wide) {
         AlertDialog(
@@ -85,12 +87,12 @@ private fun SettingsForm(
                 val availableProviders = MusicProvider.entries.filter { model.profileNickname(it) == null }
                 Box {
                     SettingsLine("添加账号", enabled = availableProviders.isNotEmpty(), action = { adding = true })
-                    DropdownMenu(adding && availableProviders.isNotEmpty(), onDismissRequest = { adding = false }) {
+                    CodaMenu(adding, { adding = false }, "添加账号", anchorVisible = availableProviders.isNotEmpty()) {
                         availableProviders.forEach { provider ->
-                            DropdownMenuItem(text = { Text(provider.label) }, onClick = {
+                            CodaMenuItem(provider.label) {
                                 adding = false
                                 manageAccount(provider)
-                            })
+                            }
                         }
                     }
                 }
@@ -152,26 +154,27 @@ private fun CustomSourcesSection(model: CodaModel) {
 }
 
 @Composable
-private fun PlaybackSettingsSection(model: CodaModel) {
-    var remaining by remember { mutableLongStateOf(0) }
-    LaunchedEffect(model.sleepDeadline) {
-        do {
-            remaining = (model.sleepDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
-            if (remaining > 0) delay(1_000)
-        } while (remaining > 0)
+internal fun rememberSleepTimerRemaining(deadline: Long): Long {
+    var remaining by remember(deadline) {
+        mutableLongStateOf((deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
     }
+    LaunchedEffect(deadline) {
+        while (remaining > 0) {
+            delay(minOf(remaining, 1_000))
+            remaining = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
+        }
+    }
+    return remaining
+}
+
+@Composable
+private fun PlaybackSettingsSection(model: CodaModel) {
+    val remaining = rememberSleepTimerRemaining(model.sleepDeadline)
     SettingsSection("播放设置") {
         var qualityMenu by remember { mutableStateOf(false) }
         Box {
             SettingsLine("播放音质偏好", model.audioQuality.label, action = { qualityMenu = true })
-            DropdownMenu(qualityMenu, onDismissRequest = { qualityMenu = false }) {
-                AudioQuality.entries.forEach { quality ->
-                    DropdownMenuItem(text = { Text(quality.label) }, onClick = {
-                        qualityMenu = false
-                        model.changeAudioQuality(quality)
-                    })
-                }
-            }
+            AudioQualityMenu(model, qualityMenu, onDismissRequest = { qualityMenu = false })
         }
         SettingsDivider()
         SettingsToggle("官方音源失败时尝试其他平台", model.alternateStreams, model::changeAlternateStreams)
