@@ -1,119 +1,255 @@
 package org.feoearth.coda
 
-import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.pm.PackageInfoCompat
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun AppSettings(
-    model: CodaModel, wide: Boolean, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
-    openDownloads: () -> Unit, dismiss: () -> Unit,
-) {
-    var showSync by rememberSaveable { mutableStateOf(false) }
-    var showDisclaimer by rememberSaveable { mutableStateOf(false) }
-    val form: @Composable (Modifier, Dp) -> Unit = { modifier, inset ->
-        CodaMenuHost(modifier.fillMaxWidth()) {
-            SettingsForm(model, selectProvider, manageAccount, openDownloads, { showSync = true },
-                { showDisclaimer = true }, Modifier, inset)
-        }
-    }
-    if (wide) {
-        AlertDialog(
-            onDismissRequest = dismiss, title = { Text("设置") },
-            text = { form(Modifier.heightIn(max = 520.dp), 0.dp) },
-            confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
-        )
-    } else {
-        ModalBottomSheet(
-            onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ) {
-            Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
-                Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                    Text("设置", Modifier.semantics { heading() }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    TextButton(onClick = dismiss, modifier = Modifier.align(Alignment.CenterEnd)) {
-                        Text("完成", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                form(Modifier.weight(1f), 20.dp)
-            }
-        }
-    }
-    if (showSync) HandoffSettings(model) { showSync = false }
-    if (showDisclaimer) DisclaimerDialog { showDisclaimer = false }
+private enum class SettingsPage(val title: String) {
+    Overview("设置"), Playback("播放设置"), Sync("跨设备接续"), Licenses("开源许可与致谢")
 }
 
 @Composable
-private fun SettingsForm(
-    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
-    openDownloads: () -> Unit, openSync: () -> Unit, openDisclaimer: () -> Unit, modifier: Modifier, inset: Dp,
+internal fun AppSettings(
+    model: CodaModel, wide: Boolean, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
+    openDownloads: () -> Unit, dismiss: () -> Unit, bottom: Dp = 0.dp,
+    backEnabled: Boolean = true,
 ) {
-    LazyColumn(
-        modifier.fillMaxWidth(), contentPadding = PaddingValues(start = inset, end = inset, top = 12.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-    ) {
-        item(key = "accounts") {
-            SettingsSection("账号管理") {
-                MusicAccountCards(model, selectProvider, manageAccount)
-                SettingsDivider()
-                var adding by remember { mutableStateOf(false) }
-                val availableProviders = MusicProvider.entries.filter { model.profileNickname(it) == null }
-                Box {
-                    SettingsLine("添加账号", enabled = availableProviders.isNotEmpty(), action = { adding = true })
-                    CodaMenu(adding, { adding = false }, "添加账号", anchorVisible = availableProviders.isNotEmpty()) {
-                        availableProviders.forEach { provider ->
-                            CodaMenuItem(provider.label) {
-                                adding = false
-                                manageAccount(provider)
-                            }
+    var page by rememberSaveable { mutableStateOf(SettingsPage.Overview) }
+    val pageStates = rememberSaveableStateHolder()
+    var showDisclaimer by rememberSaveable { mutableStateOf(false) }
+    val pickSyncFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::connectHandoff)
+    val chooseSyncFolder = { pickSyncFolder.launch(null) }
+    val navigateBack = { page = SettingsPage.Overview }
+    val close = { if (page == SettingsPage.Overview) dismiss() else navigateBack() }
+    val background = settingsBackground(wide)
+    val cardColor = settingsCardColor(wide)
+
+    val content: @Composable () -> Unit = {
+        val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+        Column(Modifier.fillMaxSize()) {
+            SettingsToolbar(page, wide, navigateBack, dismiss)
+            AnimatedContent(page, Modifier.weight(1f).fillMaxWidth(), transitionSpec = {
+                if (targetState != SettingsPage.Overview) {
+                    slideInHorizontally(tween(265)) { it * direction } togetherWith
+                        slideOutHorizontally(tween(265)) { -it * direction / 4 }
+                } else {
+                    (slideInHorizontally(tween(245)) { -it * direction / 4 } togetherWith
+                        slideOutHorizontally(tween(245)) { it * direction }).apply { targetContentZIndex = -1f }
+                }
+            }, label = "Settings navigation") { destination ->
+                pageStates.SaveableStateProvider(destination.name) {
+                    val inset = if (wide) 24.dp else 20.dp
+                    val semantics = if (destination == page) Modifier else Modifier.clearAndSetSemantics {}
+                    SettingsList(semantics.background(background), inset, bottom) {
+                        when (destination) {
+                            SettingsPage.Overview -> settingsOverview(
+                                model, selectProvider, manageAccount, openDownloads, chooseSyncFolder,
+                                openPlayback = { page = SettingsPage.Playback },
+                                openSync = { page = SettingsPage.Sync },
+                                openLicenses = { page = SettingsPage.Licenses },
+                                openDisclaimer = { showDisclaimer = true },
+                            )
+                            SettingsPage.Playback -> item { PlaybackSettingsSection(model) }
+                            SettingsPage.Sync -> item { HandoffSettingsContent(model, chooseSyncFolder) }
+                            SettingsPage.Licenses -> item { SettingsLicenses() }
                         }
                     }
                 }
             }
         }
-        item(key = "sources") { CustomSourcesSection(model) }
-        item(key = "general") {
-            SettingsSection("杂项") {
-                SettingsToggle("播放页常亮", model.stayAwake, model::changeStayAwake,
-                    subtitle = "停留在播放页时屏幕不会自动锁定")
-                SettingsDivider()
-                SettingsToggle("允许与其他应用同时播放", model.mixAudio, model::changeMixAudio)
+    }
+
+    CompositionLocalProvider(LocalSettingsCardColor provides cardColor) {
+        if (wide) {
+            BackHandler(enabled = page != SettingsPage.Overview && backEnabled, onBack = navigateBack)
+            CodaMenuHost(Modifier.fillMaxSize().background(background)) {
+                Box(Modifier.fillMaxSize().statusBarsPadding().imePadding()) { content() }
+            }
+        } else {
+            SettingsSheet(background, page == SettingsPage.Overview, close, content)
+        }
+    }
+    if (showDisclaimer) DisclaimerDialog { showDisclaimer = false }
+}
+
+@Composable
+private fun SettingsSheet(
+    background: Color, atRoot: Boolean, dismiss: () -> Unit, content: @Composable () -> Unit,
+) {
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(
+        dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+    )) {
+        BoxWithConstraints(Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
+            val height = maxHeight * .97f
+            val density = LocalDensity.current
+            val heightPx = with(density) { height.toPx() }
+            val headerPx = with(density) { 56.dp.toPx() }
+            val threshold = minOf(with(density) { 108.dp.toPx() }, heightPx / 3f)
+            var drag by remember { mutableFloatStateOf(0f) }
+            var dragging by remember { mutableStateOf(false) }
+            var closing by remember { mutableStateOf(false) }
+            val offset = animateFloatAsState(
+                targetValue = when {
+                    closing -> heightPx
+                    dragging -> drag
+                    else -> 0f
+                },
+                animationSpec = if (dragging) snap() else tween(205),
+                label = "Settings sheet drag",
+                finishedListener = { if (closing) dismiss() },
+            )
+            Box(Modifier.align(Alignment.BottomCenter).widthIn(max = 600.dp).fillMaxWidth().height(height)
+                .playerVerticalDrag(
+                    enabled = atRoot && !closing, direction = 1, acceptDown = { it.y <= headerPx },
+                    onDrag = { dragging = true; drag = it.coerceIn(0f, heightPx) },
+                    onEnd = { distance, velocity ->
+                        dragging = false
+                        closing = distance > 0f && (distance >= threshold || distance + velocity * .12f >= threshold * 1.4f)
+                    },
+                    onCancel = { dragging = false },
+                )) {
+                Surface(Modifier.fillMaxSize().graphicsLayer { translationY = offset.value }
+                    .semantics { paneTitle = "设置" },
+                    shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp), color = background,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ) {
+                    CodaMenuHost(Modifier.fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) {
+                        content()
+                    }
+                }
             }
         }
-        item(key = "storage") { StorageSettingsSection(openDownloads) }
-        item(key = "sync") { SettingsSection("同步") { SettingsLine("跨设备接续", action = openSync) } }
-        item(key = "playback") { PlaybackSettingsSection(model) }
-        item(key = "about") { AboutSettingsSection(openDisclaimer) }
+    }
+}
+
+@Composable
+private fun SettingsToolbar(page: SettingsPage, wide: Boolean, back: () -> Unit, dismiss: () -> Unit) {
+    val title = Modifier.semantics { heading() }
+    val colors = MaterialTheme.colorScheme
+    if (wide) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (page != SettingsPage.Overview) IconButton(onClick = back) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary)
+            }
+            Text(page.title, title, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(66.dp)) {
+                if (page != SettingsPage.Overview) IconButton(onClick = back) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary)
+                }
+            }
+            Text(page.title, title.weight(1f), fontSize = 17.sp, lineHeight = 23.sp,
+                fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            TextButton(onClick = dismiss, modifier = Modifier.width(66.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text("完成", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsList(modifier: Modifier, inset: Dp, bottom: Dp, content: LazyListScope.() -> Unit) {
+    LazyColumn(modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = inset, end = inset, top = 12.dp, bottom = bottom + 24.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp), content = content,
+    )
+}
+
+private fun LazyListScope.settingsOverview(
+    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
+    openDownloads: () -> Unit, chooseSyncFolder: () -> Unit, openPlayback: () -> Unit, openSync: () -> Unit,
+    openLicenses: () -> Unit, openDisclaimer: () -> Unit,
+) {
+    item(key = "accounts") { SettingsAccounts(model, selectProvider, manageAccount) }
+    item(key = "sources") { CustomSourcesSection(model) }
+    item(key = "general") {
+        SettingsSection("杂项") {
+            SettingsToggle("播放页常亮", model.stayAwake, model::changeStayAwake,
+                subtitle = "停留在播放页时屏幕不会自动锁定")
+            SettingsDivider()
+            SettingsToggle("允许与其他应用同时播放", model.mixAudio, model::changeMixAudio)
+            SettingsDivider()
+            SettingsLine("播放设置", kind = SettingsRowKind.Page, action = openPlayback)
+        }
+    }
+    item(key = "storage") { StorageSettingsSection(openDownloads) }
+    if (model.selectedProvider == MusicProvider.Netease || model.handoffConnected) {
+        item(key = "sync") { HandoffSettingsSection(model, chooseSyncFolder, openSync) }
+    }
+    item(key = "about") { AboutSettingsSection(model, openLicenses, openDisclaimer) }
+}
+
+@Composable
+private fun SettingsAccounts(
+    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
+) {
+    SettingsSection("账号管理") {
+        MusicAccountCards(model, selectProvider, manageAccount)
+        SettingsDivider()
+        var adding by remember { mutableStateOf(false) }
+        val available = MusicProvider.entries.filter { model.profileNickname(it) == null }
+        Box {
+            SettingsLine("添加账号", icon = PlayerIcons.AddAccount, enabled = available.isNotEmpty(), accent = true,
+                trailing = { SettingsMenuArrow() }, action = { adding = true })
+            CodaMenu(adding, { adding = false }, "添加账号", anchorVisible = available.isNotEmpty()) {
+                available.forEach { provider ->
+                    CodaMenuItem(provider.label) {
+                        adding = false
+                        manageAccount(provider)
+                    }
+                }
+            }
+        }
+        if (MusicProvider.Qishui in available) {
+            SettingsDivider(withIcon = true)
+            SettingsLine("导入汽水音乐登录数据", icon = SettingsIcons.Import, accent = true,
+                action = { manageAccount(MusicProvider.Qishui) })
+        }
     }
 }
 
@@ -122,20 +258,24 @@ private fun CustomSourcesSection(model: CodaModel) {
     val pickSource = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::importCustomFile)
     var editingLink by rememberSaveable { mutableStateOf(false) }
     var url by rememberSaveable { mutableStateOf("") }
+    var confirmRemoval by rememberSaveable { mutableStateOf(false) }
     SettingsSection("自定义音源") {
         if (model.customAvailable) {
-            SettingsToggle("启用音源", model.customEnabled, model::changeCustomSource, enabled = !model.customWorking)
-            SettingsDivider()
+            SettingsToggle("LX 自定义音源", model.customEnabled, model::changeCustomSource, icon = SettingsIcons.Code,
+                enabled = !model.customWorking)
+            SettingsDivider(withIcon = true)
         }
-        SettingsLine("从文件导入", enabled = !model.customWorking, action = { pickSource.launch(arrayOf("*/*")) })
-        SettingsDivider()
-        SettingsLine("从链接导入", enabled = !model.customWorking, action = {
+        SettingsLine("从文件导入", icon = SettingsIcons.FileAdd, enabled = !model.customWorking, accent = true,
+            action = { pickSource.launch(arrayOf("*/*")) })
+        SettingsDivider(withIcon = true)
+        SettingsLine("从链接导入", icon = SettingsIcons.LinkAdd, enabled = !model.customWorking, accent = true, action = {
             url = ""
             editingLink = true
         })
         if (model.customAvailable) {
-            SettingsDivider()
-            SettingsLine("移除音源", enabled = !model.customWorking, action = model::removeCustomSource)
+            SettingsDivider(withIcon = true)
+            SettingsLine("移除音源", icon = SettingsIcons.Remove, enabled = !model.customWorking, accent = true,
+                action = { confirmRemoval = true })
         }
         if (model.customWorking) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
         model.customError?.let {
@@ -153,6 +293,14 @@ private fun CustomSourcesSection(model: CodaModel) {
             }) { Text("导入") }
         },
         dismissButton = { TextButton(onClick = { editingLink = false }) { Text("取消") } },
+    )
+    if (confirmRemoval) AlertDialog(
+        onDismissRequest = { confirmRemoval = false }, title = { Text("移除自定义音源？") },
+        confirmButton = { TextButton(onClick = {
+            confirmRemoval = false
+            model.removeCustomSource()
+        }) { Text("移除") } },
+        dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("取消") } },
     )
 }
 
@@ -172,111 +320,48 @@ internal fun rememberSleepTimerRemaining(deadline: Long): Long {
 
 @Composable
 private fun PlaybackSettingsSection(model: CodaModel) {
-    val remaining = rememberSleepTimerRemaining(model.sleepDeadline)
-    SettingsSection("播放设置") {
-        var qualityMenu by remember { mutableStateOf(false) }
-        Box {
-            SettingsLine("播放音质偏好", model.audioQuality.label, action = { qualityMenu = true })
-            AudioQualityMenu(model, qualityMenu, onDismissRequest = { qualityMenu = false })
-        }
-        SettingsDivider()
-        SettingsToggle("官方音源失败时尝试其他平台", model.alternateStreams, model::changeAlternateStreams)
-        SettingsDivider()
-        SettingsToggle("显示歌词翻译", model.showTranslation, model::changeLyricTranslation)
-        SettingsDivider()
-        SettingsToggle("显示罗马音", model.showRomanization, model::changeLyricRomanization)
-        SettingsDivider()
-        SettingsLine("定时停止", timeText(remaining).takeIf { remaining > 0 })
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (minutes in listOf(15, 30, 60)) {
-                OutlinedButton(onClick = { model.setSleepTimer(minutes) }) { Text("${minutes} 分钟") }
+    Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+        SettingsSection("播放") {
+            var qualityMenu by remember { mutableStateOf(false) }
+            Box {
+                SettingsLine("播放音质偏好", model.audioQuality.label, trailing = { SettingsMenuArrow() },
+                    action = { qualityMenu = true })
+                AudioQualityMenu(model, qualityMenu, onDismissRequest = { qualityMenu = false })
             }
-            if (remaining > 0) TextButton(onClick = { model.setSleepTimer(0) }) { Text("取消定时") }
+            SettingsDivider()
+            SettingsToggle("官方音源失败时尝试其他平台", model.alternateStreams, model::changeAlternateStreams)
+            SettingsDivider()
+            Box {
+                val remaining = rememberSleepTimerRemaining(model.sleepDeadline)
+                var timerMenu by remember { mutableStateOf(false) }
+                SettingsLine("定时停止", if (remaining > 0) timeText(remaining) else "关闭",
+                    trailing = { SettingsMenuArrow() }, action = { timerMenu = true })
+                CodaMenu(timerMenu, { timerMenu = false }, "定时停止", width = 174.dp) {
+                    for (minutes in listOf(15, 30, 60)) {
+                        CodaMenuItem("$minutes 分钟", icon = PlayerIcons.Clock) {
+                            timerMenu = false
+                            model.setSleepTimer(minutes)
+                        }
+                    }
+                    if (remaining > 0) {
+                        CodaMenuDivider()
+                        CodaMenuItem("取消定时") {
+                            timerMenu = false
+                            model.setSleepTimer(0)
+                        }
+                    }
+                }
+            }
+        }
+        SettingsSection("歌词") {
+            SettingsToggle("显示歌词翻译", model.showTranslation, model::changeLyricTranslation)
+            SettingsDivider()
+            SettingsToggle("显示罗马音", model.showRomanization, model::changeLyricRomanization)
         }
     }
 }
 
 @Composable
-private fun AboutSettingsSection(openDisclaimer: () -> Unit) {
-    val context = LocalContext.current
-    val info = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
-    val links = LocalUriHandler.current
-    val repository = "https://github.com/FeoEarth/Coda_Android"
-    fun openLink(path: String = "") {
-        try {
-            links.openUri("$repository$path")
-        } catch (_: IllegalArgumentException) {
-            Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
-        }
-    }
-    SettingsSection("关于") {
-        Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Image(painterResource(R.drawable.coda_icon), null, Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)))
-            Text("Coda", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        }
-        SettingsDivider()
-        SettingsLine("版本", info.versionName)
-        SettingsDivider()
-        SettingsLine("构建号", PackageInfoCompat.getLongVersionCode(info).toString())
-        SettingsDivider()
-        SettingsLine("GitHub 仓库", action = { openLink() })
-        SettingsDivider()
-        SettingsLine("问题反馈", action = { openLink("/issues") })
-        SettingsDivider()
-        SettingsLine("版本发布", action = { openLink("/releases") })
-        SettingsDivider()
-        SettingsLine("开源许可与致谢", action = { openLink("/tree/HEAD/ThirdPartyNotices") })
-        SettingsDivider()
-        SettingsLine("查看完整免责声明", action = openDisclaimer)
-    }
-}
-
-@Composable
-internal fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, Modifier.padding(horizontal = 16.dp).semantics { heading() },
-            fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxWidth(), content = content)
-        }
-    }
-}
-
-@Composable
-internal fun SettingsLine(title: String, value: String? = null, enabled: Boolean = true, action: (() -> Unit)? = null) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth().then(if (action == null) Modifier else Modifier.clickable(enabled = enabled, role = Role.Button, onClick = action))
-            .heightIn(min = 44.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(title, Modifier.weight(1f), fontSize = 17.sp, color = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = .4f))
-        if (value != null) Text(value, fontSize = 15.sp, color = colors.onSurfaceVariant)
-        if (action != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
-            Modifier.size(16.dp), tint = colors.onSurfaceVariant.copy(alpha = .56f))
-    }
-}
-
-@Composable
-internal fun SettingsDivider() {
-    HorizontalDivider(Modifier.padding(start = 16.dp), thickness = Dp.Hairline)
-}
-
-@Composable
-private fun SettingsToggle(
-    title: String, checked: Boolean, change: (Boolean) -> Unit, subtitle: String? = null, enabled: Boolean = true,
-) {
-    Row(
-        Modifier.fillMaxWidth().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change)
-            .heightIn(min = 44.dp).padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, fontSize = 17.sp)
-            if (subtitle != null) Text(subtitle, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked, onCheckedChange = null, enabled = enabled)
-    }
+private fun SettingsMenuArrow() {
+    Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }

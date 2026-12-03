@@ -243,6 +243,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         signInStepCompleted = library.preferences.getBoolean(OnboardingProgress.SIGN_IN_COMPLETED_KEY, false),
     ))
         private set
+    internal var autoCheckUpdates by mutableStateOf(library.preferences.getBoolean("auto-check-updates", true))
+        private set
+    internal var updateCheck by mutableStateOf<UpdateCheck>(UpdateCheck.Idle)
+        private set
+    internal var startupUpdate by mutableStateOf<AndroidRelease?>(null)
+        private set
+    private var checkedUpdatesAtStartup = false
     var cloudLibraryStatus by mutableStateOf<String?>(null)
         private set
     var cloudLibraryUpdating by mutableStateOf(false)
@@ -1659,6 +1666,40 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 if (isActive) loadingLyrics = false
             }
         }
+    }
+
+    internal fun changeAutoCheckUpdates(enabled: Boolean) {
+        autoCheckUpdates = enabled
+        library.preferences.edit().putBoolean("auto-check-updates", enabled).apply()
+    }
+
+    internal fun checkForUpdatesAtStartup() {
+        if (checkedUpdatesAtStartup) return
+        checkedUpdatesAtStartup = true
+        if (autoCheckUpdates) checkForUpdates(automatic = true)
+    }
+
+    internal fun checkForUpdates(automatic: Boolean = false) {
+        if (updateCheck == UpdateCheck.Checking) return
+        updateCheck = UpdateCheck.Checking
+        viewModelScope.launch {
+            updateCheck = try {
+                val release = withContext(Dispatchers.IO) {
+                    val version = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
+                    AndroidReleases.check(version)
+                }
+                if (automatic && autoCheckUpdates) startupUpdate = release
+                if (release == null) UpdateCheck.UpToDate else UpdateCheck.Available(release)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (automatic) UpdateCheck.Idle else UpdateCheck.Failed
+            }
+        }
+    }
+
+    internal fun dismissStartupUpdate(release: AndroidRelease) {
+        if (startupUpdate == release) startupUpdate = null
     }
 
     fun connectHandoff(uri: Uri?) {

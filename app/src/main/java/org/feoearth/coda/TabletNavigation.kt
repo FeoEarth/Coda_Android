@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun TabletNavigation(
-    selected: PhoneTab, provider: MusicProvider,
+    selected: PhoneTab, provider: MusicProvider, settingsSelected: Boolean,
     onTab: (PhoneTab) -> Unit, onProvider: (MusicProvider) -> Unit,
     onAccount: () -> Unit, onSettings: () -> Unit, bottom: Dp,
 ) {
@@ -28,7 +28,7 @@ internal fun TabletNavigation(
         .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 16.dp)) {
         PhoneTab.entries.forEach { tab ->
             NavigationDrawerItem(
-                label = { Text(tab.title) }, selected = selected == tab, onClick = { onTab(tab) },
+                label = { Text(tab.title) }, selected = !settingsSelected && selected == tab, onClick = { onTab(tab) },
                 icon = {
                     val icon = when (tab) {
                         PhoneTab.Home -> Icons.Default.Home
@@ -47,7 +47,7 @@ internal fun TabletNavigation(
         HorizontalDivider(Modifier.padding(vertical = 12.dp))
         NavigationDrawerItem(label = { Text("账号") }, icon = { Icon(Icons.Default.AccountCircle, null) },
             selected = false, onClick = onAccount)
-        NavigationDrawerItem(label = { Text("播放设置") }, icon = { Icon(Icons.Default.Settings, null) },
-            selected = false, onClick = onSettings)
+        NavigationDrawerItem(label = { Text("设置") }, icon = { Icon(Icons.Default.Settings, null) },
+            selected = settingsSelected, onClick = onSettings)
     }
 }

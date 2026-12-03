@@ -24,6 +24,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
@@ -286,12 +290,26 @@ internal fun MusicAccountCards(
             val nickname = model.profileNickname(provider)
             val current = provider == model.selectedProvider
             val shape = RoundedCornerShape(16.dp)
+            val guestOutline = colors.onSurfaceVariant.copy(alpha = .26f)
+            val outline = when {
+                current -> Modifier.border(1.dp, CodaRed.copy(alpha = .6f), shape)
+                nickname == null -> Modifier.drawBehind {
+                    val stroke = 1.dp.toPx()
+                    drawRoundRect(guestOutline, topLeft = Offset(stroke / 2, stroke / 2),
+                        size = Size(size.width - stroke, size.height - stroke), cornerRadius = CornerRadius(16.dp.toPx()),
+                        style = Stroke(stroke, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx()))))
+                }
+                else -> Modifier
+            }
             Column(
                 Modifier.width(132.dp).clip(shape)
-                    .background(colors.surfaceVariant.copy(alpha = if (current) .9f else .45f))
-                    .border(1.dp, if (current) colors.primary.copy(alpha = .6f) else colors.outlineVariant, shape)
-                    .selectable(selected = current, role = Role.Button, onClick = { select(provider) })
-                    .padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 8.dp),
+                    .background(colors.onSurface.copy(alpha = when {
+                        current -> .08f
+                        nickname == null -> .025f
+                        else -> .05f
+                    }))
+                    .then(outline).selectable(selected = current, role = Role.Button, onClick = { if (!current) select(provider) })
+                    .padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -312,19 +330,21 @@ internal fun MusicAccountCards(
                         Text(nickname.take(1), color = colors.onSurfaceVariant, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
                     }
                     if (current) {
-                        Box(Modifier.align(Alignment.BottomEnd).size(20.dp).background(colors.primary, CircleShape),
+                        Box(Modifier.matchParentSize().border(2.dp, CodaRed, CircleShape))
+                        Box(Modifier.align(Alignment.BottomEnd).size(20.dp).background(CodaRed, CircleShape),
                             contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Check, "使用中", Modifier.size(14.dp), tint = colors.onPrimary)
+                            Icon(Icons.Default.Check, "使用中", Modifier.size(14.dp), tint = Color.White)
                         }
                     }
                 }
                 Text(nickname ?: if (current) "游客" else "未登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    color = if (nickname == null) colors.onSurfaceVariant else colors.onSurface,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(provider.label, color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
                 Text(
                     if (nickname == null) "登录" else "管理",
                     Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = { manage(provider) })
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
                     color = colors.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                 )
             }

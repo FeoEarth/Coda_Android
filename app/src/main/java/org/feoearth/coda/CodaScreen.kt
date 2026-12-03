@@ -10,12 +10,9 @@ import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
@@ -51,6 +48,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -108,7 +106,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val view = LocalView.current
     val activity = androidx.activity.compose.LocalActivity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    val displayedDark = route.collectionStateKey?.let(detailSchemes::get) ?: dark
+    val displayedDark = if (showSettings) dark else route.collectionStateKey?.let(detailSchemes::get) ?: dark
     val dockColors = if (displayedDark) CodaNight else CodaDay
     val immersive = expanded || route.collection != null
     LaunchedEffect(activity, view, displayedDark, expanded) {
@@ -130,6 +128,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     LaunchedEffect(pendingSearch) {
         if (pendingSearch != null) {
             expanded = false
+            showSettings = false
             navigation = navigation.replace(PhoneDestination(PhoneTab.Explore)).copy(tab = PhoneTab.Explore)
             model.selectProvider(MusicProvider.Netease)
             searchTab = SearchTab.All
@@ -191,10 +190,29 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     }
     LaunchedEffect(model.cloudLibraryStatus) { model.cloudLibraryStatus?.let { snackbar.showSnackbar(it) } }
     LaunchedEffect(model.playbackError) { model.playbackError?.let { snackbar.showSnackbar(it) } }
+    LaunchedEffect(mainPresentationsEnabled) {
+        if (mainPresentationsEnabled) model.checkForUpdatesAtStartup()
+    }
+    val uriHandler = LocalUriHandler.current
+    val startupUpdate = model.startupUpdate
+    LaunchedEffect(startupUpdate) {
+        if (startupUpdate != null) {
+            if (snackbar.showSnackbar("Coda ${startupUpdate.tag} 已发布", actionLabel = "查看",
+                    duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) {
+                try {
+                    uriHandler.openUri(startupUpdate.url)
+                } catch (_: IllegalArgumentException) {
+                    snackbar.showSnackbar("无法打开链接")
+                }
+            }
+            model.dismissStartupUpdate(startupUpdate)
+        }
+    }
 
     val back = {
         when {
             expanded -> expanded = false
+            showSettings -> showSettings = false
             route.depth > 0 -> {
                 focus.clearFocus()
                 navigation = navigation.replace(route.parent())
@@ -203,7 +221,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             else -> navigation = navigation.select(PhoneTab.Home)
         }
     }
-    BackHandler(immersive || page != null || tab != PhoneTab.Home, onBack = back)
+    BackHandler(immersive || showSettings || page != null || tab != PhoneTab.Home, onBack = back)
     val openAccount = { accountProvider = provider }
     val resetNavigation = { navigation = navigation.copy(destinations = emptyMap()) }
     val openCollection: (CatalogEntry) -> Unit = { entry ->
@@ -215,12 +233,14 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
     val selectTab: (PhoneTab) -> Unit = {
         focus.clearFocus()
+        showSettings = false
         navigation = navigation.select(it)
     }
     val dragToTab: (PhoneTab) -> Unit = {
         val next = navigation.select(it, popToRootOnReselect = false)
         if (navigation != next) {
             focus.clearFocus()
+            showSettings = false
             navigation = next
         }
     }
@@ -229,8 +249,20 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider != it) searchTab = SearchTab.All
         model.selectProvider(it)
     }
+    val openSettings = {
+        focus.clearFocus()
+        showSettings = true
+    }
+    val closeSettings = { showSettings = false }
+    val openSettingsDownloads = {
+        closeSettings()
+        focus.clearFocus()
+        val downloads = PhoneDestination(PhoneTab.Library, PhonePage.Downloads)
+        navigation = navigation.replace(downloads).copy(tab = downloads.tab)
+    }
     CodaMenuHost(Modifier.fillMaxSize()) {
         val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
+        val inlineSettings = sidebar && showSettings && mainPresentationsEnabled
         Scaffold(
             modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
             containerColor = dockColors.background,
@@ -251,14 +283,20 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 .coerceAtLeast(0.dp)
             Row(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).then(dockBackdrop)) {
                 if (sidebar) {
-                    TabletNavigation(tab, provider, selectTab, selectProvider,
-                        onAccount = openAccount, onSettings = { showSettings = true },
-                        bottom = bottom)
+                    TabletNavigation(tab, provider, settingsSelected = inlineSettings, onTab = selectTab,
+                        onProvider = { source -> closeSettings(); selectProvider(source) },
+                        onAccount = openAccount, onSettings = openSettings, bottom = bottom)
                     VerticalDivider()
                 }
-                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight()) { mountedTab ->
+                val settings: (@Composable () -> Unit)? = if (inlineSettings) {
+                    {
+                        AppSettings(model, wide = true, selectProvider, manageAccount = { accountProvider = it },
+                            openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
+                    }
+                } else null
+                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
                     val destination = navigation.destination(mountedTab)
-                    val selected = mountedTab == tab
+                    val selected = mountedTab == tab && !inlineSettings
                     val routeTransition = updateTransition(destination, label = "Page navigation")
                     if (selected) {
                         val outgoing = routeTransition.currentState
@@ -318,7 +356,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                     if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
                                         model.search(keyword, searchTab, provider)
                                     }
-                                }, onProvider = selectProvider, onAccount = openAccount, onSettings = { showSettings = true },
+                                }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
                                 onSignOut = resetNavigation)
                         }
                     }
@@ -327,15 +365,9 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         }
         PlayerPresentation(model, expanded && mainPresentationsEnabled, if (keyboardVisible) null else playerSource,
             onNeteaseLogin = { accountProvider = MusicProvider.Netease }) { expanded = false }
-        if (showSettings && mainPresentationsEnabled) AppSettings(
-            model, sidebar, selectProvider, manageAccount = { accountProvider = it },
-            openDownloads = {
-                showSettings = false
-                focus.clearFocus()
-                val downloads = PhoneDestination(PhoneTab.Library, PhonePage.Downloads)
-                navigation = navigation.replace(downloads).copy(tab = downloads.tab)
-            },
-            dismiss = { showSettings = false },
+        if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
+            model, wide = false, selectProvider, manageAccount = { accountProvider = it },
+            openDownloads = openSettingsDownloads, dismiss = closeSettings,
         )
     }
     accountProvider?.takeIf { mainPresentationsEnabled }?.let { account ->
@@ -350,72 +382,30 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 }
 
 @Composable
-private fun RetainedPhoneTabs(selected: PhoneTab, modifier: Modifier, content: @Composable (PhoneTab) -> Unit) {
+private fun RetainedPhoneTabs(
+    selected: PhoneTab, modifier: Modifier, settings: (@Composable () -> Unit)?, content: @Composable (PhoneTab) -> Unit,
+) {
     val visited = remember { mutableSetOf<PhoneTab>() }
     val tabs = remember(selected) { (visited + selected).toList() }
     SideEffect { visited.add(selected) }
-    val selectedIndex = tabs.indexOf(selected)
+    val selectedIndex = if (settings == null) tabs.indexOf(selected) else tabs.size
     Layout(
         modifier = modifier,
         content = {
             tabs.forEach { tab ->
                 key(tab) {
-                    CompositionLocalProvider(LocalPhoneTabVisible provides (tab == selected)) {
+                    CompositionLocalProvider(LocalPhoneTabVisible provides (tab == selected && settings == null)) {
                         Box(Modifier.fillMaxSize()) { content(tab) }
                     }
                 }
             }
+            if (settings != null) Box(Modifier.fillMaxSize()) { settings() }
         },
     ) { measurables, constraints ->
         // Keep scroll state and loaded artwork alive without laying out the hidden tabs.
         val page = measurables[selectedIndex].measure(constraints)
         layout(page.width, page.height) { page.placeRelative(0, 0) }
     }
-}
-
-@Composable
-internal fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
-    val select = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::connectHandoff)
-    LaunchedEffect(model.handoffConnected, model.account?.id) { model.refreshHandoff() }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("跨设备接续") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("选择其他设备也能访问的 Coda 同步文件夹，使用同一网易云账号接续播放。")
-                if (!model.handoffConnected) {
-                    OutlinedButton(onClick = { select.launch(null) }, enabled = !model.handoffWorking) { Text("选择同步文件夹") }
-                } else {
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = model::publishHandoff,
-                            enabled = !model.handoffWorking && model.account != null && model.current != null && !model.playingPreview) {
-                            Text("共享进度")
-                        }
-                        TextButton(onClick = model::refreshHandoff,
-                            enabled = !model.handoffWorking && model.account != null) { Text("刷新") }
-                        TextButton(onClick = model::disconnectHandoff, enabled = !model.handoffWorking) { Text("断开") }
-                    }
-                    OutlinedButton(onClick = model::syncHandoffSettings, enabled = !model.handoffWorking) {
-                        Text("同步播放和歌词设置")
-                    }
-                    if (model.account == null) Text("播放接续需要先登录网易云音乐")
-                    LazyColumn(Modifier.heightIn(max = 240.dp)) {
-                        itemsIndexed(model.handoffOffers, key = { _, offer -> offer.deviceID }) { _, offer ->
-                            Column(Modifier.fillMaxWidth().clickable(enabled = !model.handoffWorking) {
-                                model.continueHandoff(offer)
-                            }.padding(vertical = 8.dp)) {
-                                Text(offer.track.title, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text("${offer.device} · ${timeText(offer.position)}", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-                if (model.handoffWorking) CircularProgressIndicator(Modifier.size(26.dp))
-                model.handoffStatus?.let { Text(it) }
-            }
-        },
-        confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
-    )
 }
 
 @Composable
