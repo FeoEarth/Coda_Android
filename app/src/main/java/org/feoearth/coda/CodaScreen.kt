@@ -212,6 +212,13 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         focus.clearFocus()
         navigation = navigation.select(it)
     }
+    val dragToTab: (PhoneTab) -> Unit = {
+        val next = navigation.select(it, popToRootOnReselect = false)
+        if (navigation != next) {
+            focus.clearFocus()
+            navigation = next
+        }
+    }
     val selectProvider: (MusicProvider) -> Unit = {
         if (provider != it) navigation = navigation.copy(destinations = emptyMap())
         if (provider != it) searchTab = SearchTab.All
@@ -226,7 +233,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 if (!keyboardVisible) MaterialTheme(colorScheme = if (displayedDark) CodaNight else CodaDay) {
-                    PhoneDock(model, dockHaze, tab, onTab = selectTab,
+                    PhoneDock(model, dockHaze, tab, onTab = selectTab, onDragTab = dragToTab,
                         openPlayer = { if (model.current != null) expanded = true }, onPlayerBounds = { playerSource = it },
                         showTabs = !sidebar)
                 }

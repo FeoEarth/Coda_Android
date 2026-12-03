@@ -15,6 +15,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -73,7 +74,7 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun PhoneDock(
-    model: CodaModel, haze: HazeState, selected: PhoneTab, onTab: (PhoneTab) -> Unit,
+    model: CodaModel, haze: HazeState, selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
     openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit, showTabs: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -113,15 +114,16 @@ internal fun PhoneDock(
                     DockControl(PlayerIcons.Next, "下一首", track != null, model::next)
                 }
             }
-            if (showTabs) DockSurface(haze) { DockTabs(selected, onTab) }
+            if (showTabs) DockSurface(haze) { DockTabs(selected, onTab, onDragTab) }
         }
     }
 }
 
 @Composable
-private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit) {
+private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val changeTab by rememberUpdatedState(onTab)
+    val dragToTab by rememberUpdatedState(onDragTab)
     val activeTab by rememberUpdatedState(selected)
     val direction = LocalLayoutDirection.current
     val sign = if (direction == LayoutDirection.Ltr) 1f else -1f
@@ -130,7 +132,6 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit) {
     var releaseFraction by remember { mutableStateOf<Float?>(null) }
     var gestureEnd by remember { mutableIntStateOf(0) }
     val dragging by remember { derivedStateOf { dragFraction != null } }
-    val highlighted by remember { derivedStateOf { dragFraction?.let(::tabAt) ?: activeTab } }
 
     LaunchedEffect(selected, dragging, gestureEnd) {
         if (!dragging) {
@@ -141,23 +142,29 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit) {
     }
 
     BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp).pointerInput(direction) {
-        fun trackDrag(x: Float) {
-            val start = if (direction == LayoutDirection.Ltr) x else size.width - x
-            dragFraction = (start / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-        }
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
                 ?: return@awaitEachGesture
-            trackDrag(drag.position.x)
+            var lastTab = activeTab
+            fun trackDrag(x: Float) {
+                val start = if (direction == LayoutDirection.Ltr) x else size.width - x
+                val fraction = (start / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                dragFraction = fraction
+                val target = tabAt(fraction)
+                if (target != lastTab) {
+                    lastTab = target
+                    dragToTab(target)
+                }
+            }
             try {
+                trackDrag(drag.position.x)
                 if (horizontalDrag(drag.id) { change ->
                         change.consume()
                         trackDrag(change.position.x)
                     }) {
                     val up = currentEvent.changes.firstOrNull { it.id == drag.id }
                     if (up != null) trackDrag(up.position.x)
-                    dragFraction?.let(::tabAt)?.takeIf { it != activeTab }?.let(changeTab)
                 }
             } finally {
                 releaseFraction = dragFraction
@@ -175,18 +182,21 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit) {
             .background(colors.onSurface.copy(alpha = if (colors.background.luminance() < .5f) .10f else .075f), CircleShape))
         Row(Modifier.fillMaxWidth().selectableGroup()) {
             PhoneTab.entries.forEach { tab ->
-                DockTab(tab, selected == tab, highlighted == tab, Modifier.weight(1f)) { changeTab(tab) }
+                DockTab(tab, selected == tab, dragging, Modifier.weight(1f)) { changeTab(tab) }
             }
         }
     }
 }
 
 @Composable
-private fun DockTab(tab: PhoneTab, selected: Boolean, highlighted: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun DockTab(tab: PhoneTab, selected: Boolean, dragging: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val tint by animateColorAsState(if (highlighted) colors.primary else colors.onSurface, tween(150), label = "Tab icon")
-    val labelTint by animateColorAsState(if (highlighted) colors.onPrimaryContainer else colors.onSurface, tween(150), label = "Tab text")
-    Column(modifier.heightIn(min = 46.dp).clip(CircleShape).selectable(selected, role = Role.Tab, onClick = onClick),
+    val colorAnimation = if (dragging) snap<Color>() else tween<Color>(150)
+    val tint by animateColorAsState(if (selected) colors.primary else colors.onSurface, colorAnimation, label = "Tab icon")
+    val labelTint by animateColorAsState(if (selected) colors.onPrimaryContainer else colors.onSurface,
+        colorAnimation, label = "Tab text")
+    Column(modifier.heightIn(min = 46.dp).clip(CircleShape)
+        .selectable(selected, interactionSource = null, indication = null, role = Role.Tab, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Icon(tab.icon, null, Modifier.size(22.dp), tint = tint)
         Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp, color = labelTint, fontWeight = FontWeight.SemiBold)

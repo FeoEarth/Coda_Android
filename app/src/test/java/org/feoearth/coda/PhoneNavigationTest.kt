@@ -27,6 +27,22 @@ class PhoneNavigationTest {
     }
 
     @Test
+    fun draggingAcrossTabsAndSettlingPreservesBothStacks() {
+        val history = PhoneDestination(PhoneTab.Library, PhonePage.History)
+        val detail = PhoneDestination(
+            PhoneTab.Explore, PhonePage.ExploreCategory, collection = playlist, exploreCategory = "精品歌单",
+        )
+        val navigation = PhoneNavigation(tab = PhoneTab.Library).replace(history).replace(detail)
+
+        val dragged = navigation.select(PhoneTab.Explore, popToRootOnReselect = false)
+        assertEquals(detail, dragged.current)
+        assertEquals(dragged, dragged.select(PhoneTab.Explore, popToRootOnReselect = false))
+        val draggedBack = dragged.select(PhoneTab.Library, popToRootOnReselect = false)
+        assertEquals(history, draggedBack.current)
+        assertEquals(detail, draggedBack.destination(PhoneTab.Explore))
+    }
+
+    @Test
     fun deletingAPlaylistRemovesItFromOtherTabsWithoutTouchingOtherProviders() {
         val spare = playlist.copy(provider = MusicProvider.QQ)
         val source = PhoneNavigation()

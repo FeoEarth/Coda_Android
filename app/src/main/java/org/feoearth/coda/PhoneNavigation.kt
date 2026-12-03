@@ -60,8 +60,11 @@ internal data class PhoneNavigation(
 
     fun destination(tab: PhoneTab): PhoneDestination = destinations[tab] ?: PhoneDestination(tab)
 
-    fun select(target: PhoneTab): PhoneNavigation =
-        if (target == tab) replace(PhoneDestination(tab)) else copy(tab = target)
+    fun select(target: PhoneTab, popToRootOnReselect: Boolean = true): PhoneNavigation = when {
+        target != tab -> copy(tab = target)
+        popToRootOnReselect -> replace(PhoneDestination(tab))
+        else -> this
+    }
 
     fun replace(destination: PhoneDestination): PhoneNavigation {
         val next = if (destination.depth == 0) destinations - destination.tab
