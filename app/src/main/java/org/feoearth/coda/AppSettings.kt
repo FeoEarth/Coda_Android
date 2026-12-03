@@ -39,9 +39,11 @@ internal fun AppSettings(
     openDownloads: () -> Unit, dismiss: () -> Unit,
 ) {
     var showSync by rememberSaveable { mutableStateOf(false) }
+    var showDisclaimer by rememberSaveable { mutableStateOf(false) }
     val form: @Composable (Modifier, Dp) -> Unit = { modifier, inset ->
         CodaMenuHost(modifier.fillMaxWidth()) {
-            SettingsForm(model, selectProvider, manageAccount, openDownloads, { showSync = true }, Modifier, inset)
+            SettingsForm(model, selectProvider, manageAccount, openDownloads, { showSync = true },
+                { showDisclaimer = true }, Modifier, inset)
         }
     }
     if (wide) {
@@ -68,12 +70,13 @@ internal fun AppSettings(
         }
     }
     if (showSync) HandoffSettings(model) { showSync = false }
+    if (showDisclaimer) DisclaimerDialog { showDisclaimer = false }
 }
 
 @Composable
 private fun SettingsForm(
     model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
-    openDownloads: () -> Unit, openSync: () -> Unit, modifier: Modifier, inset: Dp,
+    openDownloads: () -> Unit, openSync: () -> Unit, openDisclaimer: () -> Unit, modifier: Modifier, inset: Dp,
 ) {
     LazyColumn(
         modifier.fillMaxWidth(), contentPadding = PaddingValues(start = inset, end = inset, top = 12.dp, bottom = 24.dp),
@@ -110,7 +113,7 @@ private fun SettingsForm(
         item(key = "storage") { StorageSettingsSection(openDownloads) }
         item(key = "sync") { SettingsSection("同步") { SettingsLine("跨设备接续", action = openSync) } }
         item(key = "playback") { PlaybackSettingsSection(model) }
-        item(key = "about") { AboutSettingsSection() }
+        item(key = "about") { AboutSettingsSection(openDisclaimer) }
     }
 }
 
@@ -195,7 +198,7 @@ private fun PlaybackSettingsSection(model: CodaModel) {
 }
 
 @Composable
-private fun AboutSettingsSection() {
+private fun AboutSettingsSection(openDisclaimer: () -> Unit) {
     val context = LocalContext.current
     val info = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
     val links = LocalUriHandler.current
@@ -225,6 +228,8 @@ private fun AboutSettingsSection() {
         SettingsLine("版本发布", action = { openLink("/releases") })
         SettingsDivider()
         SettingsLine("开源许可与致谢", action = { openLink("/tree/HEAD/ThirdPartyNotices") })
+        SettingsDivider()
+        SettingsLine("查看完整免责声明", action = openDisclaimer)
     }
 }
 

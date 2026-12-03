@@ -52,9 +52,19 @@ class MainActivity : ComponentActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         enableEdgeToEdge()
         if (savedInstanceState == null) acceptMediaSearch(intent)
+        else pendingSearch = savedInstanceState.getString(PENDING_SEARCH_KEY)
         setContent {
-            CodaTheme { CodaScreen(model, pendingSearch) { pendingSearch = null } }
+            CodaTheme {
+                val onboardingPending = model.onboarding.nextStep != null
+                CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
+                if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+            }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(PENDING_SEARCH_KEY, pendingSearch)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -66,6 +76,10 @@ class MainActivity : ComponentActivity() {
         if (intent.action != android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
         val query = intent.getStringExtra(android.app.SearchManager.QUERY)?.take(250) ?: return
         pendingSearch = query.trim().takeIf(String::isNotEmpty)
+    }
+
+    private companion object {
+        const val PENDING_SEARCH_KEY = "pending-media-search"
     }
 }
 
@@ -219,6 +233,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         it.name == library.preferences.getString("browse-provider", null)
     } ?: MusicProvider.Netease)
         private set
+    internal var onboarding by mutableStateOf(OnboardingProgress(
+        acceptedDisclaimerVersion = library.preferences.getInt(Disclaimer.ACCEPTED_VERSION_KEY, 0),
+        signInStepCompleted = library.preferences.getBoolean(OnboardingProgress.SIGN_IN_COMPLETED_KEY, false),
+    ))
+        private set
     var cloudLibraryStatus by mutableStateOf<String?>(null)
         private set
     var cloudLibraryUpdating by mutableStateOf(false)
@@ -317,6 +336,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     init {
+        if (!onboarding.signInStepCompleted && vault.hasSavedAccount()) {
+            saveOnboarding(onboarding.copy(signInStepCompleted = true))
+        }
         library.preferences.registerOnSharedPreferenceChangeListener(libraryObserver)
         refreshAccount()
         refreshProviderAccount(MusicProvider.QQ)
@@ -385,6 +407,27 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         val player = controller ?: return
         position = player.currentPosition.coerceAtLeast(0)
         duration = player.duration.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
+    }
+
+    internal fun acceptFirstLaunchDisclaimer() = saveOnboarding(onboarding.acceptDisclaimer())
+
+    internal fun completeFirstLaunch(provider: MusicProvider? = null) {
+        val completed = onboarding.finishSignIn()
+        if (completed == onboarding) return
+        if (provider != null) {
+            if (profileNickname(provider) == null) return
+            selectProvider(provider)
+        }
+        saveOnboarding(completed)
+    }
+
+    private fun saveOnboarding(progress: OnboardingProgress) {
+        if (onboarding == progress) return
+        library.preferences.edit()
+            .putInt(Disclaimer.ACCEPTED_VERSION_KEY, progress.acceptedDisclaimerVersion)
+            .putBoolean(OnboardingProgress.SIGN_IN_COMPLETED_KEY, progress.signInStepCompleted)
+            .apply()
+        onboarding = progress
     }
 
     fun selectProvider(provider: MusicProvider) {

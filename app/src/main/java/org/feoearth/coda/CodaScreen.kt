@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
@@ -105,6 +106,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         savedCollectionKeys = ArrayList(collectionKeys)
     }
     var playerSource by remember { mutableStateOf<Rect?>(null) }
+    val mainPresentationsEnabled = model.onboarding.nextStep == null
     // Haze uses platform RenderEffect on API 31+. Its older blur waits on the first draw.
     val dockHaze = rememberHazeState()
     val view = LocalView.current
@@ -327,9 +329,9 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 }
             }
         }
-        PlayerPresentation(model, expanded, if (keyboardVisible) null else playerSource,
+        PlayerPresentation(model, expanded && mainPresentationsEnabled, if (keyboardVisible) null else playerSource,
             onNeteaseLogin = { accountProvider = MusicProvider.Netease }) { expanded = false }
-        if (showSettings) AppSettings(
+        if (showSettings && mainPresentationsEnabled) AppSettings(
             model, sidebar, selectProvider, manageAccount = { accountProvider = it },
             openDownloads = {
                 showSettings = false
@@ -340,7 +342,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             dismiss = { showSettings = false },
         )
     }
-    accountProvider?.let { account ->
+    accountProvider?.takeIf { mainPresentationsEnabled }?.let { account ->
         AccountDialog(model, account, openCollection = {
             showSettings = false
             openCollection(it)
@@ -421,15 +423,19 @@ internal fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
 }
 
 @Composable
-private fun AccountDialog(
-    model: CodaModel, provider: MusicProvider, openCollection: (CatalogEntry) -> Unit,
-    onSignOut: () -> Unit, dismiss: () -> Unit,
+internal fun AccountDialog(
+    model: CodaModel, provider: MusicProvider, openCollection: (CatalogEntry) -> Unit = {},
+    onSignOut: () -> Unit = {}, onSignedIn: (() -> Unit)? = null, dismiss: () -> Unit,
 ) {
     val netease = provider == MusicProvider.Netease
     val qishui = provider == MusicProvider.Qishui
     val context = LocalContext.current
     val external = model.providerAccounts[provider] ?: ProviderAccountState()
     val profile = if (netease) model.account?.nickname else external.nickname
+    if (profile != null && onSignedIn != null) {
+        LaunchedEffect(provider, profile) { onSignedIn() }
+        return
+    }
     val qr = if (netease) model.loginUrl else external.qr
     val status = if (netease) model.accountStatus else external.status
     val working = if (netease) model.loginWorking else external.working
@@ -443,7 +449,7 @@ private fun AccountDialog(
         onDismissRequest = dismiss,
         title = { Text(profile ?: "登录${provider.label}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 status?.let { Text(it) }
                 if (qishui && profile == null && !working) {
                     Text("可从已有 Coda 设备导出的登录数据导入汽水账号。")

@@ -14,6 +14,8 @@ import javax.crypto.spec.GCMParameterSpec
 internal class AccountVault(context: Context) {
     private val preferences = context.getSharedPreferences("account-vault", Context.MODE_PRIVATE)
 
+    fun hasSavedAccount(): Boolean = MusicProvider.entries.any { preferences.contains(sessionKey(it)) }
+
     fun load(): Map<String, String> = read()?.let { json ->
         listOf("MUSIC_U", "__csrf").mapNotNull { key -> json.optString(key).takeIf { it.isNotBlank() }
             ?.let { value -> key to value } }.toMap()
@@ -59,9 +61,10 @@ internal class AccountVault(context: Context) {
     }
 
     fun clear(provider: MusicProvider = MusicProvider.Netease) {
-        val name = if (provider == MusicProvider.Netease) "netease" else provider.name
-        check(preferences.edit().remove(name).commit())
+        check(preferences.edit().remove(sessionKey(provider)).commit())
     }
+
+    private fun sessionKey(provider: MusicProvider) = if (provider == MusicProvider.Netease) "netease" else provider.name
 
     private fun key(): SecretKey = synchronized(ACCOUNT_KEY) {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

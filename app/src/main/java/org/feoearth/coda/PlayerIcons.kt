@@ -25,6 +25,10 @@ internal object PlayerIcons {
     val Clock = glyph("Clock",
         "M12,2 a10,10 0 1 1 0,20 a10,10 0 1 1 0,-20 " +
             "M11,12.8 L15.9,15.7 L16.9,14 L13,11.7 V6 H11 Z")
+    val Disclaimer = outlined("Disclaimer",
+        "M12 2.5C14.8 4.1 17.5 4.9 20.5 5.3v6.2c0 4.6-2.7 7.8-8.5 10-5.8-2.2-8.5-5.4-8.5-10V5.3C6.5 4.9 9.2 4.1 12 2.5Z M12 7.5v5 M12 16h.01")
+    val AddAccount = outlined("Add account",
+        "M20.2 9A8.7 8.7 0 1 0 13 20.6 M11.5 7.3a2.7 2.7 0 1 0 .01 5.4 2.7 2.7 0 0 0-.01-5.4Z M6 17.8c.9-1.9 2.8-3.1 5.5-3.1 1 0 1.8.1 2.4.4 M19 12.5v8 M15 16.5h8")
     // The profile menu uses the original Lucide podium and folder-down paths.
     val PlayRanking = outlined("Play ranking",
         "M12 6V2h-1 M9 15a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1 M9 21V11a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v10")
