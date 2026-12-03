@@ -273,7 +273,7 @@ private fun List<CatalogEntry>.forSection(page: PhonePage, separatesSaved: Boole
     return listOfNotNull(liked) + filter { it != liked && (!separatesSaved || it.owned) }
 }
 
-private fun CodaModel.profileNickname(provider: MusicProvider): String? =
+internal fun CodaModel.profileNickname(provider: MusicProvider): String? =
     if (provider == MusicProvider.Netease) account?.nickname else providerAccounts[provider]?.nickname
 
 private fun CodaModel.profileAvatar(provider: MusicProvider): String? =
@@ -290,8 +290,8 @@ internal fun MusicAccountCards(
     model: CodaModel, select: (MusicProvider) -> Unit, manage: (MusicProvider) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    Text("账号管理", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         val providers = MusicProvider.entries.sortedBy { model.profileNickname(it) == null }
         items(providers, key = { it.name }) { provider ->
             val nickname = model.profileNickname(provider)

@@ -18,7 +18,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -196,12 +195,6 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         focus.clearFocus()
         navigation = navigation.replace(navigation.current.copy(collection = entry, ancestors = null, artistSection = null))
     }
-    accountProvider?.let { account ->
-        AccountDialog(model, account, openCollection, onSignOut = resetNavigation) {
-            accountProvider = null
-            if (account == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(account)
-        }
-    }
     val keyboardVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
     val selectTab: (PhoneTab) -> Unit = {
         focus.clearFocus()
@@ -212,10 +205,6 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         if (provider != it) searchTab = SearchTab.All
         model.selectProvider(it)
     }
-    if (showSettings) PlaybackSettings(model, selectProvider, manageAccount = {
-        showSettings = false
-        accountProvider = it
-    }) { showSettings = false }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val sidebar = maxWidth >= 720.dp && maxHeight >= 480.dp
         Scaffold(
@@ -300,100 +289,30 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             }
         }
         PlayerPresentation(model, expanded, if (keyboardVisible) null else playerSource) { expanded = false }
+        if (showSettings) AppSettings(
+            model, sidebar, selectProvider, manageAccount = { accountProvider = it },
+            openDownloads = {
+                showSettings = false
+                focus.clearFocus()
+                val downloads = PhoneDestination(PhoneTab.Library, PhonePage.Downloads)
+                navigation = navigation.replace(downloads).copy(tab = downloads.tab)
+            },
+            dismiss = { showSettings = false },
+        )
     }
-}
-
-@Composable
-private fun PlaybackSettings(
-    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit, dismiss: () -> Unit,
-) {
-    var sources by remember { mutableStateOf(false) }
-    var sync by remember { mutableStateOf(false) }
-    var storage by remember { mutableStateOf(false) }
-    if (storage) {
-        StorageSettings { storage = false }
-        return
-    }
-    if (sync) {
-        HandoffSettings(model) { sync = false }
-        return
-    }
-    if (sources) {
-        SourceSettings(model) { sources = false }
-        return
-    }
-    var remaining by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(model.sleepDeadline) {
-        while (true) {
-            remaining = (model.sleepDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
-            if (remaining == 0L) break
-            delay(1_000)
+    accountProvider?.let { account ->
+        AccountDialog(model, account, openCollection = {
+            showSettings = false
+            openCollection(it)
+        }, onSignOut = resetNavigation) {
+            accountProvider = null
+            if (account == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(account)
         }
     }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("设置") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                MusicAccountCards(model, selectProvider, manageAccount)
-                HorizontalDivider()
-                var qualityMenu by remember { mutableStateOf(false) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("播放音质偏好", Modifier.weight(1f))
-                    Box {
-                        TextButton(onClick = { qualityMenu = true }) { Text(model.audioQuality.label) }
-                        DropdownMenu(expanded = qualityMenu, onDismissRequest = { qualityMenu = false }) {
-                            AudioQuality.entries.forEach { quality ->
-                                DropdownMenuItem(text = { Text(quality.label) }, onClick = {
-                                    qualityMenu = false
-                                    model.changeAudioQuality(quality)
-                                })
-                            }
-                        }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("播放页常亮", Modifier.weight(1f))
-                    Switch(checked = model.stayAwake, onCheckedChange = model::changeStayAwake)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("允许与其他应用同时播放", Modifier.weight(1f))
-                    Switch(checked = model.mixAudio, onCheckedChange = model::changeMixAudio)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("官方音源失败时尝试其他平台", Modifier.weight(1f))
-                    Switch(model.alternateStreams, onCheckedChange = model::changeAlternateStreams)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(onClick = { sources = true }) { Text("自定义音源") }
-                    TextButton(onClick = { sync = true }) { Text("跨设备接续") }
-                }
-                TextButton(onClick = { storage = true }) { Text("存储空间") }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("显示歌词翻译", Modifier.weight(1f))
-                    Switch(model.showTranslation, onCheckedChange = model::changeLyricTranslation)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("显示罗马音", Modifier.weight(1f))
-                    Switch(model.showRomanization, onCheckedChange = model::changeLyricRomanization)
-                }
-                HorizontalDivider()
-                Text(if (remaining > 0L) "定时停止 · ${timeText(remaining)}" else "定时停止",
-                    style = MaterialTheme.typography.titleSmall)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (minutes in listOf(15, 30, 60)) {
-                        OutlinedButton(onClick = { model.setSleepTimer(minutes) }) { Text("${minutes} 分钟") }
-                    }
-                    if (remaining > 0L) TextButton(onClick = { model.setSleepTimer(0) }) { Text("取消定时") }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
-    )
 }
 
 @Composable
-private fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
+internal fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
     val select = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::connectHandoff)
     LaunchedEffect(model.handoffConnected, model.account?.id) { model.refreshHandoff() }
     AlertDialog(
@@ -434,39 +353,6 @@ private fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
             }
         },
         confirmButton = { TextButton(onClick = dismiss) { Text("完成") } },
-    )
-}
-
-@Composable
-private fun SourceSettings(model: CodaModel, dismiss: () -> Unit) {
-    var url by rememberSaveable { mutableStateOf("") }
-    val pickSource = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::importCustomFile)
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("自定义音源") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("只启用你信任的 LX 音源。官方播放地址不可用时，启用的脚本可联网查询当前歌曲。")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("启用音源", Modifier.weight(1f))
-                    Switch(model.customEnabled, model::changeCustomSource, enabled = model.customAvailable && !model.customWorking)
-                }
-                TextButton(onClick = { pickSource.launch(arrayOf("*/*")) }, enabled = !model.customWorking) {
-                    Text("从文件导入")
-                }
-                OutlinedTextField(value = url, onValueChange = { if (it.length <= 2048) url = it },
-                    label = { Text("HTTPS 音源链接") }, singleLine = true, enabled = !model.customWorking)
-                TextButton(onClick = { model.importCustomUrl(url) }, enabled = url.isNotBlank() && !model.customWorking) {
-                    Text("从链接导入")
-                }
-                if (model.customAvailable) TextButton(onClick = model::removeCustomSource, enabled = !model.customWorking) {
-                    Text("移除音源")
-                }
-                if (model.customWorking) CircularProgressIndicator(Modifier.size(24.dp))
-                model.customError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            }
-        },
-        confirmButton = { TextButton(onClick = dismiss) { Text("返回") } },
     )
 }
 

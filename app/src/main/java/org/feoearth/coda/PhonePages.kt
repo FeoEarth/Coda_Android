@@ -76,8 +76,7 @@ internal fun PhonePages(
     val tab = destination.tab
     val page = destination.page
     val provider = model.selectedProvider
-    val listeningSignedIn = if (provider == MusicProvider.Netease) model.account != null
-        else model.providerAccounts[provider]?.nickname != null
+    val listeningSignedIn = model.profileNickname(provider) != null
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
     val listeningPeriod = when (page) {
         PhonePage.OnlineHistory -> ListeningPeriod.Recent
