@@ -53,51 +53,50 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
+private data class OnboardingPage(val step: OnboardingStep, val loginProvider: MusicProvider?)
+
 @Composable
 internal fun FirstLaunchOnboarding(model: CodaModel, onDecline: () -> Unit) {
     val progress = model.onboarding
     val step = progress.nextStep ?: return
     val twoSteps = rememberSaveable { step == OnboardingStep.Disclaimer && !progress.signInStepCompleted }
     var loginProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
+    val page = OnboardingPage(step, loginProvider.takeIf { step == OnboardingStep.SignIn })
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
-
-    OnboardingSheet(label = "首次使用引导", dismissible = false, onDismiss = {}) {
-        if (twoSteps) OnboardingStepIndicator(step)
-        AnimatedContent(step, Modifier.fillMaxSize().clipToBounds(), transitionSpec = {
-            (slideInHorizontally(tween(350)) { it * direction } + fadeIn(tween(240))) togetherWith
-                (slideOutHorizontally(tween(350)) { -it * direction } + fadeOut(tween(200)))
-        }, label = "Onboarding step") { displayed ->
-            val visible = displayed == step
-            Box(if (visible) Modifier.fillMaxSize() else Modifier.fillMaxSize().clearAndSetSemantics {}) {
-                when (displayed) {
-                    OnboardingStep.Disclaimer -> DisclaimerPage(onAgree = model::acceptFirstLaunchDisclaimer,
-                        onDismiss = onDecline, enabled = visible)
-                    OnboardingStep.SignIn -> OnboardingSignInPage(
-                        onSignIn = { provider ->
-                            loginProvider = provider
-                            when (provider) {
-                                MusicProvider.Netease -> model.startLogin()
-                                MusicProvider.Qishui -> Unit
-                                else -> model.startProviderLogin(provider)
-                            }
-                        },
-                        onSkip = { model.completeFirstLaunch() }, enabled = visible,
-                    )
-                }
-            }
+    val signedIn = page.loginProvider?.let { model.profileNickname(it) != null } == true
+    LaunchedEffect(page.loginProvider, signedIn) {
+        val provider = page.loginProvider
+        if (provider != null && signedIn) model.completeFirstLaunch(provider)
+    }
+    val cancelSignIn: () -> Unit = {
+        loginProvider?.let { provider ->
+            if (model.profileNickname(provider) != null) model.completeFirstLaunch(provider)
+            else model.cancelAccountSignIn(provider)
+            loginProvider = null
         }
     }
 
-    if (step == OnboardingStep.SignIn) loginProvider?.let { provider ->
-        key(provider) {
-            AccountDialog(model, provider, onSignedIn = {
-                loginProvider = null
-                model.completeFirstLaunch(provider)
-            }) {
-                loginProvider = null
-                if (model.profileNickname(provider) != null) model.completeFirstLaunch(provider)
-                else if (provider == MusicProvider.Netease) model.cancelLogin()
-                else model.cancelProviderLogin(provider)
+    OnboardingSheet(label = page.loginProvider?.let { "登录${it.label}" } ?: "首次使用引导",
+        dismissible = page.loginProvider != null, onDismiss = cancelSignIn) {
+        if (twoSteps) OnboardingStepIndicator(step)
+        AnimatedContent(page, Modifier.fillMaxSize().clipToBounds(), transitionSpec = {
+            val travel = if (initialState.loginProvider != null && targetState.loginProvider == null) -direction else direction
+            (slideInHorizontally(tween(350)) { it * travel } + fadeIn(tween(240))) togetherWith
+                (slideOutHorizontally(tween(350)) { -it * travel } + fadeOut(tween(200)))
+        }, label = "Onboarding step") { displayed ->
+            val visible = displayed == page
+            val provider = displayed.loginProvider
+            Box(if (visible) Modifier.fillMaxSize() else Modifier.fillMaxSize().clearAndSetSemantics {}) {
+                when {
+                    displayed.step == OnboardingStep.Disclaimer -> DisclaimerPage(onAgree = model::acceptFirstLaunchDisclaimer,
+                        onDismiss = onDecline, enabled = visible)
+                    provider != null -> AccountSignInContent(model, provider, onCancel = cancelSignIn,
+                        modifier = Modifier.fillMaxSize(), enabled = visible)
+                    else -> OnboardingSignInPage(
+                        onSignIn = { loginProvider = it },
+                        onSkip = { model.completeFirstLaunch() }, enabled = visible,
+                    )
+                }
             }
         }
     }

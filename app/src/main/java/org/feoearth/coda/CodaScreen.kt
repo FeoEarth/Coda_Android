@@ -12,7 +12,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -46,7 +45,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -66,8 +64,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
@@ -348,7 +344,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             openCollection(it)
         }, onSignOut = resetNavigation) {
             accountProvider = null
-            if (account == MusicProvider.Netease) model.cancelLogin() else model.cancelProviderLogin(account)
+            model.cancelAccountSignIn(account)
         }
     }
 }
@@ -423,23 +419,19 @@ internal fun HandoffSettings(model: CodaModel, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun AccountDialog(
-    model: CodaModel, provider: MusicProvider, openCollection: (CatalogEntry) -> Unit = {},
-    onSignOut: () -> Unit = {}, onSignedIn: (() -> Unit)? = null, dismiss: () -> Unit,
+private fun AccountDialog(
+    model: CodaModel, provider: MusicProvider, openCollection: (CatalogEntry) -> Unit,
+    onSignOut: () -> Unit, dismiss: () -> Unit,
 ) {
-    val netease = provider == MusicProvider.Netease
-    val qishui = provider == MusicProvider.Qishui
-    val context = LocalContext.current
-    val external = model.providerAccounts[provider] ?: ProviderAccountState()
-    val profile = if (netease) model.account?.nickname else external.nickname
-    if (profile != null && onSignedIn != null) {
-        LaunchedEffect(provider, profile) { onSignedIn() }
+    val profile = model.profileNickname(provider)
+    if (profile == null) {
+        AccountSignInDialog(model, provider, dismiss)
         return
     }
-    val qr = if (netease) model.loginUrl else external.qr
-    val status = if (netease) model.accountStatus else external.status
-    val working = if (netease) model.loginWorking else external.working
-    val playlists = if (netease) model.cloudPlaylists else external.playlists
+    val netease = provider == MusicProvider.Netease
+    val external = model.providerAccounts[provider]
+    val status = if (netease) model.accountStatus else external?.status
+    val playlists = if (netease) model.cloudPlaylists else external?.playlists.orEmpty()
     var creating by remember { mutableStateOf(false) }
     if (creating) {
         CreateCloudPlaylistDialog(model) { creating = false }
@@ -447,37 +439,15 @@ internal fun AccountDialog(
     }
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(profile ?: "登录${provider.label}") },
+        title = { Text(profile) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 status?.let { Text(it) }
-                if (qishui && profile == null && !working) {
-                    Text("可从已有 Coda 设备导出的登录数据导入汽水账号。")
-                }
-                val imageBytes = external.qrImage
-                if (imageBytes != null) {
-                    val original = remember(imageBytes) {
-                        android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.asImageBitmap()
-                    }
-                    if (original != null) Image(original, contentDescription = "QQ 登录二维码", modifier = Modifier.size(210.dp))
-                } else if (qr != null) {
-                    val image = remember(qr) {
-                        val side = 256
-                        val matrix = QRCodeWriter().encode(qr, BarcodeFormat.QR_CODE, side, side)
-                        val pixels = IntArray(side * side) { index ->
-                            if (matrix.get(index % side, index / side)) android.graphics.Color.BLACK
-                            else android.graphics.Color.WHITE
-                        }
-                        android.graphics.Bitmap.createBitmap(pixels, side, side, android.graphics.Bitmap.Config.ARGB_8888)
-                            .asImageBitmap()
-                    }
-                    Image(image, contentDescription = "${provider.label}登录二维码", modifier = Modifier.size(210.dp))
-                }
-                if (netease && profile != null) {
+                if (netease) {
                     model.cloudLibraryStatus?.let { Text(it) }
                     OutlinedButton(onClick = { creating = true }, enabled = !model.cloudLibraryUpdating) { Text("新建歌单") }
                 }
-                if (profile != null && playlists.isNotEmpty()) {
+                if (playlists.isNotEmpty()) {
                     Text("我的歌单", style = MaterialTheme.typography.titleMedium)
                     LazyColumn(Modifier.heightIn(max = 290.dp)) {
                         itemsIndexed(playlists, key = { _, entry -> entry.id }) { _, entry ->
@@ -495,23 +465,12 @@ internal fun AccountDialog(
             }
         },
         confirmButton = {
-            if (profile == null && qishui) {
-                TextButton(onClick = {
-                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                    val data = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
-                    model.importQishuiTransfer(data)
-                }, enabled = !working) { Text("从剪贴板导入") }
-            } else if (profile == null) TextButton(
-                onClick = { if (netease) model.startLogin() else model.startProviderLogin(provider) }, enabled = !working,
-            ) {
-                Text(if (qr == null && external.qrImage == null) "获取二维码" else "等待扫码")
-            } else TextButton(onClick = {
+            TextButton(onClick = {
                 if (netease) model.refreshCloudPlaylists() else model.refreshProviderAccount(provider)
             }) { Text("刷新歌单") }
         },
         dismissButton = {
-            if (profile == null) TextButton(onClick = dismiss) { Text("关闭") }
-            else TextButton(onClick = {
+            TextButton(onClick = {
                 if (netease) model.signOut() else model.signOutProvider(provider)
                 onSignOut()
                 dismiss()

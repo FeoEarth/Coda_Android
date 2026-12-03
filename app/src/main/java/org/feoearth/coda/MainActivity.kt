@@ -132,11 +132,14 @@ internal data class MusicCloudState(
     val error: Boolean = false,
 )
 
-data class ProviderAccountState(
+internal enum class QrLoginPhase { Idle, Loading, Waiting, Confirming, Expired, Failed }
+
+internal data class ProviderAccountState(
     val nickname: String? = null, val playlists: List<CatalogEntry> = emptyList(), val qr: String? = null,
     val qrImage: ByteArray? = null,
     val status: String? = null, val working: Boolean = false,
     val avatar: String? = null,
+    val qrPhase: QrLoginPhase = QrLoginPhase.Idle,
 )
 
 @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
@@ -209,9 +212,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var cloudPlaylists by mutableStateOf<List<CatalogEntry>>(emptyList())
         private set
-    var providerAccounts by mutableStateOf<Map<MusicProvider, ProviderAccountState>>(emptyMap())
+    internal var providerAccounts by mutableStateOf<Map<MusicProvider, ProviderAccountState>>(emptyMap())
         private set
     var loginUrl by mutableStateOf<String?>(null)
+        private set
+    internal var neteaseQrPhase by mutableStateOf(QrLoginPhase.Idle)
         private set
     var accountStatus by mutableStateOf<String?>(null)
         private set
@@ -504,7 +509,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         applyProviderCredentials(provider, credentials)
         updateProviderAccount(provider) {
             it.copy(qr = null, qrImage = null, nickname = credentials["nickname"].orEmpty().ifBlank { "${provider.label}账号" },
-                status = "正在载入我的歌单", avatar = credentials["avatar"]?.takeIf { url -> url.startsWith("https://") })
+                status = "正在载入我的歌单", avatar = credentials["avatar"]?.takeIf { url -> url.startsWith("https://") },
+                qrPhase = QrLoginPhase.Idle)
         }
         val playlists = withContext(Dispatchers.IO) {
             when (provider) {
@@ -520,10 +526,24 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun startProviderLogin(provider: MusicProvider) {
-        if (provider !in listOf(MusicProvider.Bodian, MusicProvider.Kugou, MusicProvider.QQ)) return
+    internal fun startQrLogin(provider: MusicProvider) {
+        when (provider) {
+            MusicProvider.Netease -> startLogin()
+            MusicProvider.Qishui -> Unit
+            else -> startProviderLogin(provider)
+        }
+    }
+
+    internal fun cancelAccountSignIn(provider: MusicProvider) {
+        if (profileNickname(provider) != null) return
+        if (provider == MusicProvider.Netease) cancelLogin() else cancelProviderLogin(provider)
+    }
+
+    private fun startProviderLogin(provider: MusicProvider) {
         providerJobs[provider]?.cancel()
-        updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, working = true, status = "正在生成二维码") }
+        updateProviderAccount(provider) {
+            it.copy(qr = null, qrImage = null, working = true, status = "正在生成二维码", qrPhase = QrLoginPhase.Loading)
+        }
         providerJobs[provider] = viewModelScope.launch {
             try {
                 val bodian = provider == MusicProvider.Bodian
@@ -532,11 +552,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 if (qq != null) {
                     val image = withContext(Dispatchers.IO) { qq.qrImage() }
                     key = null
-                    updateProviderAccount(provider) { it.copy(qrImage = image, status = "请用 QQ App 扫码") }
+                    updateProviderAccount(provider) {
+                        it.copy(qrImage = image, status = "请用 QQ App 扫码", qrPhase = QrLoginPhase.Waiting)
+                    }
                 } else {
                     key = withContext(Dispatchers.IO) { if (bodian) Bodian.qrKey() else Kugou.qrKey() }
                     updateProviderAccount(provider) {
-                        it.copy(qr = if (bodian) Bodian.qrUrl(key) else Kugou.qrUrl(key), status = "请用${provider.label} App 扫码")
+                        it.copy(qr = if (bodian) Bodian.qrUrl(key) else Kugou.qrUrl(key),
+                            status = "请用${provider.label} App 扫码", qrPhase = QrLoginPhase.Waiting)
                     }
                 }
                 val deadline = android.os.SystemClock.elapsedRealtime() + if (bodian) 300_000 else 180_000
@@ -547,7 +570,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     }
                     when (poll.code) {
                         800 -> break
-                        802 -> updateProviderAccount(provider) { it.copy(status = "请在${provider.label} App 内确认") }
+                        802 -> updateProviderAccount(provider) {
+                            it.copy(status = "请在${provider.label} App 内确认", qrPhase = QrLoginPhase.Confirming)
+                        }
                         803 -> {
                             loadProviderAccount(provider, poll.cookies, save = true)
                             return@launch
@@ -555,22 +580,28 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     }
                     delay(2_000)
                 }
-                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = "二维码已过期，请重新生成") }
+                updateProviderAccount(provider) {
+                    it.copy(qr = null, qrImage = null, status = "二维码已过期，请重新生成", qrPhase = QrLoginPhase.Expired)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = if (it.nickname != null) "已登录，云端歌单加载失败"
-                    else error.localizedMessage ?: "扫码登录失败") }
+                updateProviderAccount(provider) {
+                    if (it.nickname != null) it.copy(status = "已登录，云端歌单加载失败")
+                    else it.copy(qr = null, qrImage = null, status = error.localizedMessage ?: "扫码登录失败", qrPhase = QrLoginPhase.Failed)
+                }
             } finally {
                 if (isActive) updateProviderAccount(provider) { it.copy(working = false) }
             }
         }
     }
 
-    fun cancelProviderLogin(provider: MusicProvider) {
-        if (providerAccounts[provider]?.working != true) return
-        providerJobs[provider]?.cancel()
-        updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, working = false, status = null) }
+    private fun cancelProviderLogin(provider: MusicProvider) {
+        val current = providerAccounts[provider] ?: return
+        if (current.working) providerJobs[provider]?.cancel()
+        updateProviderAccount(provider) {
+            it.copy(qr = null, qrImage = null, working = false, status = null, qrPhase = QrLoginPhase.Idle)
+        }
     }
 
     fun signOutProvider(provider: MusicProvider) {
@@ -666,28 +697,34 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun startLogin() {
+    private fun startLogin() {
         accountJob?.cancel()
         loginUrl = null
         loginWorking = true
+        neteaseQrPhase = QrLoginPhase.Loading
         accountStatus = "正在生成二维码"
         accountJob = viewModelScope.launch {
             try {
                 val key = withContext(Dispatchers.IO) { Netease.qrKey() }
                 loginUrl = Netease.qrUrl(key)
                 accountStatus = "请用网易云音乐 App 扫码"
+                neteaseQrPhase = QrLoginPhase.Waiting
                 val deadline = android.os.SystemClock.elapsedRealtime() + 180_000
                 while (android.os.SystemClock.elapsedRealtime() < deadline) {
                     val poll = withContext(Dispatchers.IO) { Netease.pollLogin(key) }
                     when (poll.code) {
                         800 -> break
-                        802 -> accountStatus = "请在网易云音乐 App 内确认"
+                        802 -> {
+                            accountStatus = "请在网易云音乐 App 内确认"
+                            neteaseQrPhase = QrLoginPhase.Confirming
+                        }
                         803 -> {
                             val profile = withContext(Dispatchers.IO) { Netease.account(poll.cookies) }
                                 ?: error("登录凭证未通过校验")
                             vault.store(poll.cookies, profile)
                             Netease.session = poll.cookies
                             loginUrl = null
+                            neteaseQrPhase = QrLoginPhase.Idle
                             runCatching { showProfile(profile) }.onFailure { error ->
                                 if (error is CancellationException) throw error
                                 accountStatus = "已登录，云端歌单加载失败"
@@ -699,11 +736,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 }
                 loginUrl = null
                 accountStatus = "二维码已过期，请重新生成"
+                neteaseQrPhase = QrLoginPhase.Expired
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 loginUrl = null
                 accountStatus = "扫码登录失败，请重试"
+                neteaseQrPhase = QrLoginPhase.Failed
             } finally {
                 if (isActive) loginWorking = false
             }
@@ -737,12 +776,12 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun cancelLogin() {
-        if (!loginWorking) return
-        accountJob?.cancel()
+    private fun cancelLogin() {
+        if (loginWorking) accountJob?.cancel()
         loginUrl = null
         loginWorking = false
         accountStatus = null
+        neteaseQrPhase = QrLoginPhase.Idle
     }
 
     fun refreshCloudPlaylists() {
