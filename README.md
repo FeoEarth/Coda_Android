@@ -1,41 +1,56 @@
 # Coda for Android
 
-Coda 的原生 Android 移植，基于 [Wow-CaiCai/Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd)。应用使用 Kotlin、Jetpack Compose 和 Media3，最低支持 Android 8.0。
+[Coda](https://github.com/Wow-CaiCai/Coda) 的非官方 Android 移植。
 
-## 当前实现
+使用 Kotlin、Jetpack Compose 和 Media3 开发，尽可能保留原版 Coda 的界面和使用体验。
 
-- 首次使用时先确认免责声明，再选择音乐平台账号登录或稍后继续。声明版本及引导进度保存在本机，可在设置的「关于」中重新查看声明。
-- 手机界面沿用上游的「推荐」「探索」「我的」三个入口。迷你播放器和导航栏悬浮在页面上。Android 12 起使用 Haze 模糊下方内容，较早版本使用半透明材质。点按迷你播放器可展开封面、歌词、音量与待播队列。
-- 网易云音乐支持歌曲、歌手、专辑、歌单搜索，排行榜与推荐，扫码、个人歌单和喜欢列表操作。
-- QQ 音乐和酷狗音乐支持歌曲搜索、排行榜、逐行歌词、平台取流和扫码登录流程。两者的公开歌曲榜单都可免登录浏览，每榜最多展示前 100 首。波点音乐另有专辑、歌手、歌单搜索、排行榜和逐字歌词。
-- 汽水音乐支持公开榜单、歌词、Coda 登录数据导入与个人歌单，播放取决于第一方接口返回的完整音频权限。
-- Media3 后台播放、系统媒体通知、进度控制、待播队列、循环、随机、最近播放、定时停止和播放页常亮。四个平台可设置播放音质偏好。
-- 播放页提供评论、歌词来源切换与时间校准。酷狗支持 KRC 逐字歌词，LRCLIB 可作为歌词备选。
-- 支持本地音频、收藏及网易云和酷狗下载。下载任务可批量提交、查看进度、取消和重试，只在非计量网络运行。服务器支持 HTTP Range 时可接续中断的传输，保存前校验大小和 MD5。
-- 可导入 LX 自定义音源，在官方地址不可用时依次尝试已启用脚本和其他平台。跨平台匹配检查歌名、歌手和时长。
-- 同一网易云账号可以通过共享文件夹手动共享和接续播放队列，并交换音质和歌词翻译两项设置。
-- Android Auto 通过 Media3 媒体库公开本地文件和收藏。车机尚待验证。
+[下载 APK](https://github.com/FeoEarth/Coda_Android/releases/latest) · [更新记录](https://github.com/FeoEarth/Coda_Android/releases) · [反馈问题](https://github.com/FeoEarth/Coda_Android/issues)
 
-[功能对照表](PORTING.md)记录与上游的差距及验证范围。移植沿用上游协议、数据模型、应用图标和 LX JavaScript 宿主。许可证与依赖来源见下方「开源许可与致谢」。
+## 下载
 
-## 构建
+目前仍处于 Beta 阶段，支持 Android 8.0（API 26）及以上版本。
 
-需要 JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0。
+前往 [Releases](https://github.com/FeoEarth/Coda_Android/releases) 下载 APK 即可。部分功能仍在移植中，不同音乐平台的支持程度也有所不同。
 
-```sh
-./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+## 功能
+
+- 支持网易云音乐、QQ 音乐、酷狗音乐、波点音乐及部分汽水音乐功能
+- 多平台搜索、排行榜、歌单及账号登录（视平台而定）
+- 逐行与逐字歌词、歌词翻译、来源切换及时间轴调整
+- 悬浮迷你播放器、底部导航栏及深色模式
+- 后台播放、系统媒体控制、播放队列及音质设置
+- 本地音乐、收藏、最近播放及离线下载（网易云、酷狗）
+- LX 自定义音源与跨平台歌曲匹配
+- 网易云播放队列手动同步
+
+Android Auto 已有初步支持，尚未完成车机实测。完整的平台支持情况与移植进度见 [PORTING.md](PORTING.md)。
+
+## 从源码构建
+
+需要 JDK 17、Android SDK 35 和 Build Tools 35.0.0。
+
+```bash
+./gradlew :app:assembleDebug
 ```
 
-调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。GitHub Actions 执行同一组检查并上传调试 APK。
+APK 输出至 `app/build/outputs/apk/debug/`。
 
-## 开源许可与致谢
+运行检查和单元测试：
 
-本项目是 [Wow-CaiCai/Coda](https://github.com/Wow-CaiCai/Coda) 的非官方 Android 移植，由 [FeoEarth](https://github.com/FeoEarth) 维护，并非原项目的官方 Android 发行版。原项目及其贡献者保留其各自的版权。
+```bash
+./gradlew :app:lintDebug :app:testDebugUnitTest
+```
 
-Android 移植及相关修改始于 2026 年，包含平台适配、Kotlin 实现、Jetpack Compose 界面和 Media3 播放集成；具体修改及日期见 Git 提交历史。
+## 致谢
 
-本项目整体按照 [GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）](LICENSE) 发布。来自上游及第三方的代码、资源和依赖保留其各自适用的许可证与版权声明，包括按 GPL-3.0-only 许可的 MeloX 歌词同步算法改编部分；请参阅文件头的 SPDX 标识和 [ThirdPartyNotices](ThirdPartyNotices)。原项目的许可与致谢见其 [LICENSE](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/LICENSE) 和 [README](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/README.md)。
+感谢 [Wow-CaiCai](https://github.com/Wow-CaiCai) 及 [Coda](https://github.com/Wow-CaiCai/Coda) 的所有贡献者。Android 版最初基于 [Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd) 移植，由 [FeoEarth](https://github.com/FeoEarth) 自 2026 年起开发和维护，与原项目的官方发行版无关。
 
-分发 APK 时，应按照 AGPL 第 6 条提供与该构建对应的完整源代码及必要的构建文件，并在发行页面明确说明源码获取方式。接收者享有适用许可证授予的使用、研究、修改和再分发权利。软件按现状提供，不附带保证，详见许可证。
+## License
 
-上述开源许可适用于软件及其相应的受许可组件，不代表获得音乐平台、歌曲、歌词、封面或其他第三方内容的版权或商标授权。
+[AGPL-3.0-or-later](LICENSE)
+
+上游代码、图标及第三方组件保留各自的版权与许可证声明。MeloX 歌词同步算法的改编部分采用 GPL-3.0-only，详见源码 SPDX 标识及 [ThirdPartyNotices](ThirdPartyNotices)。上游许可与致谢见原项目的 [LICENSE](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/LICENSE) 和 [README](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/README.md)。
+
+发行版本的源码可通过 [Releases](https://github.com/FeoEarth/Coda_Android/releases) 中的对应标签获取。分发修改版本或 APK 时，请遵守适用许可证的源码提供要求。软件按现状提供，不附带保证。
+
+软件的开源许可不包含音乐、歌词、封面及音乐平台的内容版权或商标授权。
