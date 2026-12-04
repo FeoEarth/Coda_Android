@@ -16,7 +16,7 @@ Coda 的原生 Android 移植，基于 [Wow-CaiCai/Coda v0.1.4](https://github.c
 - 同一网易云账号可以通过共享文件夹手动共享和接续播放队列，并交换音质和歌词翻译两项设置。
 - Android Auto 通过 Media3 媒体库公开本地文件和收藏。车机尚待验证。
 
-[功能对照表](PORTING.md)记录与上游的差距及验证范围。移植沿用上游协议、数据模型、应用图标和 LX JavaScript 宿主。许可证与依赖来源见 [LICENSE](LICENSE) 和 [ThirdPartyNotices](ThirdPartyNotices)。
+[功能对照表](PORTING.md)记录与上游的差距及验证范围。移植沿用上游协议、数据模型、应用图标和 LX JavaScript 宿主。许可证与依赖来源见下方「开源许可与致谢」。
 
 ## 构建
 
@@ -27,3 +27,15 @@ Coda 的原生 Android 移植，基于 [Wow-CaiCai/Coda v0.1.4](https://github.c
 ```
 
 调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。GitHub Actions 执行同一组检查并上传调试 APK。
+
+## 开源许可与致谢
+
+本项目是 [Wow-CaiCai/Coda](https://github.com/Wow-CaiCai/Coda) 的非官方 Android 移植，由 [FeoEarth](https://github.com/FeoEarth) 维护，并非原项目的官方 Android 发行版。原项目及其贡献者保留其各自的版权。
+
+Android 移植及相关修改始于 2026 年，包含平台适配、Kotlin 实现、Jetpack Compose 界面和 Media3 播放集成；具体修改及日期见 Git 提交历史。
+
+本项目整体按照 [GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）](LICENSE) 发布。来自上游及第三方的代码、资源和依赖保留其各自适用的许可证与版权声明，包括按 GPL-3.0-only 许可的 MeloX 歌词同步算法改编部分；请参阅文件头的 SPDX 标识和 [ThirdPartyNotices](ThirdPartyNotices)。原项目的许可与致谢见其 [LICENSE](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/LICENSE) 和 [README](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/README.md)。
+
+分发 APK 时，应按照 AGPL 第 6 条提供与该构建对应的完整源代码及必要的构建文件，并在发行页面明确说明源码获取方式。接收者享有适用许可证授予的使用、研究、修改和再分发权利。软件按现状提供，不附带保证，详见许可证。
+
+上述开源许可适用于软件及其相应的受许可组件，不代表获得音乐平台、歌曲、歌词、封面或其他第三方内容的版权或商标授权。
