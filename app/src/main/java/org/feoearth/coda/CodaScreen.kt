@@ -329,7 +329,9 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             },
         ) { padding ->
             val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
-            val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled) Modifier.hazeSource(dockHaze) else Modifier
+            val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled && !expanded && !playerMotion.visible) {
+                Modifier.hazeSource(dockHaze)
+            } else Modifier
             // The dock's measured height includes the system inset. Reserve it once in the content area.
             val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
                 .coerceAtLeast(0.dp)

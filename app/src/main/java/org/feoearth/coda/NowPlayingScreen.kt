@@ -99,6 +99,7 @@ private val PlaylistTrackSaver = Saver<Track?, String>(
 @Composable
 internal fun PlayerScreen(
     model: CodaModel, expanded: Boolean, transitioning: Boolean, close: () -> Unit, onNeteaseLogin: () -> Unit, openCollection: (CatalogEntry) -> Unit,
+    modifier: Modifier, foregroundOpacity: () -> Float,
 ) {
     val track = model.current
     var panel by rememberSaveable { mutableStateOf<NowPlayingPage?>(null) }
@@ -118,7 +119,7 @@ internal fun PlayerScreen(
     }
     MaterialTheme(colorScheme = CodaNight.copy(primary = Color.White, onPrimary = Color.Black,
         onSurfaceVariant = Color(0xFFBFBFC5))) {
-        Surface(color = Color.Black, contentColor = Color.White) {
+        Surface(modifier = modifier.fillMaxSize(), color = Color.Black, contentColor = Color.White) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val layoutInsets = if (panel == NowPlayingPage.Comments && playlistTrack == null) {
                     WindowInsets.systemBars.union(WindowInsets.displayCutout)
@@ -161,7 +162,7 @@ internal fun PlayerScreen(
                 val usesLyricsOverlay = layout != NowPlayingLayout.TabletLandscape && page == NowPlayingPage.Lyrics
                 val hasLyrics = model.lyricsFor(track).isNotEmpty()
                 val lyricsResolved = model.lyricsResolvedFor(track)
-                val canCollapse = expanded && usesLyricsOverlay && hasLyrics && !touchExploration
+                val canCollapse = expanded && !transitioning && usesLyricsOverlay && hasLyrics && !touchExploration
                 val playing = model.playing
                 val controlsCollapsed = collapsed && usesLyricsOverlay && !touchExploration && (hasLyrics || !lyricsResolved)
                 val reveal = {
@@ -198,26 +199,28 @@ internal fun PlayerScreen(
                         else if (playing && !touchingControls && !menuOpen) collapsed = true
                     } else null,
                 )
-                FluidArtwork(track?.artwork, expanded || transitioning, playing)
+                FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = playing)
                 val blankTaps = Modifier.pointerInput(canCollapse, controlsCollapsed) {
                     if (canCollapse || controlsCollapsed) detectTapGestures { toggleControls() }
                 }
                 CompositionLocalProvider(LocalLyricsPresentation provides lyricsPresentation) {
-                    if (landscape) {
-                        PhoneLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                            expanded, close, controlsCollapsed, qualityMenu, { qualityMenu = it }, controlTouch,
-                            Modifier.fillMaxSize().then(blankTaps).windowInsetsPadding(layoutInsets), openCollection)
-                    } else if (layout == NowPlayingLayout.TabletLandscape) {
-                        Column(Modifier.fillMaxSize().windowInsetsPadding(layoutInsets).padding(bottom = 8.dp)) {
-                            PlayerHandle(expanded, close, 44.dp)
-                            Spacer(Modifier.height(11.dp))
-                            TabletLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                                qualityMenu, { qualityMenu = it }, Modifier.weight(1f), openCollection)
+                    Box(Modifier.matchParentSize().graphicsLayer { alpha = foregroundOpacity() }) {
+                        if (landscape) {
+                            PhoneLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                expanded, close, controlsCollapsed, qualityMenu, { qualityMenu = it }, controlTouch,
+                                Modifier.fillMaxSize().then(blankTaps).windowInsetsPadding(layoutInsets), openCollection)
+                        } else if (layout == NowPlayingLayout.TabletLandscape) {
+                            Column(Modifier.fillMaxSize().windowInsetsPadding(layoutInsets).padding(bottom = 8.dp)) {
+                                PlayerHandle(expanded, close, 44.dp)
+                                Spacer(Modifier.height(11.dp))
+                                TabletLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                    qualityMenu, { qualityMenu = it }, Modifier.weight(1f), openCollection)
+                            }
+                        } else {
+                            PortraitPlayerWithControls(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                controlsCollapsed, qualityMenu, { qualityMenu = it }, tabletPortrait, expanded, close,
+                                controlTouch, Modifier.fillMaxSize().then(blankTaps).windowInsetsPadding(layoutInsets), openCollection)
                         }
-                    } else {
-                        PortraitPlayerWithControls(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                            controlsCollapsed, qualityMenu, { qualityMenu = it }, tabletPortrait, expanded, close,
-                            controlTouch, Modifier.fillMaxSize().then(blankTaps).windowInsetsPadding(layoutInsets), openCollection)
                     }
                 }
             }

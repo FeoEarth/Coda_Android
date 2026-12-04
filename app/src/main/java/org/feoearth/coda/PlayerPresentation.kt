@@ -18,6 +18,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -115,11 +116,21 @@ internal fun PlayerPresentation(
     val reduced = rememberPlayerReduceMotion()
     val collapsed = PlayerZoomGeometry.collapsed(source?.bounds, window, with(density) { source?.cornerRadius?.toPx() })
     val epoch = motion.epoch
-    // Opacity has its own clock: a changing dock retargets the spring without restarting the fade.
-    LaunchedEffect(expanded, if (reduced) epoch else 0, reduced) { motion.animateOpacity(expanded, reduced, epoch) }
+    val readyToHandOff by rememberUpdatedState {
+        motion.geometry.canHandOffTo(collapsed.takeIf { source != null }, window)
+    }
+    LaunchedEffect(expanded, if (reduced) epoch else 0, reduced) {
+        motion.animateOpacity(expanded, reduced, epoch) { readyToHandOff() }
+    }
     LaunchedEffect(expanded, collapsed, epoch, reduced) { motion.animateGeometry(expanded, collapsed, reduced, epoch) }
     if (!expanded && !motion.visible) return
 
+    val foregroundOpacity = remember(motion, reduced) { { if (reduced) 1f else motion.geometry.pose.foregroundOpacity } }
+    val freezeRenderer by remember(motion, expanded, reduced) {
+        derivedStateOf {
+            !expanded || if (reduced) motion.opacity < 1f else motion.moving && !motion.geometry.pose.nearFullScreen
+        }
+    }
     val dismiss by rememberUpdatedState(close)
     val direction = LocalLayoutDirection.current
     val safe = WindowInsets.safeDrawing
@@ -150,10 +161,10 @@ internal fun PlayerPresentation(
             onDrag = { motion.drag(it, height, density.density, reduced) },
             onEnd = { distance, velocity ->
                 val dismissing = shouldDismissPlayer(distance, velocity, density.density)
-                motion.release(distance, velocity, height, density.density, dismissing, collapsed)
+                motion.release(distance, velocity, height, density.density, dismissing)
                 if (dismissing) dismiss()
             },
-            onCancel = { motion.release(0f, 0f, height, density.density, false, collapsed) },
+            onCancel = { motion.release(0f, 0f, height, density.density, false) },
             coordinateSpace = window,
         )) {
         Box(Modifier.fillMaxSize().graphicsLayer {
@@ -190,9 +201,10 @@ internal fun PlayerPresentation(
                 }
             }
         }) {
-            // Keep the same lyric viewport and playback clock until the cover
-            // is fully transparent, even when a close is immediately reversed.
-            PlayerScreen(model, expanded, motion.moving || !expanded, dismiss, onNeteaseLogin, openCollection)
+            // Retain the player's display list while the outer layer updates
+            // its mask. The viewport also survives an interrupted dismissal.
+            PlayerScreen(model, expanded, freezeRenderer, dismiss, onNeteaseLogin, openCollection,
+                modifier = Modifier.graphicsLayer(), foregroundOpacity = foregroundOpacity)
         }
         if (!expanded) {
             Box(Modifier.matchParentSize().pointerInput(Unit) {

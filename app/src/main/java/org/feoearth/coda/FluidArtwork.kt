@@ -51,7 +51,7 @@ private data class CoverTexture(val base: ImageBitmap, val feathered: ImageBitma
 private data class CoverMotion(val time: Float = 0f, val bass: Float = 0f, val mids: Float = 0f, val treble: Float = 0f)
 
 @Composable
-internal fun FluidArtwork(url: String?, expanded: Boolean, playing: Boolean) {
+internal fun FluidArtwork(url: String?, animate: Boolean, playing: Boolean) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val texture = produceState<CoverTexture?>(null, context, url, dark) {
@@ -69,7 +69,7 @@ internal fun FluidArtwork(url: String?, expanded: Boolean, playing: Boolean) {
     }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val animated = expanded && ValueAnimator.areAnimatorsEnabled()
+    val animated = animate && ValueAnimator.areAnimatorsEnabled()
     val levels = if (animated && playing) playbackSpectrum.collectAsStateWithLifecycle(silentBands) else null
     val motion = remember { mutableStateOf(CoverMotion()) }
     val bands = remember { FloatArray(PLAYBACK_BANDS) }

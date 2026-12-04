@@ -1,6 +1,7 @@
 package org.feoearth.coda
 
 import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -42,13 +43,26 @@ class PlayerZoomMotionTest {
         assertFalse(shouldDismissPlayer(111f, 0f, 2f))
     }
 
+    @Test
+    fun foregroundLeavesBeforeTheCropCanBlendWithTheDock() {
+        val window = IntSize(400, 900)
+        val dock = PlayerZoomGeometry.collapsed(Rect(12f, 782f, 388f, 834f), window, null)
+        val cropped = dock.copy(pose = dock.pose.copy(maskHeight = .26f))
+        assertEquals(1f, PlayerZoomPose().foregroundOpacity, 0f)
+        assertTrue(PlayerZoomPose(maskHeight = .8f).foregroundOpacity in 0f..<1f)
+        assertEquals(0f, cropped.pose.foregroundOpacity, 0f)
+        assertFalse(cropped.canHandOffTo(dock, window))
+        assertFalse(dock.copy(pose = dock.pose.copy(x = dock.pose.x + .1f)).canHandOffTo(dock, window))
+        assertTrue(dock.canHandOffTo(dock, window))
+    }
+
     @Test(timeout = 5_000)
     fun cancelledDragPreservesVelocityBeforeReversing() = runBlocking {
         val clock = BroadcastFrameClock()
         val motion = PlayerZoomMotion(initiallyExpanded = true)
         val height = 800f
         motion.drag(70f, height, 1f, reduced = false)
-        motion.release(70f, 1000f, height, 1f, dismiss = false, PlayerZoomGeometry())
+        motion.release(70f, 1000f, height, 1f, dismiss = false)
         val animation = launch(clock, start = CoroutineStart.UNDISPATCHED) {
             motion.animateGeometry(true, PlayerZoomGeometry(), false, motion.epoch)
         }
@@ -65,7 +79,7 @@ class PlayerZoomMotionTest {
     }
 
     @Test(timeout = 5_000)
-    fun fadeIsIndependentAndCanReverseWhileTheDockMoves() = runBlocking {
+    fun tallCropStaysOpaqueAndHandoffCanReverseWhileTheDockMoves() = runBlocking {
         val clock = BroadcastFrameClock()
         val motion = PlayerZoomMotion(initiallyExpanded = true)
         val window = IntSize(400, 800)
@@ -75,22 +89,35 @@ class PlayerZoomMotionTest {
             motion.animateGeometry(false, original, false, motion.epoch)
         }
         val fade = launch(clock, start = CoroutineStart.UNDISPATCHED) {
-            motion.animateOpacity(false, false, motion.epoch)
+            motion.animateOpacity(false, false, motion.epoch) { motion.geometry.canHandOffTo(original, window) }
         }
         clock.sendFrame(0)
         yield()
         clock.sendFrame(200_000_000L)
         yield()
+        assertEquals(1f, motion.opacity, 0f)
+        assertEquals(0f, motion.geometry.pose.foregroundOpacity, 0f)
+        assertFalse(motion.geometry.canHandOffTo(original, window))
+
+        clock.sendFrame(400_000_000L)
+        yield()
+        assertTrue(motion.geometry.canHandOffTo(original, window))
+        Snapshot.sendApplyNotifications()
+        yield()
+        clock.sendFrame(416_000_000L)
+        yield()
+        clock.sendFrame(464_000_000L)
+        yield()
         val before = motion.geometry
         val opacity = motion.opacity
-        assertTrue(opacity in .5f..<1f)
+        assertTrue(opacity > 0f && opacity < 1f)
 
         dismiss.cancelAndJoin()
         val retarget = launch(clock, start = CoroutineStart.UNDISPATCHED) {
             motion.animateGeometry(false, resized, false, motion.epoch)
         }
         assertEquals(before, motion.geometry)
-        clock.sendFrame(216_000_000L)
+        clock.sendFrame(480_000_000L)
         yield()
         assertTrue(motion.opacity < opacity)
         retarget.cancelAndJoin()
@@ -98,12 +125,33 @@ class PlayerZoomMotionTest {
         val reverse = launch(clock, start = CoroutineStart.UNDISPATCHED) {
             motion.animateGeometry(true, resized, false, motion.epoch)
         }
-        clock.sendFrame(232_000_000L)
+        val reverseFade = launch(clock, start = CoroutineStart.UNDISPATCHED) {
+            motion.animateOpacity(true, false, motion.epoch) { error("The dock is the starting point") }
+        }
+        clock.sendFrame(496_000_000L)
         yield()
-        clock.sendFrame(1_232_000_000L)
+        clock.sendFrame(1_496_000_000L)
         yield()
         reverse.join()
+        reverseFade.join()
         assertEquals(PlayerZoomGeometry(), motion.geometry)
+        assertEquals(1f, motion.opacity, 0f)
         assertTrue(motion.visible)
+    }
+
+    @Test(timeout = 5_000)
+    fun reducedMotionDismissesWithoutWaitingForTheDockMask() = runBlocking {
+        val clock = BroadcastFrameClock()
+        val motion = PlayerZoomMotion(initiallyExpanded = true)
+        val fade = launch(clock, start = CoroutineStart.UNDISPATCHED) {
+            motion.animateOpacity(false, true, motion.epoch) { error("Reduced motion has no moving mask") }
+        }
+        clock.sendFrame(0)
+        yield()
+        clock.sendFrame(200_000_000L)
+        yield()
+        fade.join()
+        assertFalse(motion.visible)
+        assertEquals(0f, motion.opacity, 0f)
     }
 }

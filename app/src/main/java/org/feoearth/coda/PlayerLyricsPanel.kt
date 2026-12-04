@@ -99,9 +99,10 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
     }
 
     val presentation = LocalLyricsPresentation.current
+    val currentPresentation by rememberUpdatedState(presentation)
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val visible = presentation.visible && lifecycle.isAtLeast(Lifecycle.State.STARTED)
-    val suppressBlur = presentation.transitioning || !lifecycle.isAtLeast(Lifecycle.State.RESUMED) ||
+    val suppressBlur = !lifecycle.isAtLeast(Lifecycle.State.RESUMED) ||
         !LocalWindowInfo.current.isWindowFocused
     val reduced = !ValueAnimator.areAnimatorsEnabled()
     val contrast = if (Build.VERSION.SDK_INT >= 34) {
@@ -116,8 +117,10 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
     LaunchedEffect(model, frame, visible) {
         if (!visible) return@LaunchedEffect
         model.updatePosition()
-        snapshotFlow { model.lyricPlaybackClock to model.lyricOffset }.collectLatest { (clock, offset) ->
-            frame.run(clock, offset, timing)
+        snapshotFlow {
+            if (currentPresentation.transitioning) null else model.lyricPlaybackClock to model.lyricOffset
+        }.collectLatest { playback ->
+            if (playback != null) frame.run(playback.first, playback.second, timing)
         }
     }
 
@@ -125,7 +128,6 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
     var lastUserScroll by remember(frame) { mutableLongStateOf(0L) }
     var feedback by remember(frame) { mutableStateOf<LyricSeekFeedback?>(null) }
     val motion = remember(frame, state) { LyricScrollMotion() }
-    val currentPresentation by rememberUpdatedState(presentation)
     val hideThreshold = with(density) { 200.dp.toPx() }
     val scrollInput = remember(frame, motion, hideThreshold) {
         object : NestedScrollConnection {
@@ -198,10 +200,12 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
                 }
                 var previous: LyricFollowRequest? = null
                 snapshotFlow {
+                    if (currentPresentation.transitioning && positioned) return@snapshotFlow null
                     val cursor = frame.cursor
                     val tap = feedback
                     LyricFollowRequest(tap?.index ?: cursor.focus, tap?.revision ?: cursor.revision, cursor.offset, tap, browsing)
                 }.collectLatest { request ->
+                    if (request == null) return@collectLatest
                     val old = previous
                     previous = request
                     if (request.browsing) return@collectLatest
