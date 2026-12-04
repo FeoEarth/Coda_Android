@@ -41,6 +41,14 @@ APK 输出至 `app/build/outputs/apk/debug/`。
 ./gradlew :app:lintDebug :app:testDebugUnitTest
 ```
 
+## 免责声明
+
+- 本项目是非官方客户端，与各音乐平台及原版 Coda 的官方发行方不存在隶属或授权合作关系。
+- 本项目不提供音乐内容托管服务。歌曲、歌词、封面等内容的权利归各自权利人所有。请通过合法途径获取和使用音乐，遵守适用法律及平台服务条款。
+- 请勿利用本项目侵犯他人版权、绕过付费或会员权益限制，或未经授权传播音乐内容。导入第三方音源时，请自行确认其来源、安全性及使用权限。
+- 第三方平台接口可能随时变更，部分功能可能因此失效。软件按现状提供，不保证服务的可用性、稳定性或数据完整性。在适用法律允许的范围内，责任限制以本项目许可证为准。
+- 如有版权或其他权利相关问题，请通过 [Issues](https://github.com/FeoEarth/Coda_Android/issues) 联系维护者。
+
 ## 致谢
 
 感谢 [Wow-CaiCai](https://github.com/Wow-CaiCai) 及 [Coda](https://github.com/Wow-CaiCai/Coda) 的所有贡献者。Android 版最初基于 [Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd) 移植，由 [FeoEarth](https://github.com/FeoEarth) 自 2026 年起开发和维护，与原项目的官方发行版无关。
