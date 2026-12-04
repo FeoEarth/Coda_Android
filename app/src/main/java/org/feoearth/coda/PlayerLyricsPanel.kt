@@ -1,23 +1,47 @@
 package org.feoearth.coda
 
 import android.animation.ValueAnimator
-import androidx.compose.foundation.clickable
+import android.app.UiModeManager
+import android.os.Build
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyLayoutScrollScope
+import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -29,26 +53,35 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+internal class LyricsPresentation(
+    val visible: Boolean,
+    val transitioning: Boolean,
+    val controlsVisible: Boolean,
+    val onScrollControls: ((Boolean) -> Unit)?,
+)
+
+internal val LocalLyricsPresentation = compositionLocalOf { LyricsPresentation(false, false, true, null) }
+
 @Composable
-internal fun LyricsPanel(
-    model: CodaModel, track: Track?, state: LazyListState, tablet: Boolean, controls: LyricControlsInsets,
-) {
-    val lines = model.lyrics
+internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, controls: LyricControlsInsets) {
+    val lines = model.lyricsFor(track)
     if (lines.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(bottom = controls.visible)) {
             CenterMessage {
@@ -64,60 +97,183 @@ internal fun LyricsPanel(
         }
         return
     }
+
+    val presentation = LocalLyricsPresentation.current
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = presentation.visible && lifecycle.isAtLeast(Lifecycle.State.STARTED)
+    val suppressBlur = presentation.transitioning || !lifecycle.isAtLeast(Lifecycle.State.RESUMED) ||
+        !LocalWindowInfo.current.isWindowFocused
+    val reduced = !ValueAnimator.areAnimatorsEnabled()
+    val contrast = if (Build.VERSION.SDK_INT >= 34) {
+        (LocalContext.current.getSystemService(UiModeManager::class.java)?.contrast ?: 0f) > 0
+    } else false
+    val density = LocalDensity.current
+    val timeline = remember(lines) { LyricPlaybackTimeline(lines) }
+    val timing = remember(lines) { lines.map { line -> lazy(LazyThreadSafetyMode.NONE) { LyricInkTiming(line) } } }
+    val frame = remember(track?.id, timeline) {
+        Snapshot.withoutReadObservation { LyricFrame(timeline, model.lyricPlaybackClock, model.lyricOffset) }
+    }
+    LaunchedEffect(model, frame, visible) {
+        if (!visible) return@LaunchedEffect
+        model.updatePosition()
+        snapshotFlow { model.lyricPlaybackClock to model.lyricOffset }.collectLatest { (clock, offset) ->
+            frame.run(clock, offset, timing)
+        }
+    }
+
+    var browsing by remember(frame) { mutableStateOf(false) }
+    var lastUserScroll by remember(frame) { mutableLongStateOf(0L) }
+    var feedback by remember(frame) { mutableStateOf<LyricSeekFeedback?>(null) }
+    val motion = remember(frame, state) { LyricScrollMotion() }
+    val currentPresentation by rememberUpdatedState(presentation)
+    val hideThreshold = with(density) { 200.dp.toPx() }
+    val scrollInput = remember(frame, motion, hideThreshold) {
+        object : NestedScrollConnection {
+            private val tracker = LyricScrollVisibility()
+            private var flinging = false
+            private var interfaceVisible = currentPresentation.controlsVisible
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    if (!browsing) tracker.begin(currentPresentation.controlsVisible)
+                    browsing = true
+                    feedback = null
+                    motion.cascade = null
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput || flinging && browsing) {
+                    if (consumed.y != 0f) lastUserScroll = System.nanoTime()
+                    val interfaceState = currentPresentation
+                    if (interfaceVisible != interfaceState.controlsVisible) {
+                        interfaceVisible = interfaceState.controlsVisible
+                        tracker.begin(interfaceVisible)
+                    }
+                    tracker.update(-consumed.y, hideThreshold)?.let { interfaceState.onScrollControls?.invoke(it) }
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                flinging = browsing
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                flinging = false
+                return Velocity.Zero
+            }
+        }
+    }
+    LaunchedEffect(state, browsing, visible) {
+        if (!browsing || !visible) return@LaunchedEffect
+        snapshotFlow { state.isScrollInProgress to lastUserScroll }.collectLatest { (moving, _) ->
+            if (!moving) {
+                delay(3_000)
+                browsing = false
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        val active by remember(model, lines) {
-            derivedStateOf { Lyrics.activeIndex(lines, model.position + model.lyricOffset) }
-        }
-        var browsing by remember(track?.id) { mutableStateOf(false) }
-        var seekTarget by remember(track?.id, lines) { mutableStateOf<Int?>(null) }
-        LaunchedEffect(seekTarget) {
-            val target = seekTarget ?: return@LaunchedEffect
-            // Keep following the tapped row while Media3 reports the new position.
-            withTimeoutOrNull(600) { snapshotFlow { active }.first { it == target } }
-            seekTarget = null
-        }
-        val scrollInput = remember(track?.id) {
-            object : NestedScrollConnection {
-                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                    if (source == NestedScrollSource.UserInput && available.y != 0f) browsing = true
-                    return Offset.Zero
-                }
-            }
-        }
-        LaunchedEffect(state, browsing) {
-            if (!browsing) return@LaunchedEffect
-            snapshotFlow { state.isScrollInProgress }.collectLatest { scrolling ->
-                if (!scrolling) {
-                    delay(3_000)
-                    browsing = false
-                }
-            }
-        }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val padding = lyricViewportPadding(maxHeight, controls)
-            val focus = padding.calculateTopPadding()
-            val target = (seekTarget ?: active).coerceIn(lines.indices)
-            var positioned by remember(track?.id, lines, maxWidth, focus) { mutableStateOf(false) }
-            LaunchedEffect(target, lines, browsing, maxWidth, focus) {
-                if (browsing) return@LaunchedEffect
-                if (!positioned || !ValueAnimator.areAnimatorsEnabled()) {
-                    state.scrollToItem(target)
+            val viewport = constraints.maxHeight
+            val width = constraints.maxWidth
+            val focus = lyricViewportPadding(maxHeight, controls).calculateTopPadding()
+            val showTranslation = model.showTranslation
+            val showRomanization = model.showRomanization
+            var positioned by remember(frame, state, viewport, width, focus, visible) { mutableStateOf(false) }
+            LaunchedEffect(frame, motion, visible, viewport, width, focus, showTranslation, showRomanization, reduced) {
+                if (!visible) {
+                    feedback = null
+                    browsing = false
+                    motion.cascade = null
+                    return@LaunchedEffect
+                }
+                var previous: LyricFollowRequest? = null
+                snapshotFlow {
+                    val cursor = frame.cursor
+                    val tap = feedback
+                    LyricFollowRequest(tap?.index ?: cursor.focus, tap?.revision ?: cursor.revision, cursor.offset, tap, browsing)
+                }.collectLatest { request ->
+                    val old = previous
+                    previous = request
+                    if (request.browsing) return@collectLatest
+                    val jumped = request.tap == null && (old == null || old.revision != request.revision || old.offset != request.offset)
+                    val animate = positioned && !reduced && !jumped && request.index >= 0
+                    if (request.tap == null && old?.tap != null && old.index == request.index && !old.browsing &&
+                        !state.isScrollInProgress && state.focusDistance(request.index)?.let { abs(it) <= 2f } == true) {
+                        return@collectLatest
+                    }
+                    val clock = model.lyricPlaybackClock
+                    val time = clock.position(System.nanoTime()) + model.lyricOffset / 1000.0
+                    val remaining = if (request.tap == null && request.index >= 0) {
+                        timeline.timeUntilFollowingLine(request.index, time, clock.rate)
+                    } else null
+                    val gap = if (request.tap == null && old?.browsing == false) timeline.timedWordGap(old.index, request.index) else null
+                    state.followLyric(request.index.coerceAtLeast(0), viewport, motion, animate, remaining, gap)
                     positioned = true
-                } else if (state.firstVisibleItemIndex != target || state.firstVisibleItemScrollOffset != 0) {
-                    state.animateScrollToItem(target)
                 }
             }
-            val fontSize = if (tablet) (36f + (maxWidth.value - 600f) * .035f).roundToInt().coerceIn(36, 48) else 28
-            val rowSpacing = if (tablet) (25f * fontSize / 36f).dp else 0.dp
-            val edges = if (tablet) Modifier.lyricEdgeFade() else Modifier
-            LazyColumn(Modifier.fillMaxSize().padding(bottom = controls.visible.coerceIn(0.dp, maxHeight))
-                .then(edges).nestedScroll(scrollInput),
-                state = state, contentPadding = padding, verticalArrangement = Arrangement.spacedBy(rowSpacing),
+            LaunchedEffect(frame, feedback) {
+                val tap = feedback ?: return@LaunchedEffect
+                delay(if (reduced) 150 else 380)
+                withTimeoutOrNull(2_000) {
+                    snapshotFlow {
+                        frame.cursor.focus == tap.index && state.focusDistance(tap.index)?.let { abs(it) <= 2f } == true
+                    }.first { it }
+                }
+                feedback = null
+            }
+            LaunchedEffect(frame, feedback) {
+                val tap = feedback ?: return@LaunchedEffect
+                snapshotFlow { frame.cursor }.first { cursor ->
+                    cursor.revision >= tap.revision && cursor.focus != tap.index
+                }
+                feedback = null
+            }
+
+            val fontSize = (36f + (maxWidth.value - 600f) * .035f).roundToInt().coerceIn(36, 48)
+            val maskBottom = if (maxHeight > 0.dp) ((maxHeight - controls.visible) / maxHeight).coerceIn(.12f, 1f) else 1f
+            val maskProgress = animateFloatAsState(maskBottom,
+                if (reduced) snap() else tween(340, easing = LyricEaseInOut), label = "Lyric viewport fade")
+            val measurer = rememberTextMeasurer(cacheSize = 0)
+            val cursor = frame.cursor
+            val tapped = feedback?.index
+            val distanceOrigin = (tapped ?: cursor.focus).coerceAtLeast(0)
+            LazyColumn(
+                Modifier.fillMaxSize().testTag("syncedLyricsScroll")
+                    .graphicsLayer { alpha = if (positioned || !visible) 1f else 0f }
+                    .lyricEdgeFade(maskProgress).nestedScroll(scrollInput),
+                state = state,
+                userScrollEnabled = visible,
+                contentPadding = PaddingValues(top = focus, bottom = maxHeight - focus),
+                verticalArrangement = Arrangement.spacedBy((25f * fontSize / 36f).dp),
             ) {
-                itemsIndexed(lines, key = { index, line -> "$index/${line.time}" }) { index, line ->
-                    LyricRow(model, line, index == active, browsing, tablet, fontSize) {
-                        seekTarget = index
+                itemsIndexed(lines, key = { index, line -> "$index/" + line.time }) { index, line ->
+                    PlayerLyricRow(
+                        line = line,
+                        timings = timing[index].value.glyphs,
+                        index = index,
+                        distance = (index - distanceOrigin).coerceIn(-6, 6),
+                        active = index in cursor.active,
+                        browsing = browsing,
+                        seekTarget = tapped == index,
+                        fontSize = fontSize,
+                        width = width,
+                        measurer = measurer,
+                        showTranslation = showTranslation,
+                        showRomanization = showRomanization,
+                        reduceMotion = reduced,
+                        highContrast = contrast,
+                        suppressBlur = suppressBlur,
+                        readTime = { frame.inkTime },
+                        scrollOffset = { motion.cascade?.offset(index) ?: 0f },
+                    ) {
+                        feedback = LyricSeekFeedback(index, model.lyricPlaybackClock.revision + 1)
                         browsing = false
                         model.seek((line.time - model.lyricOffset).coerceAtLeast(0L))
                     }
@@ -127,49 +283,158 @@ internal fun LyricsPanel(
     }
 }
 
-@Composable
-private fun LyricRow(
-    model: CodaModel, line: LyricLine, active: Boolean, browsing: Boolean, tablet: Boolean, fontSize: Int, seek: () -> Unit,
+private val LyricEaseInOut = CubicBezierEasing(.42f, 0f, .58f, 1f)
+
+private class LyricSeekFeedback(val index: Int, val revision: Int)
+
+private data class LyricFollowRequest(
+    val index: Int, val revision: Int, val offset: Long, val tap: LyricSeekFeedback?, val browsing: Boolean,
+)
+
+private data class LyricFocus(val focus: Int, val active: Set<Int>, val revision: Int, val offset: Long)
+
+private class LyricInkTiming(line: LyricLine) {
+    val glyphs = KaraokeTiming.glyphs(line)
+    val first = glyphs.minOfOrNull { it.beginsAt } ?: Double.POSITIVE_INFINITY
+    val last = glyphs.maxOfOrNull { it.settledAt } ?: Double.NEGATIVE_INFINITY
+}
+
+private class LyricFrame(
+    private val timeline: LyricPlaybackTimeline, clock: LyricPlaybackClock, offset: Long,
 ) {
-    val inactive = Color.White.copy(alpha = if (tablet && browsing) .72f else .38f)
-    val textColor = if (active) Color.White else inactive
-    val annotation = if (tablet && active) Color.White.copy(alpha = .76f) else textColor
-    val lineHeight = if (tablet) (fontSize * 1.22f).sp else 35.sp
-    Column(Modifier.fillMaxWidth().semantics { selected = active }
-        .clickable(role = Role.Button, onClickLabel = "跳转到这句歌词", onClick = seek)
-        .padding(vertical = if (tablet) 0.dp else 9.dp)) {
-        val romanization = line.romanization?.takeIf { model.showRomanization }
-        if (tablet && romanization != null) {
-            Text(romanization, Modifier.padding(bottom = 5.dp), fontSize = 16.sp,
-                fontWeight = FontWeight.Bold, color = annotation)
-        }
-        if (active && line.syllables.isNotEmpty()) {
-            val timing = model.position + model.lyricOffset
-            val text = buildAnnotatedString {
-                line.syllables.forEach { unit ->
-                    withStyle(SpanStyle(color = if (unit.time <= timing) Color.White else inactive)) { append(unit.text) }
-                }
+    private val initialTime = clock.position(System.nanoTime()) + offset / 1000.0
+    var inkTime by mutableDoubleStateOf(initialTime)
+        private set
+    var cursor by mutableStateOf(timeline.position(initialTime).let { LyricFocus(it.focus, it.active, clock.revision, offset) })
+        private set
+
+    suspend fun run(clock: LyricPlaybackClock, offset: Long, timing: List<Lazy<LyricInkTiming>>) {
+        var now = System.nanoTime()
+        while (true) {
+            val time = clock.position(now) + offset / 1000.0
+            val position = timeline.position(time)
+            cursor = LyricFocus(position.focus, position.active, clock.revision, offset)
+            var firstInk = Double.POSITIVE_INFINITY
+            var lastInk = Double.NEGATIVE_INFINITY
+            var animate = false
+            var next = position.nextTransition?.minus(timeline.advance) ?: Double.POSITIVE_INFINITY
+            for (index in position.active) {
+                val ink = timing[index].value
+                firstInk = minOf(firstInk, ink.first)
+                lastInk = maxOf(lastInk, ink.last)
+                if (time >= ink.first && time < ink.last) animate = true
+                if (time < ink.first) next = minOf(next, ink.first)
             }
-            Text(text, fontSize = fontSize.sp, lineHeight = lineHeight, fontWeight = FontWeight.Bold)
-        } else {
-            Text(line.text, fontSize = fontSize.sp, lineHeight = lineHeight, fontWeight = FontWeight.Bold, color = textColor)
-        }
-        if (!tablet && romanization != null) {
-            Text(romanization, style = MaterialTheme.typography.bodySmall, color = annotation)
-        }
-        if (model.showTranslation) line.translation?.let {
-            if (tablet) Text(it, Modifier.padding(top = 6.dp), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = annotation)
-            else Text(it, style = MaterialTheme.typography.bodySmall, color = annotation)
+            // Keep an identical draw value outside the visible effects window.
+            if (firstInk <= lastInk) inkTime = time.coerceIn(Math.nextDown(firstInk), lastInk)
+            if (clock.rate <= 0) return
+            now = if (animate) {
+                withFrameNanos { System.nanoTime() }
+            } else {
+                if (!next.isFinite()) return
+                delay(ceil((next - time) * 1000 / clock.rate).toLong().coerceAtLeast(1))
+                System.nanoTime()
+            }
         }
     }
 }
 
-private fun Modifier.lyricEdgeFade(): Modifier = graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-    .drawWithCache {
-        val fade = Brush.verticalGradient(0f to Color.Transparent, .10f to Color.Black, .90f to Color.Black,
-            1f to Color.Transparent)
-        onDrawWithContent {
-            drawContent()
-            drawRect(fade, blendMode = BlendMode.DstIn)
+private class LyricScrollMotion {
+    var cascade by mutableStateOf<LyricCascadeFrame?>(null)
+}
+
+private data class LyricCascadeFrame(val plan: LyricCascade, val progress: Float) {
+    fun offset(index: Int): Float = plan.offset(index, progress)
+}
+
+private fun LazyListState.focusDistance(index: Int): Float? =
+    layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.let { it.offset + it.focusOffset().toFloat() }
+
+private fun LazyListItemInfo.focusOffset(): Int = (size * LyricFocusAnchor).roundToInt()
+
+@OptIn(ExperimentalFoundationApi::class)
+private suspend fun LazyListState.followLyric(
+    target: Int, viewport: Int, motion: LyricScrollMotion, animated: Boolean, remaining: Double?, wordGap: Double?,
+) = scroll {
+    val lazyScope = LazyLayoutScrollScope(this@followLyric, this)
+    if (target !in 0 until lazyScope.itemCount) {
+        motion.cascade = null
+        return@scroll
+    }
+    val layout = layoutInfo
+    val distance = focusDistance(target)
+    val prior = motion.cascade
+    val plan = if (animated && (remaining == null || remaining >= .12) && distance != null &&
+        abs(distance) in 1f..<viewport * .75f) {
+        val mounted = layout.visibleItemsInfo
+        val visible = mounted.filter { row ->
+            val start = row.offset + layout.beforeContentPadding
+            val currentTop = start + (prior?.offset(row.index) ?: 0f)
+            val targetTop = start - distance
+            (currentTop < viewport && currentTop + row.size > 0) || (targetTop < viewport && targetTop + row.size > 0)
+        }
+        val rows = if (visible.isEmpty()) emptyList() else mounted.map { it.index }
+            .filter { it in visible.first().index..visible.last().index }
+        val ordered = if (distance < 0) rows.sortedDescending() else rows.sorted()
+        LyricCascade(distance, ordered, wordGap?.let { LyricFollowSpring.timedWord(it) } ?: LyricFollowSpring.LineChange,
+            remaining) { prior?.offset(it) ?: 0f }
+    } else null
+
+    if (plan != null) {
+        motion.cascade = LyricCascadeFrame(plan, 0f)
+        animateCascade(plan, motion)
+    } else if (animated && (distance == null || abs(distance) >= 1)) {
+        val far = target - lazyScope.firstVisibleItemIndex
+        if (abs(far) > 16) lazyScope.snapToItem(if (far > 0) target - 6 else target + 6)
+        val duration = (remaining ?: .35).coerceIn(.10, .35)
+        var lastProgress = 0f
+        animateLyricScroll(duration) { fraction ->
+            val progress = LyricEaseInOut.transform(fraction.toFloat())
+            val now = focusDistance(target) ?: lazyScope.calculateDistanceTo(target).toFloat()
+            val step = if (lastProgress < 1f) (progress - lastProgress) / (1f - lastProgress) else 1f
+            scrollBy(now * step)
+            motion.cascade = prior?.let { LyricCascadeFrame(it.plan, it.progress + (1 - it.progress) * progress) }
+            lastProgress = progress
         }
     }
+    // Resolve the alignment from the mounted height, including annotations and wrapped lyrics.
+    if (layoutInfo.visibleItemsInfo.none { it.index == target }) lazyScope.snapToItem(target)
+    val offset = layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }?.focusOffset() ?: 0
+    lazyScope.snapToItem(target, offset)
+    motion.cascade = null
+}
+
+private suspend fun ScrollScope.animateCascade(plan: LyricCascade, motion: LyricScrollMotion) {
+    var moved = 0f
+    animateLyricScroll(plan.duration) { fraction ->
+        val desired = plan.distance * plan.spring.progress(fraction)
+        moved += scrollBy(desired - moved)
+        motion.cascade = LyricCascadeFrame(plan, moved / plan.distance)
+    }
+}
+
+private suspend inline fun animateLyricScroll(duration: Double, crossinline draw: (Double) -> Unit) {
+    val start = withFrameNanos { it }
+    var fraction = 0.0
+    while (fraction < 1) {
+        fraction = withFrameNanos { ((it - start) / (duration * 1e9)).coerceIn(0.0, 1.0) }
+        draw(fraction)
+    }
+}
+
+private fun Modifier.lyricEdgeFade(bottom: State<Float>): Modifier = graphicsLayer {
+    compositingStrategy = CompositingStrategy.Offscreen
+}.drawWithCache {
+    val end = bottom.value
+    val fade = Brush.verticalGradient(
+        0f to Color.Transparent,
+        minOf(.10f, end * .2f) to Color.Black,
+        maxOf(.10f, end - .10f) to Color.Black,
+        end to Color.Transparent,
+        1f to Color.Transparent,
+    )
+    onDrawWithContent {
+        drawContent()
+        drawRect(fade, blendMode = BlendMode.DstIn)
+    }
+}

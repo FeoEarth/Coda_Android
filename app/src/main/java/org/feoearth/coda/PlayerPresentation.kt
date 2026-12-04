@@ -172,7 +172,8 @@ internal fun PlayerPresentation(
                 }
             }
         }) {
-            PlayerScreen(model, expanded, dismiss, onNeteaseLogin)
+            val moving = transition.isRunning || transition.currentState != transition.targetState || dragging
+            PlayerScreen(model, expanded, moving, dismiss, onNeteaseLogin)
         }
     }
 }

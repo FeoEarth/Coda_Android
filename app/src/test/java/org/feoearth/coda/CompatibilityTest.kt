@@ -116,9 +116,10 @@ class CompatibilityTest {
         assertEquals(listOf(6300L, 12100L, 62223L), lines.map(LyricLine::time))
         assertEquals("男：第一句", lines.first().text)
         assertEquals("Translation", lines.first().translation)
-        assertEquals(-1, Lyrics.activeIndex(lines, 6299))
-        assertEquals(0, Lyrics.activeIndex(lines, 6300))
-        assertEquals(2, Lyrics.activeIndex(lines, 100000))
+        val timeline = LyricPlaybackTimeline(lines)
+        assertEquals(-1, timeline.position(6.099).focus)
+        assertEquals(0, timeline.position(6.100).focus)
+        assertEquals(2, timeline.position(100.0).focus)
     }
 
     @Test

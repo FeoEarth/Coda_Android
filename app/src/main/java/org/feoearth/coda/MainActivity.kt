@@ -305,6 +305,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var duration by mutableStateOf(0L)
         private set
+    internal var lyricPlaybackClock by mutableStateOf(LyricPlaybackClock())
+        private set
     var repeatMode by mutableStateOf(Player.REPEAT_MODE_OFF)
         private set
     var shuffle by mutableStateOf(false)
@@ -373,7 +375,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     }
 
                     override fun onEvents(player: Player, events: Player.Events) {
-                        updatePlayer(player)
+                        updatePlayer(player, events.contains(Player.EVENT_POSITION_DISCONTINUITY))
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -393,9 +395,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }, Executor { command -> android.os.Handler(android.os.Looper.getMainLooper()).post(command) })
     }
 
-    private fun updatePlayer(player: Player) {
+    private fun updatePlayer(player: Player, discontinuity: Boolean = false) {
         val track = player.currentMediaItem?.track()
-        if (track?.id != current?.id) {
+        val trackChanged = track?.id != current?.id
+        if (trackChanged) {
             lyricOffset = track?.id?.let { library.preferences.getLong("lyric-offset:$it", 0L) } ?: 0L
         }
         current = track
@@ -406,7 +409,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         repeatMode = player.repeatMode
         shuffle = player.shuffleModeEnabled
         if (player.playerError == null) playbackError = null
-        updatePosition()
+        updatePosition(discontinuity || trackChanged)
     }
 
     private fun updateQueue(player: Player) {
@@ -416,10 +419,15 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         playbackQueue = PlaybackQueue(playbackQueue.generation + 1, slots)
     }
 
-    fun updatePosition() {
+    fun updatePosition() = updatePosition(discontinuity = false)
+
+    private fun updatePosition(discontinuity: Boolean) {
         val player = controller ?: return
         position = player.currentPosition.coerceAtLeast(0)
+        val sampledAt = System.nanoTime()
         duration = player.duration.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
+        val rate = if (player.isPlaying) player.playbackParameters.speed.toDouble() else 0.0
+        lyricPlaybackClock = lyricPlaybackClock.resample(position / 1000.0, rate, duration / 1000.0, sampledAt, discontinuity)
     }
 
     internal fun acceptFirstLaunchDisclaimer() = saveOnboarding(onboarding.acceptDisclaimer())
@@ -1670,6 +1678,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     var lyricSource by mutableStateOf(LyricSource.Automatic)
         private set
+
+    internal fun lyricsFor(track: Track?): List<LyricLine> =
+        if (track != null && lyricTrack == track.id) lyrics else emptyList()
 
     fun changeLyricSource(track: Track, source: LyricSource) {
         if (current?.id != track.id || lyricSource == source) return

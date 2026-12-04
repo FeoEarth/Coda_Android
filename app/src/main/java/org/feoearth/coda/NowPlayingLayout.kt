@@ -43,6 +43,6 @@ internal fun lyricViewportPadding(height: Dp, controls: LyricControlsInsets): Pa
     val expandedHeight = (height - controls.expanded).coerceAtLeast(0.dp)
     // Use the same reading position with the controls shown or hidden. A short
     // window brings it up enough to keep wrapped lines clear of the controls.
-    val focus = minOf(height * .36f, expandedHeight * .52f, visibleHeight)
+    val focus = minOf(height * LyricFocusAnchor, expandedHeight * .52f, visibleHeight)
     return PaddingValues(top = focus, bottom = visibleHeight - focus)
 }

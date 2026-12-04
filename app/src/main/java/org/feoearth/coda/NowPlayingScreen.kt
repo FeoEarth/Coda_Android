@@ -89,7 +89,7 @@ private val PlaylistTrackSaver = Saver<Track?, String>(
 
 @Composable
 internal fun PlayerScreen(
-    model: CodaModel, expanded: Boolean, close: () -> Unit, onNeteaseLogin: () -> Unit,
+    model: CodaModel, expanded: Boolean, transitioning: Boolean, close: () -> Unit, onNeteaseLogin: () -> Unit,
 ) {
     val track = model.current
     var panel by rememberSaveable { mutableStateOf<NowPlayingPage?>(null) }
@@ -101,6 +101,7 @@ internal fun PlayerScreen(
         Surface(color = Color.Black, contentColor = Color.White) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val layout = NowPlayingLayout.forWindow(maxWidth, maxHeight)
+                val tabletPortrait = layout == NowPlayingLayout.TabletPortrait
                 val showLandscapeVolume = maxHeight >= 420.dp
                 val main = if (model.showPlayerLyrics || layout.showsSidePanel) NowPlayingPage.Lyrics else NowPlayingPage.Cover
                 val page = if (playlistTrack != null) NowPlayingPage.Playlist else panel ?: main
@@ -129,8 +130,9 @@ internal fun PlayerScreen(
                     if (playlistTrack != null) playlistTrack = null else panel = null
                 }
                 val touchExploration = rememberTouchExplorationEnabled()
-                val canCollapse = expanded && layout != NowPlayingLayout.TabletLandscape &&
-                    page == NowPlayingPage.Lyrics && model.lyrics.isNotEmpty() && !touchExploration
+                val portrait = layout == NowPlayingLayout.Portrait || tabletPortrait
+                val canCollapse = expanded && portrait && page == NowPlayingPage.Lyrics &&
+                    model.lyricsFor(track).isNotEmpty() && !touchExploration
                 val playing = model.playing
                 var collapsed by remember(canCollapse, playing) { mutableStateOf(false) }
                 var touching by remember { mutableStateOf(false) }
@@ -142,6 +144,14 @@ internal fun PlayerScreen(
                     collapsed = true
                 }
                 val toggleControls by rememberUpdatedState { collapsed = !collapsed }
+                val lyricsPresentation = LyricsPresentation(
+                    visible = expanded && page == NowPlayingPage.Lyrics,
+                    transitioning = transitioning,
+                    controlsVisible = !collapsed,
+                    onScrollControls = if (canCollapse) { visible ->
+                        if (visible || playing && !menuOpen) collapsed = !visible
+                    } else null,
+                )
                 FluidArtwork(track?.artwork, expanded, playing)
                 val horizontalInset = when (layout) {
                     NowPlayingLayout.Landscape -> 20.dp
@@ -166,42 +176,37 @@ internal fun PlayerScreen(
                     if (canCollapse) detectTapGestures { toggleControls() }
                 }.safeDrawingPadding().padding(start = horizontalInset, end = horizontalInset, bottom = 8.dp)) {
                     PlayerHandle(expanded, close, if (layout == NowPlayingLayout.TabletLandscape) 44.dp else 54.dp)
-                    when (layout) {
-                        NowPlayingLayout.TabletLandscape -> {
-                            Spacer(Modifier.height(11.dp))
-                            TabletLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                                qualityMenu, { qualityMenu = it }, Modifier.weight(1f))
-                        }
-                        NowPlayingLayout.TabletPortrait -> {
-                            Spacer(Modifier.height(30.dp))
-                            TabletPortraitPlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                                collapsed, qualityMenu, { qualityMenu = it }, Modifier.weight(1f))
-                        }
-                        NowPlayingLayout.Landscape -> {
-                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                                Column(Modifier.weight(.44f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center) {
-                                        PlayerArtwork(track, minOf(maxWidth, maxHeight, 440.dp), playing = true)
+                    CompositionLocalProvider(LocalLyricsPresentation provides lyricsPresentation) {
+                        when (layout) {
+                            NowPlayingLayout.TabletLandscape -> {
+                                Spacer(Modifier.height(11.dp))
+                                TabletLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                    qualityMenu, { qualityMenu = it }, Modifier.weight(1f))
+                            }
+                            NowPlayingLayout.Landscape -> {
+                                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                    Column(Modifier.weight(.44f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
+                                            contentAlignment = Alignment.Center) {
+                                            PlayerArtwork(track, minOf(maxWidth, maxHeight, 440.dp), playing = true)
+                                        }
+                                        PlayerTrackInfo(model, track, Modifier.fillMaxWidth().padding(top = 6.dp),
+                                            compactCover = false, addSelected = page == NowPlayingPage.Playlist,
+                                            onAdd = { selectPage(NowPlayingPage.Playlist) })
                                     }
-                                    PlayerTrackInfo(model, track, Modifier.fillMaxWidth().padding(top = 6.dp),
-                                        compactCover = false, addSelected = page == NowPlayingPage.Playlist,
-                                        onAdd = { selectPage(NowPlayingPage.Playlist) })
-                                }
-                                Column(Modifier.weight(.56f).fillMaxHeight()) {
-                                    PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
-                                        { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f))
-                                    PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
-                                        layout, showVolume = showLandscapeVolume, modifier = Modifier.widthIn(max = 420.dp))
+                                    Column(Modifier.weight(.56f).fillMaxHeight()) {
+                                        PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
+                                            { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f))
+                                        PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
+                                            layout, showVolume = showLandscapeVolume, modifier = Modifier.widthIn(max = 420.dp))
+                                    }
                                 }
                             }
-                        }
-                        NowPlayingLayout.Portrait -> {
-                            PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
-                                Modifier.weight(1f))
-                            PlayerFooter(model, page, selectPage, collapsed, qualityMenu, { qualityMenu = it },
-                                layout, showVolume = true,
-                                modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 420.dp))
+                            NowPlayingLayout.Portrait, NowPlayingLayout.TabletPortrait -> {
+                                if (tabletPortrait) Spacer(Modifier.height(30.dp))
+                                PortraitPlayerWithControls(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
+                                    collapsed, qualityMenu, { qualityMenu = it }, layout, Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -263,7 +268,7 @@ private fun TabletLandscapePlayer(
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(end = columns.trailingInset)) {
                 PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
-                    { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f), tablet = true)
+                    { selectPage(NowPlayingPage.Playlist) }, Modifier.weight(1f))
                 Spacer(Modifier.height(8.dp))
                 LyricAnnotationButtons(model, page == NowPlayingPage.Lyrics, Modifier.height(44.dp))
             }
@@ -272,29 +277,32 @@ private fun TabletLandscapePlayer(
 }
 
 @Composable
-private fun TabletPortraitPlayer(
+private fun PortraitPlayerWithControls(
     model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
     selectPage: (NowPlayingPage) -> Unit, onNeteaseLogin: () -> Unit, collapsed: Boolean, qualityMenu: Boolean,
-    onQualityMenuChange: (Boolean) -> Unit, modifier: Modifier,
+    onQualityMenuChange: (Boolean) -> Unit, layout: NowPlayingLayout, modifier: Modifier,
 ) {
+    val tablet = layout == NowPlayingLayout.TabletPortrait
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.width(tabletPortraitPlayerWidth(maxWidth)).fillMaxHeight()) {
+        Box(Modifier.width(if (tablet) tabletPortraitPlayerWidth(maxWidth) else maxWidth).fillMaxHeight()) {
             var footerHeight by remember { mutableIntStateOf(0) }
             var fullFooterHeight by remember { mutableIntStateOf(0) }
             val density = LocalDensity.current
             val visible = with(density) { footerHeight.toDp() }
             val lyricsVisible = page == NowPlayingPage.Lyrics
             val lyricsInsets = if (lyricsVisible) {
-                LyricControlsInsets(visible, with(density) { maxOf(footerHeight, fullFooterHeight).toDp() })
+                val expanded = with(density) { maxOf(footerHeight, fullFooterHeight).toDp() }
+                LyricControlsInsets(if (collapsed) 0.dp else expanded, expanded)
             } else LyricControlsInsets()
             // Give lyrics a full-height reference. Only their visible bounds
             // respond to the footer, so hiding it does not move the active row.
             PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
                 Modifier.fillMaxSize().padding(bottom = if (lyricsVisible) 0.dp else visible),
-                tablet = true, controls = lyricsInsets)
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { footerHeight = it.height }) {
+                tablet = tablet, controls = lyricsInsets)
+            Box(Modifier.align(Alignment.BottomCenter).widthIn(max = if (tablet) Dp.Infinity else 420.dp)
+                .fillMaxWidth().onSizeChanged { footerHeight = it.height }) {
                 PlayerFooter(model, page, selectPage, collapsed, qualityMenu, onQualityMenuChange,
-                    NowPlayingLayout.TabletPortrait, showVolume = true, contentModifier = Modifier.onSizeChanged {
+                    layout, showVolume = true, contentModifier = Modifier.onSizeChanged {
                         if (lyricsVisible || page == NowPlayingPage.Cover) fullFooterHeight = it.height
                     })
             }
@@ -342,7 +350,7 @@ private fun PortraitPlayerContent(
                     PlayerContent(model, track, playlistTrack, displayed, lyricList, onNeteaseLogin,
                         { selectPage(NowPlayingPage.Playlist) },
                         Modifier.widthIn(max = contentWidth).fillMaxWidth().weight(1f).padding(horizontal = contentInset),
-                        tablet, controls)
+                        controls)
                 }
             }
         }
@@ -353,13 +361,13 @@ private fun PortraitPlayerContent(
 private fun PlayerContent(
     model: CodaModel, track: Track?, playlistTrack: Track?, page: NowPlayingPage, lyricList: LazyListState,
     onNeteaseLogin: () -> Unit, onClosePlaylist: () -> Unit, modifier: Modifier,
-    tablet: Boolean = false, controls: LyricControlsInsets = LyricControlsInsets(),
+    controls: LyricControlsInsets = LyricControlsInsets(),
 ) {
     AnimatedContent(page, modifier.fillMaxWidth().clipToBounds(), transitionSpec = {
         fadeIn(tween(190)) togetherWith fadeOut(tween(150))
     }, label = "Player panel") { visible ->
         when (visible) {
-            NowPlayingPage.Lyrics -> LyricsPanel(model, track, lyricList, tablet, controls)
+            NowPlayingPage.Lyrics -> LyricsPanel(model, track, lyricList, controls)
             NowPlayingPage.Comments -> CommentsPanel(model, track, onNeteaseLogin)
             NowPlayingPage.Queue -> Column(Modifier.fillMaxSize()) {
                 Text("待播队列", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -565,9 +573,12 @@ private fun PlayerFooter(
 ) {
     val tablet = layout == NowPlayingLayout.TabletPortrait
     val compact = layout == NowPlayingLayout.Landscape
+    val overlaysLyrics = page == NowPlayingPage.Lyrics && (tablet || layout == NowPlayingLayout.Portrait)
     AnimatedVisibility(!collapsed, modifier.fillMaxWidth(),
-        enter = if (tablet) fadeIn(tween(240)) else expandVertically(tween(300)) + fadeIn(tween(240)),
-        exit = if (tablet) fadeOut(tween(200)) else shrinkVertically(tween(300)) + fadeOut(tween(200)),
+        enter = if (overlaysLyrics) fadeIn(tween(340)) else if (tablet) fadeIn(tween(240))
+            else expandVertically(tween(300)) + fadeIn(tween(240)),
+        exit = if (overlaysLyrics) fadeOut(tween(340)) else if (tablet) fadeOut(tween(200))
+            else shrinkVertically(tween(300)) + fadeOut(tween(200)),
     ) {
         val visibility = if (collapsed) Modifier.clearAndSetSemantics {} else Modifier
         Column(visibility.fillMaxWidth().then(contentModifier).padding(horizontal = if (compact || tablet) 0.dp else 8.dp)) {

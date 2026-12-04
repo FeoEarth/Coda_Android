@@ -10,6 +10,7 @@ data class LyricLine(
     val translation: String? = null,
     val romanization: String? = null,
     val syllables: List<LyricSyllable> = emptyList(),
+    val duration: Long? = null,
 )
 
 internal object Lyrics {
@@ -49,9 +50,12 @@ internal object Lyrics {
     private fun parseYrcLine(raw: String): LyricLine? {
         val match = yrcLine.matchEntire(raw.trim()) ?: return null
         val start = match.groupValues[1].toLongOrNull() ?: return null
+        val lineDuration = match.groupValues[2].toLongOrNull() ?: return null
         val content = match.groupValues[3]
         val markers = yrcSyllable.findAll(content).toList()
-        if (markers.isEmpty()) return content.takeIf { it.isNotBlank() }?.let { LyricLine(start, it) }
+        if (markers.isEmpty()) return content.trim().takeIf { it.isNotEmpty() }?.let {
+            LyricLine(start, it, duration = lineDuration)
+        }
         val syllables = markers.mapIndexedNotNull { index, marker ->
             val time = marker.groupValues[1].toLongOrNull() ?: return@mapIndexedNotNull null
             val duration = marker.groupValues[2].toLongOrNull() ?: return@mapIndexedNotNull null
@@ -60,17 +64,7 @@ internal object Lyrics {
             text.takeIf { it.isNotEmpty() }?.let { LyricSyllable(time, duration, it) }
         }
         if (syllables.isEmpty()) return null
-        return LyricLine(start, syllables.joinToString("") { it.text }, syllables = syllables)
-    }
-
-    fun activeIndex(lines: List<LyricLine>, position: Long): Int {
-        var lower = 0
-        var upper = lines.size
-        while (lower < upper) {
-            val mid = lower + (upper - lower) / 2
-            if (lines[mid].time <= position) lower = mid + 1 else upper = mid
-        }
-        return lower - 1
+        return LyricLine(start, syllables.joinToString("") { it.text }, syllables = syllables, duration = lineDuration)
     }
 
     private fun parseLines(source: String): List<LyricLine> {
