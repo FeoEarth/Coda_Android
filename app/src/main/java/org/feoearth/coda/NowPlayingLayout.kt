@@ -63,27 +63,28 @@ internal class NowPlayingSplitGeometry(
     val panelWidth = (width - halfWidth - horizontalInset).coerceAtLeast(0.dp)
 }
 
-// The native header uses 44-point actions and 8-point gaps. Keep those
-// targets and let the actions move below the text when space runs out.
+// Keep the full-size actions beside the text. In tighter headers, give
+// space back to the title and artist through spacing and the thumbnail.
 internal class PlayerMetadataPlan(
-    val width: Dp, textHeight: Dp, titleEm: Dp, val actionCount: Int, val hasArtwork: Boolean = false,
+    width: Dp, textHeight: Dp, titleEm: Dp, actionCount: Int, hasArtwork: Boolean = false,
 ) {
-    private val actionsWidth = ActionSize * actionCount + Gap * (actionCount - 1).coerceAtLeast(0)
-    val preferredWidth = if (actionCount == 0) 0.dp else
-        actionsWidth + Gap + titleEm * 6 + (if (hasArtwork) ArtworkSize + ArtworkGap else 0.dp)
-    val actionsBelow = width < preferredWidth
-    val actionsPerRow = ((width + Gap) / (ActionSize + Gap)).toInt().coerceIn(1, actionCount.coerceAtLeast(1))
-    private val actionRows = (actionCount + actionsPerRow - 1) / actionsPerRow
-    val height = if (actionsBelow) {
-        maxOf(textHeight, if (hasArtwork) ArtworkSize else 0.dp) +
-            Gap * actionRows + ActionSize * actionRows
-    } else maxOf(textHeight, if (hasArtwork) ArtworkSize else 0.dp, if (actionCount > 0) ActionSize else 0.dp)
+    private val minimumTextWidth = titleEm * 6
+    private val buttonWidth = ActionSize * actionCount
+    val preferredWidth = buttonWidth + Gap * actionCount + minimumTextWidth +
+        (if (hasArtwork) ArtworkSize + ArtworkGap else 0.dp)
+    val actionGap = if (width < preferredWidth) 4.dp else Gap
+    val artworkGap = if (!hasArtwork) 0.dp else if (width < preferredWidth) 8.dp else ArtworkGap
+    val artworkSize = if (hasArtwork) {
+        (width - buttonWidth - actionGap * actionCount - artworkGap - minimumTextWidth)
+            .coerceIn(44.dp, ArtworkSize)
+    } else 0.dp
+    val height = maxOf(textHeight, if (hasArtwork) ArtworkSize else 0.dp, if (actionCount > 0) ActionSize else 0.dp)
 
     companion object {
-        val ArtworkSize = 72.dp
-        val ArtworkGap = 12.dp
         val ActionSize = 44.dp
-        val Gap = 8.dp
+        private val ArtworkSize = 72.dp
+        private val ArtworkGap = 12.dp
+        private val Gap = 8.dp
     }
 }
 

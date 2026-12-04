@@ -252,9 +252,8 @@ private fun PhoneLandscapePlayer(
 ) {
     BoxWithConstraints(modifier.testTag("landscapeNowPlaying")) {
         val text = playerMetadataText(split = true)
-        val initial = PhoneLandscapePlayerPlan(maxWidth, maxHeight, text.height)
-        val metadata = PlayerMetadataPlan(initial.maxMetadataWidth, text.height, text.titleEm, track.actionCount)
-        val plan = PhoneLandscapePlayerPlan(maxWidth, maxHeight, metadata.height)
+        val plan = PhoneLandscapePlayerPlan(maxWidth, maxHeight, text.height)
+        val metadata = PlayerMetadataPlan(plan.maxMetadataWidth, text.height, text.titleEm, track.actionCount)
         val metadataWidth = plan.metadataWidth(metadata.preferredWidth)
         Row(Modifier.fillMaxWidth().padding(top = PhoneLandscapePlayerPlan.ContentTop, end = plan.trailingInset).height(plan.contentHeight)) {
             Box(Modifier.width(plan.leftWidth).fillMaxHeight()) {
@@ -571,52 +570,37 @@ private fun PlayerArtwork(
         .then(if (tag != null) Modifier.testTag(tag) else Modifier).then(action), radius, 768, continuous = true)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlayerTrackInfo(
     model: CodaModel, track: Track?, modifier: Modifier, plan: PlayerMetadataPlan, addSelected: Boolean,
     onAdd: () -> Unit, artworkMotion: Modifier = Modifier, split: Boolean = false,
     openCollection: ((CatalogEntry) -> Unit)? = null,
 ) {
-    val actions: @Composable () -> Unit = {
-        if (track != null) {
-            if (track.libraryProvider != null) {
-                PlayerButton(PlayerIcons.PlaylistAdd, "添加到歌单", selected = addSelected, glyph = 22.dp, onClick = onAdd)
-            }
-            val liked = model.favorites.any { it.id == track.id }
-            PlayerButton(if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                if (liked) "取消收藏" else "收藏", tint = if (liked) CodaRed else Color.White,
-                glyph = 22.dp, onClick = { model.favorite(track) })
-            PlayerTrackMenu(model, track, tint = Color.White.copy(alpha = .88f))
-        }
-    }
-    val summary: @Composable RowScope.() -> Unit = {
-        if (plan.hasArtwork && track != null) {
+    Row(modifier.heightIn(min = plan.height), verticalAlignment = Alignment.CenterVertically) {
+        if (track != null && plan.artworkSize > 0.dp) {
             val album = track.albumDestination()
             val open = if (album == null || openCollection == null) Modifier else Modifier.clip(ContinuousArtworkShape(12.dp))
                 .clickable(role = Role.Button, onClickLabel = "打开专辑：${album.title}") { openCollection(album) }
-            Artwork(track, Modifier.size(PlayerMetadataPlan.ArtworkSize).then(artworkMotion).testTag("portraitSmallArtwork").then(open),
+            Artwork(track, Modifier.size(plan.artworkSize).then(artworkMotion).testTag("portraitSmallArtwork").then(open),
                 12.dp, 768, continuous = true)
-            Spacer(Modifier.width(PlayerMetadataPlan.ArtworkGap))
+            Spacer(Modifier.width(plan.artworkGap))
         }
         Column(Modifier.weight(1f).clipToBounds().testTag("immersiveTrackMetadata"),
             verticalArrangement = Arrangement.spacedBy(if (split) 4.dp else 2.dp)) {
             PlayerTrackText(model, track, split, openCollection)
         }
-    }
-    Column(modifier.heightIn(min = plan.height), verticalArrangement = Arrangement.Center) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            summary()
-            if (!plan.actionsBelow && plan.actionCount > 0) {
-                Spacer(Modifier.width(PlayerMetadataPlan.Gap))
-                Row(horizontalArrangement = Arrangement.spacedBy(PlayerMetadataPlan.Gap)) { actions() }
+        if (track != null) {
+            Spacer(Modifier.width(plan.actionGap))
+            Row(horizontalArrangement = Arrangement.spacedBy(plan.actionGap)) {
+                if (track.libraryProvider != null) {
+                    PlayerButton(PlayerIcons.PlaylistAdd, "添加到歌单", selected = addSelected, glyph = 22.dp, onClick = onAdd)
+                }
+                val liked = model.favorites.any { it.id == track.id }
+                PlayerButton(if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    if (liked) "取消收藏" else "收藏", tint = if (liked) CodaRed else Color.White,
+                    glyph = 22.dp, onClick = { model.favorite(track) })
+                PlayerTrackMenu(model, track, tint = Color.White.copy(alpha = .88f))
             }
-        }
-        if (plan.actionsBelow) {
-            Spacer(Modifier.height(PlayerMetadataPlan.Gap))
-            FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = plan.actionsPerRow,
-                horizontalArrangement = Arrangement.spacedBy(PlayerMetadataPlan.Gap, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(PlayerMetadataPlan.Gap)) { actions() }
         }
     }
 }
@@ -976,7 +960,7 @@ private fun PlayerButton(
     modifier: Modifier = Modifier, glyph: Dp = 21.dp,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(44.dp).semantics {
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(PlayerMetadataPlan.ActionSize).semantics {
         if (selected) this.selected = true
     }) {
         Box(Modifier.size(38.dp).background(if (selected) Color.White.copy(alpha = .16f) else Color.Transparent,

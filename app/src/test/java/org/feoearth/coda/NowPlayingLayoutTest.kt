@@ -89,21 +89,29 @@ class NowPlayingLayoutTest {
     }
 
     @Test
-    fun narrowAndScaledHeadersMoveFullSizeActionsBelowTheTrack() {
+    fun headerPreservesItsSingleRowHeightAtNarrowWidthsAndLargeFontSizes() {
         val wide = PlayerMetadataPlan(360.dp, 56.dp, 20.dp, 3)
         val narrow = PlayerMetadataPlan(240.dp, 56.dp, 20.dp, 3)
         val scaled = PlayerMetadataPlan(360.dp, 100.dp, 36.dp, 3)
-        val lyrics = PlayerMetadataPlan(340.dp, 56.dp, 20.dp, 3, hasArtwork = true)
 
-        assertTrue(!wide.actionsBelow)
-        assertEquals(56.dp, wide.height)
-        assertTrue(narrow.actionsBelow)
-        assertTrue(scaled.actionsBelow)
-        assertTrue(lyrics.actionsBelow)
-        assertEquals(3, narrow.actionsPerRow)
-        assertEquals(108.dp, narrow.height)
-        assertEquals(152.dp, scaled.height)
-        assertEquals(124.dp, lyrics.height)
+        assertEquals(8.dp, wide.actionGap)
+        assertEquals(4.dp, narrow.actionGap)
+        assertEquals(56.dp, narrow.height)
+        assertEquals(100.dp, scaled.height)
+    }
+
+    @Test
+    fun compactLyricsHeaderReclaimsWidthFromTheThumbnailAndSpacing() {
+        val wide = PlayerMetadataPlan(360.dp, 56.dp, 20.dp, 3, hasArtwork = true)
+        val compact = PlayerMetadataPlan(320.dp, 56.dp, 20.dp, 3, hasArtwork = true)
+        val twoActions = PlayerMetadataPlan(320.dp, 56.dp, 20.dp, 2, hasArtwork = true)
+
+        assertEquals(72.dp, wide.artworkSize)
+        assertEquals(48.dp, compact.artworkSize)
+        assertEquals(120.dp, 320.dp - compact.artworkSize - compact.artworkGap -
+            (PlayerMetadataPlan.ActionSize + compact.actionGap) * 3)
+        assertEquals(72.dp, compact.height)
+        assertEquals(72.dp, twoActions.artworkSize)
     }
 
     @Test
@@ -113,6 +121,6 @@ class NowPlayingLayoutTest {
         val metadataWidth = layout.metadataWidth(preferred.preferredWidth)
         assertTrue(metadataWidth > layout.coverSize)
         assertTrue(metadataWidth <= layout.leftWidth)
-        assertTrue(!PlayerMetadataPlan(metadataWidth, 56.dp, 17.dp, 3).actionsBelow)
+        assertEquals(preferred.preferredWidth, metadataWidth)
     }
 }
