@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +48,7 @@ internal fun LibraryProfile(
 ) {
     val provider = model.selectedProvider
     val netease = provider == MusicProvider.Netease
+    val canManageCollections = netease || provider == MusicProvider.QQ
     val tabVisible = LocalPhoneTabVisible.current
     val nickname = model.profileNickname(provider)
     val playlists = model.profilePlaylists()
@@ -66,14 +68,14 @@ internal fun LibraryProfile(
         else -> "${number.format(playlists.size)} 个歌单"
     }
     LaunchedEffect(tabVisible, provider, model.subscriptionSessionVersion) {
-        if (tabVisible && netease) {
-            model.loadListeningStatistics()
+        if (tabVisible && canManageCollections) {
+            if (netease) model.loadListeningStatistics()
             model.loadSubscriptions(CatalogKind.Albums)
             model.loadSubscriptions(CatalogKind.Artists)
         }
     }
     var creating by rememberSaveable { mutableStateOf(false) }
-    if (tabVisible && creating && netease && nickname != null) CreateCloudPlaylistDialog(model) { creating = false }
+    if (tabVisible && creating && canManageCollections && nickname != null) CreateCloudPlaylistDialog(model) { creating = false }
     val scroll = rememberLazyListState()
     val compactTitle by remember { derivedStateOf { scroll.firstVisibleItemIndex > 0 } }
     Column(Modifier.fillMaxSize()) {
@@ -112,7 +114,7 @@ internal fun LibraryProfile(
                             open = { onPage(PhonePage.CreatedPlaylists) },
                             empty = model.profilePlaylistStatus() ?: "暂无歌单",
                             addPlaylist = { creating = true },
-                            canAddPlaylist = netease && !model.cloudLibraryUpdating,
+                            canAddPlaylist = canManageCollections && !model.cloudLibraryUpdating,
                         )
                     }
                     if (classified) item(key = PhonePage.SavedPlaylists.name) {
@@ -120,7 +122,7 @@ internal fun LibraryProfile(
                             playlists.forSection(PhonePage.SavedPlaylists, classified), onCollection,
                             { onPage(PhonePage.SavedPlaylists) }, "暂无收藏歌单")
                     }
-                    if (netease) {
+                    if (canManageCollections) {
                         item(key = PhonePage.SavedAlbums.name) {
                             val saved = model.subscriptionContent(CatalogKind.Albums)
                             ProfileShelf(PhonePage.SavedAlbums.title, saved.entries, onCollection,
@@ -152,7 +154,7 @@ private fun ProfileActions(
         if (requiresLogin && !signedIn) onAccount() else onPage(page)
     }
     DetailActionRow {
-        if (netease) DetailIconButton(PlayerIcons.Cloud, "云盘") { open(PhonePage.Cloud) }
+        if (netease || provider == MusicProvider.QQ) DetailIconButton(PlayerIcons.Cloud, "云盘") { open(PhonePage.Cloud) }
         DetailPrimaryButton(
             if (hasRecent) "最近" else PhonePage.Favorites.title,
             if (hasRecent) PlayerIcons.Clock else Icons.Default.Favorite,
@@ -167,7 +169,9 @@ private fun ProfileActions(
         Box {
             DetailIconButton(PlayerIcons.More, "更多操作") { menu = true }
             CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = LocalPhoneTabVisible.current, width = 220.dp) {
-                if (netease) CodaMenuItem(PhonePage.ListeningRank.title, icon = PlayerIcons.PlayRanking) { open(PhonePage.ListeningRank) }
+                if (netease || provider == MusicProvider.QQ) {
+                    CodaMenuItem(PhonePage.ListeningRank.title, icon = PlayerIcons.PlayRanking) { open(PhonePage.ListeningRank) }
+                }
                 CodaMenuItem(PhonePage.Downloads.title, icon = PlayerIcons.Downloads) { open(PhonePage.Downloads, requiresLogin = false) }
                 CodaMenuDivider()
                 CodaMenuItem("本地收藏", icon = Icons.Default.FavoriteBorder) { open(PhonePage.Favorites, requiresLogin = false) }
@@ -336,14 +340,20 @@ private fun CodaModel.profilePlaylistStatus(): String? =
 @Composable
 internal fun MusicAccountCards(
     model: CodaModel, select: (MusicProvider) -> Unit, manage: (MusicProvider) -> Unit,
+    remove: (SavedMusicAccount) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val saved = model.savedMusicAccounts
+    val storedProviders = saved.map(SavedMusicAccount::provider).toSet()
+    val cards = saved.map { it.provider to it } + MusicProvider.entries.filter { provider ->
+        provider !in storedProviders || (provider == model.selectedProvider && saved.none { it.provider == provider && it.active })
+    }.map { it to null }
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        val providers = MusicProvider.entries.sortedBy { model.profileNickname(it) == null }
-        items(providers, key = { it.name }) { provider ->
-            val nickname = model.profileNickname(provider)
-            val current = provider == model.selectedProvider
+        items(cards, key = { (provider, record) -> "${provider.name}:${record?.id.orEmpty()}" }) { (provider, item) ->
+            val nickname = item?.nickname ?: model.profileNickname(provider).takeIf { provider !in storedProviders }
+            val status = item?.let { model.savedAccountStatuses[provider to it.id] }
+            val current = provider == model.selectedProvider && (item?.active != false)
             val shape = RoundedCornerShape(16.dp)
             val guestOutline = colors.onSurfaceVariant.copy(alpha = .26f)
             val outline = when {
@@ -356,18 +366,20 @@ internal fun MusicAccountCards(
                 }
                 else -> Modifier
             }
-            Column(
+            Box(
                 Modifier.width(132.dp).clip(shape)
                     .background(colors.onSurface.copy(alpha = when {
                         current -> .08f
                         nickname == null -> .025f
                         else -> .05f
                     }))
-                    .then(outline).selectable(selected = current, role = Role.Button, onClick = { if (!current) select(provider) })
-                    .padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .then(outline).selectable(selected = current, role = Role.Button, onClick = {
+                        if (item != null && !item.active) model.switchMusicAccount(provider, item.id)
+                        else if (!current) select(provider)
+                    }),
             ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(72.dp), contentAlignment = Alignment.Center) {
                     if (nickname == null) {
                         val border = colors.onSurfaceVariant.copy(alpha = .35f)
@@ -379,7 +391,7 @@ internal fun MusicAccountCards(
                             Icon(Icons.Default.Person, null, Modifier.size(30.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
                         }
                     } else Artwork(
-                        Track("account:${provider.name}", nickname, "", artwork = model.profileAvatar(provider)),
+                        Track("account:${provider.name}", nickname, "", artwork = item?.avatar ?: model.profileAvatar(provider).takeIf { item == null }),
                         Modifier.fillMaxSize(), pixels = 144, circular = true,
                     ) {
                         Text(nickname.take(1), color = colors.onSurfaceVariant, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
@@ -396,12 +408,31 @@ internal fun MusicAccountCards(
                     color = if (nickname == null) colors.onSurfaceVariant else colors.onSurface,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(provider.label, color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
-                Text(
+                if (item == null) Text(
                     if (nickname == null) "登录" else "管理",
                     Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = { manage(provider) })
                         .padding(horizontal = 10.dp, vertical = 3.dp),
                     color = colors.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                )
+                ) else Text(status?.membership ?: when (status?.validity) {
+                    AccountValidity.Checking -> "查询中…"
+                    AccountValidity.Expired -> "登录已失效"
+                    else -> "会员状态未知"
+                }, color = if (status?.membership in listOf(null, "非会员", "会员状态未知")) colors.onSurfaceVariant else CodaRed,
+                    modifier = Modifier.padding(vertical = 3.dp), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (item != null) {
+                    val validity = status?.validity ?: AccountValidity.Unknown
+                    val dot = when (validity) {
+                        AccountValidity.Valid -> Color(0xff34c759)
+                        AccountValidity.Expired -> CodaRed
+                        else -> colors.onSurfaceVariant.copy(alpha = .45f)
+                    }
+                    Box(Modifier.align(Alignment.TopStart).padding(12.dp).size(7.dp).background(dot, CircleShape)
+                        .semantics { contentDescription = validity.title })
+                    IconButton(onClick = { remove(item) }, modifier = Modifier.align(Alignment.TopEnd).size(36.dp)) {
+                        Icon(SettingsIcons.Remove, "移除${item.nickname}", Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
             }
         }
     }

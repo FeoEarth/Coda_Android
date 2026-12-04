@@ -65,6 +65,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
 internal val LocalPhoneTabVisible = compositionLocalOf { true }
+internal val LocalOpenQQSong = compositionLocalOf<(Track) -> Unit> { {} }
 
 @Composable
 fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Unit) {
@@ -79,6 +80,16 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var accountProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
     val provider = model.selectedProvider
+    var navigationProvider by rememberSaveable { mutableStateOf(provider) }
+    var navigationAccountRevision by rememberSaveable { mutableStateOf(model.accountNavigationRevision) }
+    LaunchedEffect(provider, model.accountNavigationRevision) {
+        if (navigationProvider != provider || navigationAccountRevision != model.accountNavigationRevision) {
+            navigation = navigation.copy(destinations = emptyMap())
+            searchTab = SearchTab.All
+            navigationProvider = provider
+            navigationAccountRevision = model.accountNavigationRevision
+        }
+    }
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
     val pageStates = rememberSaveableStateHolder()
@@ -139,23 +150,39 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             }
         }
     }
-    LaunchedEffect(tab, page, route.exploreCategory, provider, model.account?.id, model.subscriptionSessionVersion) {
+    LaunchedEffect(tab, page, route.exploreCategory, provider, model.account?.id, model.profileNickname(provider), model.subscriptionSessionVersion) {
         if (tab == PhoneTab.Home || model.account == null || provider != MusicProvider.Netease) model.loadPersonalHome()
         if (tab == PhoneTab.Home || page == PhonePage.Charts || (tab == PhoneTab.Explore && provider != MusicProvider.Netease)) {
             model.loadCharts(provider)
         }
-        if (provider == MusicProvider.Netease) {
+        if (provider == MusicProvider.Netease || provider == MusicProvider.QQ) {
             val feed = when {
                 page == PhonePage.Daily -> DiscoveryFeed.Daily
                 page == PhonePage.Radio -> DiscoveryFeed.Radio
                 page == PhonePage.Playlists || route.exploreCategory == "推荐歌单" ||
                     (page == null && tab != PhoneTab.Library) -> DiscoveryFeed.Playlists
-                else -> null
+                else -> page?.recommendation
             }
             if (feed != null) model.loadDiscovery(feed)
+            if (tab == PhoneTab.Home && page == null) {
+                model.loadDiscovery(DiscoveryFeed.Trending)
+                if (provider == MusicProvider.Netease) model.loadDiscovery(DiscoveryFeed.Regional)
+                else {
+                    model.loadDiscovery(DiscoveryFeed.NewSongs)
+                    if (model.profileNickname(provider) != null) {
+                        model.loadDiscovery(DiscoveryFeed.Radios)
+                        model.loadDiscovery(DiscoveryFeed.Daily)
+                    }
+                }
+            }
+            if (tab == PhoneTab.Explore && page == null && provider == MusicProvider.QQ) model.loadQQCategories()
         }
     }
-    val exploreRoot = tab == PhoneTab.Explore && route.page == null && route.collection == null
+    LaunchedEffect(provider, tab, page, model.cloudLikedIDs, model.current?.id, model.subscriptionSessionVersion) {
+        if (provider == MusicProvider.Netease && tab == PhoneTab.Home &&
+            (page == null || page == PhonePage.LikedSuggestions || page == PhonePage.SongSuggestions)) model.loadPersonalSuggestions()
+    }
+    val exploreRoot = tab == PhoneTab.Explore && route.depth == 0
     val keywordQuery = query.trim()
     var searchKeywords by remember(keywordQuery, provider) {
         mutableStateOf<Result<List<SearchKeyword>>?>(null)
@@ -229,7 +256,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             else -> navigation = navigation.select(PhoneTab.Home)
         }
     }
-    BackHandler(immersive || showSettings || page != null || tab != PhoneTab.Home, onBack = back)
+    BackHandler(immersive || showSettings || route.depth > 0 || tab != PhoneTab.Home, onBack = back)
     val openAccount = { accountProvider = provider }
     val resetNavigation = { navigation = navigation.copy(destinations = emptyMap()) }
     val openCollection: (CatalogEntry) -> Unit = { entry ->
@@ -272,6 +299,17 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         val downloads = PhoneDestination(PhoneTab.Library, PhonePage.Downloads)
         navigation = navigation.replace(downloads).copy(tab = downloads.tab)
     }
+    val openQQSong: (Track) -> Unit = { track ->
+        val origin = navigation.current
+        val mid = track.id.removePrefix("qq:")
+        if (origin.qqSong?.mid != mid || origin.collection != null) {
+            expanded = false
+            focus.clearFocus()
+            navigation = navigation.replace(PhoneDestination(origin.tab,
+                qqSong = QQSongDestination(mid, track.providerSongID?.toLongOrNull(), origin)))
+        }
+    }
+    CompositionLocalProvider(LocalOpenQQSong provides openQQSong) {
     CodaMenuHost(Modifier.fillMaxSize()) {
         val layoutDirection = LocalLayoutDirection.current
         val safeInsets = dockInsets.asPaddingValues()
@@ -367,6 +405,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                         navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
                                     }, showBack = !sidebar || !destination.isSidebarRoot)
                             }
+                        } else if (destination.qqSong != null) {
+                            QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
+                                semanticVisibility.fillMaxSize().statusBarsPadding(), back,
+                                open = { related -> navigation = navigation.replace(destination.openRelated(related)) })
                         } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
                             .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
                             PhonePages(model, pageStates, destination, query, searchTab, bottom, sidebar, searchKeywords,
@@ -397,6 +439,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             model, wide = false, selectProvider, manageAccount = { accountProvider = it },
             openDownloads = openSettingsDownloads, dismiss = closeSettings,
         )
+    }
     }
     accountProvider?.takeIf { mainPresentationsEnabled }?.let { account ->
         AccountDialog(model, account, openCollection = {
@@ -443,7 +486,7 @@ private fun AccountDialog(
 ) {
     val profile = model.profileNickname(provider)
     if (profile == null) {
-        AccountSignInDialog(model, provider, dismiss)
+        AccountSignInDialog(model, provider, dismiss = dismiss)
         return
     }
     val netease = provider == MusicProvider.Netease
@@ -452,7 +495,7 @@ private fun AccountDialog(
     val playlists = if (netease) model.cloudPlaylists else external?.playlists.orEmpty()
     var creating by remember { mutableStateOf(false) }
     if (creating) {
-        CreateCloudPlaylistDialog(model) { creating = false }
+        CreateCloudPlaylistDialog(model, provider) { creating = false }
         return
     }
     AlertDialog(
@@ -461,7 +504,7 @@ private fun AccountDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 status?.let { Text(it) }
-                if (netease) {
+                if (netease || provider == MusicProvider.QQ) {
                     model.cloudLibraryStatus?.let { Text(it) }
                     OutlinedButton(onClick = { creating = true }, enabled = !model.cloudLibraryUpdating) { Text("新建歌单") }
                 }
@@ -498,7 +541,7 @@ private fun AccountDialog(
 }
 
 @Composable
-internal fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
+internal fun CreateCloudPlaylistDialog(model: CodaModel, provider: MusicProvider = model.selectedProvider, dismiss: () -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     var isPrivate by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
@@ -506,7 +549,7 @@ internal fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
         title = { Text("新建歌单") },
         text = {
             Column {
-                OutlinedTextField(value = name, onValueChange = { if (it.length <= 100) name = it },
+                OutlinedTextField(value = name, onValueChange = { if (it.length <= if (provider == MusicProvider.QQ) 20 else 100) name = it },
                     label = { Text("歌单名称") }, singleLine = true)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
@@ -515,7 +558,7 @@ internal fun CreateCloudPlaylistDialog(model: CodaModel, dismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(onClick = { model.createCloudPlaylist(name, isPrivate); dismiss() },
+            TextButton(onClick = { model.createCloudPlaylist(name, isPrivate, provider); dismiss() },
                 enabled = name.isNotBlank() && !model.cloudLibraryUpdating) { Text("创建") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
@@ -568,17 +611,21 @@ internal fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 internal fun TrackRow(
     track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
-    removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false,
+    removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false, rank: ChartRank? = null,
 ) {
     val selected = model.current?.id == track.id
+    val trackProvider = track.libraryProvider
+    val openQQSong = LocalOpenQQSong.current
     val tabVisible = LocalPhoneTabVisible.current
     var actions by remember(track.id) { mutableStateOf(false) }
     var choosePlaylist by remember(track.id) { mutableStateOf(false) }
+    var related by remember(track.id) { mutableStateOf(false) }
+    if (tabVisible && related) SimilarSongsDialog(track, model) { related = false }
     if (tabVisible && choosePlaylist) {
-        val available = model.cloudPlaylists.filter { it.owned && !it.likedList }
+        val available = trackProvider?.let(model::accountPlaylists).orEmpty().filter { it.owned && !it.likedList }
         AlertDialog(
             onDismissRequest = { choosePlaylist = false },
-            title = { Text("加入网易云歌单") },
+            title = { Text("添加到歌单") },
             text = {
                 if (available.isEmpty()) Text("暂无可编辑歌单")
                 else LazyColumn(Modifier.heightIn(max = 290.dp)) {
@@ -617,17 +664,22 @@ internal fun TrackRow(
                 actions = false
                 model.append(track)
             }
-            val neteaseID = track.id.toLongOrNull()
-            if (neteaseID != null && model.account != null) {
+            if (trackProvider == MusicProvider.Netease) {
+                CodaMenuItem("相似歌曲", icon = PlayerIcons.PlaylistAdd) { actions = false; related = true }
+            } else if (trackProvider == MusicProvider.QQ) {
+                CodaMenuItem("歌曲相关内容") { actions = false; openQQSong(track) }
+            }
+            if (trackProvider != null && model.profileNickname(trackProvider) != null) {
                 CodaMenuDivider()
-                val liked = neteaseID in model.cloudLikedIDs
-                CodaMenuItem(if (liked) "取消网易云喜欢" else "加入网易云喜欢",
+                val liked = if (trackProvider == MusicProvider.QQ) track.id in model.qqLikedIDs
+                    else track.id.toLongOrNull()?.let { it in model.cloudLikedIDs } == true
+                CodaMenuItem(if (liked) "从喜欢的歌曲移除" else "加入喜欢的歌曲",
                     icon = if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                     enabled = !model.cloudLibraryUpdating) {
                     actions = false
                     model.toggleCloudLike(track)
                 }
-                CodaMenuItem("加入网易云歌单", icon = PlayerIcons.PlaylistAdd, enabled = !model.cloudLibraryUpdating) {
+                CodaMenuItem("添加到歌单", icon = PlayerIcons.PlaylistAdd, enabled = !model.cloudLibraryUpdating) {
                     actions = false
                     choosePlaylist = true
                 }
@@ -664,6 +716,7 @@ internal fun TrackRow(
         }
     }
     Row(Modifier.fillMaxWidth().then(rowStyle), verticalAlignment = Alignment.CenterVertically) {
+        if (rank != null) TrackChartRank(rank)
         Artwork(track, Modifier.size(if (libraryStyle) 48.dp else 44.dp), pixels = 128)
         SongText(track, Modifier.weight(1f).padding(start = 12.dp), libraryStyle, selected)
         if (libraryStyle && selected) PlayingIndicator(model.playing, Modifier.padding(start = 8.dp))

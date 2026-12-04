@@ -2,6 +2,9 @@
 // Line-timing and credit rules adapted from Coda's TimedLyricParser.swift and LyricsParser.swift.
 package org.feoearth.coda
 
+import java.text.Normalizer
+import kotlin.math.abs
+
 data class LyricSyllable(val time: Long, val duration: Long, val text: String)
 
 data class LyricLine(
@@ -34,18 +37,54 @@ internal object Lyrics {
     private val yrcSyllable = Regex("""\((\d+),(\d+),\d+\)""")
 
     fun parse(original: String, translation: String = "", timed: String = "", romanization: String = ""): List<LyricLine> {
-        val translations = parseLines(translation).associate { it.time to it.text }
-        val readings = parseLines(romanization).associate { it.time to it.text }
         val basic = parseLines(original).filterNot { isCredit(it.text) }
         val precise = timed.lineSequence().mapNotNull(::parseYrcLine).filterNot { isCredit(it.text) }
             .sortedBy(LyricLine::time).toList()
-        return precise.ifEmpty { basic }.map { line ->
-            val stamp = basic.minByOrNull { kotlin.math.abs(it.time - line.time) }
-                ?.time?.takeIf { kotlin.math.abs(it - line.time) <= 250 }
-            line.copy(translation = translations[line.time] ?: translations[stamp],
-                romanization = readings[line.time] ?: readings[stamp])
+        val primary = precise.ifEmpty { basic }
+        val translations = alignAnnotations(primary, basic, parseLines(translation))
+        val readings = alignAnnotations(primary, basic, parseLines(romanization))
+        return primary.mapIndexed { index, line ->
+            line.copy(translation = translations[index], romanization = readings[index])
         }
     }
+
+    private fun alignAnnotations(primary: List<LyricLine>, original: List<LyricLine>, secondary: List<LyricLine>): Map<Int, String> {
+        if (primary.isEmpty() || secondary.isEmpty()) return emptyMap()
+        fun direct(lines: List<LyricLine>): Map<Int, String> {
+            val aligned = mutableMapOf<Int, String>()
+            var index = 0
+            for (line in secondary) {
+                while (index < lines.lastIndex && abs(lines[index + 1].time - line.time) < abs(lines[index].time - line.time)) index++
+                if (abs(lines[index].time - line.time) <= 750 && line.text != lines[index].text && line.text != "//") {
+                    aligned.putIfAbsent(index, line.text)
+                }
+            }
+            return aligned
+        }
+        val fallback = direct(primary)
+        if (original.isEmpty() || original === primary) return fallback
+        val canonical = mutableMapOf<Int, String>()
+        val normalized = primary.map { normalizeForAlignment(it.text) }
+        var nextIndex = 0
+        for ((index, text) in direct(original)) {
+            val base = original[index]
+            val name = normalizeForAlignment(base.text)
+            val candidates = nextIndex until primary.size
+            val match = candidates.filter { name.isNotEmpty() && normalized[it] == name && abs(primary[it].time - base.time) <= 5000 }
+                .minByOrNull { abs(primary[it].time - base.time) }
+                ?: candidates.filter { primary[it].syllables.isNotEmpty() && abs(primary[it].time - base.time) <= 750 }
+                    .minByOrNull { abs(primary[it].time - base.time) }
+                ?: continue
+            canonical[match] = text
+            nextIndex = match + 1
+        }
+        return fallback.filter { (index, text) ->
+            (index - 1..index + 1).none { canonical[it]?.let(::normalizeForAlignment) == normalizeForAlignment(text) }
+        } + canonical
+    }
+
+    private fun normalizeForAlignment(text: String): String =
+        Normalizer.normalize(text.lowercase(), Normalizer.Form.NFKD).filter(Char::isLetterOrDigit)
 
     private fun parseYrcLine(raw: String): LyricLine? {
         val match = yrcLine.matchEntire(raw.trim()) ?: return null

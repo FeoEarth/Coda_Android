@@ -114,7 +114,8 @@ class AudioDownloadWorker(context: Context, params: WorkerParameters) : Coroutin
         } else {
             val cookies = vault.load()
             if (Netease.account(cookies)?.id != accountID) return failure("账号已切换，请重新开始下载")
-            Netease.download(track, cookies)
+            Netease.configure(applicationContext)
+            Netease.download(track, cookies, AudioQuality.fromWire(inputData.getString("quality")))
         }
         val partial = File(directory, "audio-${resource.md5.lowercase()}-${resource.bytes}.part")
         directory.listFiles().orEmpty().filter { it.name.endsWith(".part") && it != partial }.forEach { it.delete() }

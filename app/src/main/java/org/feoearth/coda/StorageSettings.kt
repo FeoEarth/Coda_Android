@@ -46,21 +46,24 @@ internal data class StorageCapacity(val total: Long, val available: Long) {
 private data class StorageUsage(
     val downloads: Long, val images: Long, val audio: Long, val otherCache: Long, val capacity: StorageCapacity,
     val packageBytes: Long?,
+    val officialAudio: Long,
 ) {
-    val appBytes: Long get() = packageBytes ?: (downloads + images + audio + otherCache)
+    val appBytes: Long get() = packageBytes ?: (downloads + images + audio + officialAudio + otherCache)
 }
 
 private fun storageUsage(context: Context): StorageUsage {
     fun File.bytes() = walkTopDown().filter(File::isFile).sumOf(File::length)
     val images = context.imageLoader.diskCache?.size ?: 0
     val audio = File(context.cacheDir, "qishui-audio").bytes()
+    val officialAudio = File(context.cacheDir, "official-audio").bytes()
     return StorageUsage(
         downloads = File(context.filesDir, "offline").bytes(),
         images = images,
         audio = audio,
-        otherCache = (context.cacheDir.bytes() - images - audio).coerceAtLeast(0),
+        otherCache = (context.cacheDir.bytes() - images - audio - officialAudio).coerceAtLeast(0),
         capacity = StorageCapacity(context.filesDir.totalSpace, context.filesDir.usableSpace),
         packageBytes = packageStorageBytes(context),
+        officialAudio = officialAudio,
     )
 }
 
@@ -86,6 +89,12 @@ internal fun StorageSettingsSection(openDownloads: () -> Unit) {
     var clearing by remember { mutableStateOf(false) }
     var cacheError by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    var confirmAudioClear by remember { mutableStateOf(false) }
+    var showLimits by remember { mutableStateOf(false) }
+    val preferences = remember(context) { Library(context).preferences }
+    var limit by remember(context) {
+        mutableStateOf(if (preferences.getBoolean("automatic-audio-cache", true)) 0 else preferences.getInt("audio-cache-megabytes", 5000))
+    }
     LaunchedEffect(context) { usage = withContext(Dispatchers.IO) { storageUsage(context) } }
     fun size(bytes: Long?): String = bytes?.let { Formatter.formatShortFileSize(context, it) } ?: "—"
 
@@ -130,10 +139,44 @@ internal fun StorageSettingsSection(openDownloads: () -> Unit) {
             SettingsLine("汽水音乐歌曲缓存", size(snapshot?.audio), icon = PlayerIcons.Note)
         }
         SettingsDivider(withIcon = true)
+        SettingsLine("歌曲缓存", size(snapshot?.officialAudio), icon = PlayerIcons.Note, trailing = {
+            TextButton(onClick = { confirmAudioClear = true }, enabled = (snapshot?.officialAudio ?: 0) > 0 && !clearing) { Text("删除") }
+        })
+        SettingsDivider()
+        Box {
+            SettingsLine("歌曲缓存上限", if (limit == 0) "自动" else size(limit.toLong() * 1_000_000), action = { showLimits = true })
+            CodaMenu(showLimits, { showLimits = false }, "歌曲缓存上限") {
+                val choices = (listOf(0, 500, 1000, 2000, 5000, 10_000) + limit).distinct().sorted()
+                choices.forEach { value ->
+                    CodaMenuItem(if (value == 0) "自动" else size(value.toLong() * 1_000_000),
+                        selected = value == limit) {
+                        limit = value
+                        showLimits = false
+                        preferences.edit().putBoolean("automatic-audio-cache", value == 0).apply {
+                            if (value > 0) putInt("audio-cache-megabytes", value)
+                        }.apply()
+                    }
+                }
+            }
+        }
+        SettingsDivider(withIcon = true)
         SettingsLine("其他临时缓存", size(snapshot?.otherCache), icon = PlayerIcons.Folder)
         if (cacheError) Text("清理封面缓存失败", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
     }
+    if (confirmAudioClear) AlertDialog(
+        onDismissRequest = { confirmAudioClear = false }, title = { Text("清除歌曲缓存？") },
+        confirmButton = { TextButton(onClick = {
+            confirmAudioClear = false
+            clearing = true
+            scope.launch {
+                withContext(Dispatchers.IO) { StreamingAudioCache.obtain(context).clear() }
+                usage = withContext(Dispatchers.IO) { storageUsage(context) }
+                clearing = false
+            }
+        }) { Text("清除") } },
+        dismissButton = { TextButton(onClick = { confirmAudioClear = false }) { Text("取消") } },
+    )
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false }, title = { Text("清除封面缓存？") },
         confirmButton = {

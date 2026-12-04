@@ -228,13 +228,30 @@ internal fun CodaMenuDivider() {
 internal fun AudioQualityMenu(
     model: CodaModel, expanded: Boolean, onDismissRequest: () -> Unit, atPlayer: Boolean = false,
 ) {
-    CodaMenu(expanded, onDismissRequest, "播放音质偏好", preferAbove = atPlayer,
+    val track = model.current?.takeIf { atPlayer && it.libraryProvider != null }
+    LaunchedEffect(expanded, track?.id, model.subscriptionSessionVersion) {
+        if (expanded && track != null) model.loadQualityOptions(track)
+    }
+    CodaMenu(expanded, onDismissRequest, if (track == null) "播放音质偏好" else "可用音质", preferAbove = atPlayer,
         alignment = if (atPlayer) Alignment.CenterHorizontally else Alignment.End, width = 194.dp) {
         Column(Modifier.selectableGroup()) {
-            AudioQuality.entries.forEach { quality ->
-                CodaMenuItem(quality.label, selected = quality == model.audioQuality) {
+            CodaMenuItem("优先最高音质", selected = model.alwaysHighestQuality) {
+                onDismissRequest()
+                model.changeAlwaysHighestQuality()
+            }
+            CodaMenuDivider()
+            val options = if (track == null) AudioQuality.entries.map { DetectedQuality(it) } else model.qualityOptions
+            if (options == null && model.qualityError == null) {
+                Text("正在检测歌曲音质", Modifier.padding(14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (track != null && model.qualityError != null) {
+                CodaMenuItem("重新检测音质") { model.loadQualityOptions(track, retry = true) }
+            }
+            if (options?.isEmpty() == true) Text("当前账号暂无可用音质", Modifier.padding(14.dp))
+            options.orEmpty().forEach { option ->
+                CodaMenuItem(option.label, selected = !model.alwaysHighestQuality && option.quality == model.audioQuality) {
                     onDismissRequest()
-                    model.changeAudioQuality(quality)
+                    model.changeAudioQuality(option.quality)
                 }
             }
         }

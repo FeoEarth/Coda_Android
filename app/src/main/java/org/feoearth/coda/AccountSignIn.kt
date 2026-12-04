@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -18,6 +19,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -25,7 +27,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -40,6 +45,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,11 +57,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AccountSignInDialog(model: CodaModel, provider: MusicProvider, dismiss: () -> Unit) {
+internal fun AccountSignInDialog(model: CodaModel, provider: MusicProvider, addOnly: Boolean = false, dismiss: () -> Unit) {
+    val revision = remember(provider) { model.accountSignInRevision }
+    LaunchedEffect(model.accountSignInRevision) {
+        if (addOnly && model.accountSignInRevision != revision) dismiss()
+    }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.padding(horizontal = 20.dp, vertical = 16.dp).widthIn(max = 352.dp).fillMaxWidth(),
             shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
-            AccountSignInContent(model, provider, onCancel = dismiss, modifier = Modifier.fillMaxWidth())
+            AccountSignInContent(model, provider, onCancel = dismiss, modifier = Modifier.fillMaxWidth(), addOnly = addOnly)
         }
     }
 }
@@ -63,8 +73,10 @@ internal fun AccountSignInDialog(model: CodaModel, provider: MusicProvider, dism
 @Composable
 internal fun AccountSignInContent(
     model: CodaModel, provider: MusicProvider, onCancel: () -> Unit,
-    modifier: Modifier = Modifier, enabled: Boolean = true,
+    modifier: Modifier = Modifier, enabled: Boolean = true, addOnly: Boolean = false,
 ) {
+    var channel by remember(provider) { mutableStateOf(QQLoginChannel.QQ) }
+    var phoneLogin by remember(provider) { mutableStateOf(false) }
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val viewportHeight = minHeight
         Column(Modifier.widthIn(max = 320.dp).fillMaxWidth().verticalScroll(rememberScrollState())
@@ -73,10 +85,34 @@ internal fun AccountSignInContent(
             Text("登录${provider.label}", Modifier.semantics { heading() }, fontSize = 22.sp,
                 lineHeight = 28.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             Spacer(Modifier.height(10.dp))
-            if (provider == MusicProvider.Qishui) {
-                QishuiImport(model, enabled)
-            } else {
-                QrSignIn(model, provider, enabled)
+            when (provider) {
+                MusicProvider.Netease -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                        TextButton(enabled = phoneLogin, onClick = {
+                            model.cancelAccountSignIn(provider, adding = true)
+                            phoneLogin = false
+                        }) { Text("扫码登录") }
+                        TextButton(enabled = !phoneLogin, onClick = {
+                            model.cancelAccountSignIn(provider, adding = true)
+                            phoneLogin = true
+                        }) { Text("手机号登录") }
+                    }
+                    if (phoneLogin) NeteasePhoneLogin(model, enabled, addOnly)
+                    else QrSignIn(model, provider, enabled, channel, addOnly)
+                }
+                MusicProvider.QQ -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                        QQLoginChannel.entries.forEach { option ->
+                            TextButton(enabled = option != channel, onClick = {
+                                model.cancelAccountSignIn(provider, adding = true)
+                                channel = option
+                            }) { Text(option.scanner.removeSuffix(" App"), fontSize = 12.sp) }
+                        }
+                    }
+                    QrSignIn(model, provider, enabled, channel, addOnly)
+                }
+                MusicProvider.Qishui -> QishuiImport(model, enabled)
+                else -> QrSignIn(model, provider, enabled, channel, addOnly)
             }
             Spacer(Modifier.height(10.dp))
             TextButton(onClick = onCancel, enabled = enabled) {
@@ -87,19 +123,19 @@ internal fun AccountSignInContent(
 }
 
 @Composable
-private fun QrSignIn(model: CodaModel, provider: MusicProvider, enabled: Boolean) {
+private fun QrSignIn(model: CodaModel, provider: MusicProvider, enabled: Boolean, channel: QQLoginChannel, addOnly: Boolean) {
     val netease = provider == MusicProvider.Netease
     val account = model.providerAccounts[provider]
     val phase = if (netease) model.neteaseQrPhase else account?.qrPhase ?: QrLoginPhase.Idle
     val qrUrl = if (netease) model.loginUrl else account?.qr
     val qrBytes = account?.qrImage
     val status = if (netease) model.accountStatus else account?.status
-    val scanner = if (provider == MusicProvider.QQ) "QQ App" else "${provider.label} App"
+    val scanner = if (provider == MusicProvider.QQ) channel.scanner else "${provider.label} App"
     val colors = MaterialTheme.colorScheme
 
-    LaunchedEffect(provider, enabled) {
-        if (enabled && phase == QrLoginPhase.Idle && model.profileNickname(provider) == null) {
-            model.startQrLogin(provider)
+    LaunchedEffect(provider, enabled, channel, addOnly) {
+        if (enabled && phase == QrLoginPhase.Idle && (addOnly || model.profileNickname(provider) == null)) {
+            model.startQrLogin(provider, channel, addOnly)
         }
     }
     val image = rememberLoginQr(qrUrl, qrBytes)
@@ -132,8 +168,46 @@ private fun QrSignIn(model: CodaModel, provider: MusicProvider, enabled: Boolean
                     else -> status ?: "扫码登录失败"
                 }
                 SignInNote(message, color = colors.error)
-                TextButton(onClick = { model.startQrLogin(provider) }, enabled = enabled) { Text("刷新二维码") }
+                TextButton(onClick = { model.startQrLogin(provider, channel, addOnly) }, enabled = enabled) { Text("刷新二维码") }
             }
+        }
+    }
+}
+
+@Composable
+private fun NeteasePhoneLogin(model: CodaModel, enabled: Boolean, addOnly: Boolean) {
+    var country by remember { mutableStateOf("86") }
+    var phone by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var remaining by remember { mutableStateOf(0) }
+    LaunchedEffect(model.neteaseSmsSentAt) {
+        if (model.neteaseSmsSentAt == 0L) return@LaunchedEffect
+        do {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - model.neteaseSmsSentAt
+            remaining = ((60_999 - elapsed) / 1_000).coerceAtLeast(0).toInt()
+            if (remaining > 0) kotlinx.coroutines.delay(1_000)
+        } while (remaining > 0)
+    }
+    val ready = enabled && !model.loginWorking
+    val valid = country.isNotBlank() && phone.length >= 5
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(country, { country = it.filter(Char::isDigit).take(4) }, Modifier.width(74.dp), label = { Text("区号") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+            OutlinedTextField(phone, { phone = it.filter(Char::isDigit).take(16) }, Modifier.weight(1f), label = { Text("手机号") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(code, { code = it.filter(Char::isDigit).take(8) }, Modifier.weight(1f), label = { Text("验证码") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), singleLine = true)
+            TextButton(enabled = ready && valid && remaining == 0, onClick = { model.sendNeteaseSms(phone, country) }) {
+                Text(if (remaining > 0) "${remaining}s 后重发" else "发送验证码")
+            }
+        }
+        model.accountStatus?.let { SignInNote(it) }
+        Button(onClick = { model.loginNeteaseSms(phone, country, code, addOnly) }, enabled = ready && valid && code.length >= 4,
+            modifier = Modifier.align(Alignment.CenterHorizontally), colors = ButtonDefaults.buttonColors(containerColor = CodaRed)) {
+            Text(if (model.loginWorking) "请稍候" else "登录")
         }
     }
 }

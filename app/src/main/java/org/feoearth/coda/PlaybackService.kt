@@ -57,7 +57,10 @@ internal const val MIX_AUDIO = "coda.audio.mix"
 internal fun Track.mediaItem(): MediaItem = mediaItem(PlaybackAttempt.Official)
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-private fun Track.mediaItem(attempt: PlaybackAttempt): MediaItem {
+internal fun Track.mediaItemFrom(source: Long): MediaItem = mediaItem(PlaybackAttempt.Official, source)
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+private fun Track.mediaItem(attempt: PlaybackAttempt, playbackSource: Long = 0): MediaItem {
     val originalUri = when {
         localUri != null -> Uri.parse(localUri)
         id.startsWith("qq:") -> Uri.Builder().scheme(QQ_SCHEME).authority("song").appendPath(id.removePrefix("qq:"))
@@ -82,6 +85,7 @@ private fun Track.mediaItem(attempt: PlaybackAttempt): MediaItem {
         .setExtras(Bundle().apply {
             putString(TRACK_KEY, toJson().toString())
             putBoolean(PREVIEW_KEY, attempt == PlaybackAttempt.Preview)
+            putLong(PLAYBACK_SOURCE_ID, playbackSource)
         })
         .build()
     return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata).setCustomCacheKey(toJson().toString()).build()
@@ -121,6 +125,7 @@ private fun List<Track>.encoded() = JSONArray(map { it.toJson() }).toString()
 @UnstableApi
 class PlaybackService : MediaLibraryService() {
     private lateinit var player: ExoPlayer
+    private var historyReporter: NeteaseHistoryReporter? = null
     private lateinit var library: Library
     private var session: MediaLibrarySession? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -133,6 +138,8 @@ class PlaybackService : MediaLibraryService() {
         super.onCreate()
         library = Library(this)
         val vault = AccountVault(this)
+        Netease.configure(this)
+        QQMusic.configure(this)
         val device = library.preferences.getString("bodian-device", null) ?: Bodian.deviceID.also {
             library.preferences.edit().putString("bodian-device", it).commit()
         }
@@ -148,11 +155,13 @@ class PlaybackService : MediaLibraryService() {
         Netease.activeAccountID = vault.profile()?.id
         val lx = LxSource(this)
         val qishuiAudio = QishuiAudioCache(cacheDir)
+        val audioCache = StreamingAudioCache.obtain(this)
         val http = OkHttpDataSource.Factory(LxSource.mediaHttpClient).setUserAgent("Coda Android")
-        val source = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, http)) { request ->
+        val source = ResolvingDataSource.Factory(audioCache.factory(DefaultDataSource.Factory(this, http))) { request ->
             val attempt = if (request.uri.scheme in platformSchemes) request.uri.playbackAttempt()
             else PlaybackAttempt.Official
             val quality = AudioQuality.fromWire(library.preferences.getString("audio-quality", null))
+            val highest = library.preferences.getBoolean("always-highest-quality", false)
             if (attempt == PlaybackAttempt.Preview) {
                 val id = request.uri.lastPathSegment?.toLongOrNull() ?: throw TrackUnavailable()
                 request.withUri(Uri.parse(Netease.preview(id).toASCIIString()))
@@ -166,13 +175,32 @@ class PlaybackService : MediaLibraryService() {
                             OfflineLibrary(this).playableFile(it.toString(), id.toString())
                         }
                         if (local != null) request.withUri(Uri.fromFile(local))
-                        else request.withUri(Uri.parse(Netease.stream(id, quality).toASCIIString()))
-                            .withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
+                        else {
+                            val scope = "netease/" + (Netease.activeAccountID ?: "guest")
+                            val cached = if (allowOffline) audioCache.readComplete(request, scope, id.toString(), quality, highest) else null
+                            val input = cached ?: run {
+                                val audio = PlaybackAudioFacts.take(scope, id.toString(), quality, highest)
+                                    ?: Netease.audioResource(id, quality, highest)
+                                PlaybackAudioFacts.set(scope, id.toString(), audio)
+                                audioCache.remember(request, scope, id.toString(), quality, highest, audio)
+                            }
+                            input.withAdditionalHeaders(mapOf("Referer" to "https://music.163.com/"))
+                        }
                     }
                     QQ_SCHEME -> {
                         val mid = request.uri.lastPathSegment ?: throw TrackUnavailable()
-                        request.withUri(Uri.parse(QQMusic.stream(mid, request.uri.getQueryParameter("mediaMid"), quality).toASCIIString()))
-                            .withAdditionalHeaders(mapOf("Referer" to "https://y.qq.com/"))
+                        val scope = "qq/" + (QQMusic.credentials["uin"] ?: "guest")
+                        val cached = if (allowOffline) audioCache.readComplete(request, scope, mid, quality, highest) else null
+                        val input = cached ?: run {
+                            val failed = PlaybackAudioFacts.get(scope, mid)?.tierCode.takeUnless { allowOffline }
+                            if (!allowOffline) QQPlayback.clear()
+                            val audio = PlaybackAudioFacts.take(scope, mid, quality, highest)
+                                ?: QQPlayback.resolve(mid, request.uri.getQueryParameter("mediaMid"),
+                                    if (highest) AudioQuality.HiRes else quality, afterFailure = failed)
+                            PlaybackAudioFacts.set(scope, mid, audio)
+                            audioCache.remember(request, scope, mid, quality, highest, audio)
+                        }
+                        input.withAdditionalHeaders(mapOf("Referer" to "https://y.qq.com/"))
                     }
                     BODIAN_SCHEME -> {
                         val id = request.uri.lastPathSegment ?: throw TrackUnavailable()
@@ -243,7 +271,9 @@ class PlaybackService : MediaLibraryService() {
         if (tracks.isNotEmpty()) {
             val index = library.preferences.getInt("queue-index", 0).coerceIn(tracks.indices)
             val position = library.preferences.getLong("queue-position", 0L).coerceAtLeast(0L)
-            player.setMediaItems(tracks.map(Track::mediaItem), index, position)
+            val origins = library.preferences.getString("queue-sources", "").orEmpty().split(',')
+            player.setMediaItems(tracks.mapIndexed { slot, track -> track.mediaItemFrom(origins.getOrNull(slot)?.toLongOrNull() ?: 0) },
+                index, position)
         }
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
@@ -267,6 +297,7 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         })
+        historyReporter = NeteaseHistoryReporter(this, player)
     }
 
     private fun recoverPlayback(error: ExoPlaybackException, lx: LxSource) {
@@ -294,7 +325,8 @@ class PlaybackService : MediaLibraryService() {
             // Start a fresh MediaSource and resume by time. Mirrors can have different formats and byte offsets.
             val position = if (failedIndex == currentIndex && next == PlaybackAttempt.Preview) 0L
             else player.contentPosition
-            player.replaceMediaItem(failedIndex, track.mediaItem(next))
+            val source = failedItem.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0
+            player.replaceMediaItem(failedIndex, track.mediaItem(next, source))
             player.seekTo(currentIndex, position)
             player.prepare()
         }
@@ -386,8 +418,10 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val tracks = libraryTracks().associateBy(Track::id)
             return Futures.immediateFuture(mediaItems.mapNotNull { item ->
-                (if (controller.packageName == packageName) item.track() ?: tracks[item.mediaId]
-                else tracks[item.mediaId])?.mediaItem()
+                if (controller.packageName == packageName) {
+                    val track = item.track() ?: tracks[item.mediaId]
+                    track?.mediaItemFrom(item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0)
+                } else tracks[item.mediaId]?.mediaItem()
             }.toMutableList())
         }
     }
@@ -396,15 +430,21 @@ class PlaybackService : MediaLibraryService() {
         (library.tracks(Library.FAVORITES) + library.tracks(Library.LOCAL)).distinctBy(Track::id)
 
     private fun saveQueue() {
-        val tracks = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).track() }
+        val items = (0 until player.mediaItemCount).mapNotNull { index ->
+            val item = player.getMediaItemAt(index)
+            item.track()?.let { it to (item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0) }
+        }
         val preview = player.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
-        library.preferences.edit().putString("queue", tracks.encoded())
+        library.preferences.edit().putString("queue", items.map { it.first }.encoded())
+            .putString("queue-sources", items.joinToString(",") { it.second.toString() })
             .putInt("queue-index", player.currentMediaItemIndex)
             .putLong("queue-position", if (preview) 0L else player.currentPosition)
             .apply()
     }
 
     override fun onDestroy() {
+        historyReporter?.close()
+        historyReporter = null
         handler.removeCallbacksAndMessages(null)
         library.preferences.edit().remove("sleep-deadline").apply()
         saveQueue()

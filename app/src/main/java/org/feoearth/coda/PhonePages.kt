@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,14 +51,29 @@ internal enum class PhoneTab(val title: String, val icon: ImageVector) {
 
 internal enum class PhonePage(val title: String) {
     Charts("排行榜"), Playlists("推荐歌单"), ExploreCategory("歌单"), Daily("每日推荐"), Radio("私人漫游"),
+    Trending("近期热播"), Regional("分地区热门"), NewSongs("新歌速递"), Radios("电台"),
+    LikedSuggestions("根据你喜爱的歌曲推荐"), SongSuggestions("根据歌曲为你推荐"),
     CreatedPlaylists("创建的歌单"), SavedPlaylists("收藏的歌单"),
     Favorites("我喜欢的音乐"), LikedSongs("我喜欢的音乐"), Collections("我的收藏"),
     SavedAlbums("收藏的专辑"), FollowedArtists("收藏的歌手"),
     History("本机播放记录"), OnlineHistory("最近播放"), ListeningRank("播放排行"),
     Cloud("音乐云盘"), Files("本地音乐"), Downloads("我的下载");
 
-    fun titleFor(provider: MusicProvider): String =
-        if (this == CreatedPlaylists && provider != MusicProvider.Netease) "我的歌单" else title
+    fun titleFor(provider: MusicProvider): String = when {
+        this == CreatedPlaylists && provider != MusicProvider.Netease -> "我的歌单"
+        this == Daily && provider == MusicProvider.QQ -> "每日 30 首"
+        else -> title
+    }
+
+    internal val recommendation: DiscoveryFeed? get() = when (this) {
+        Trending -> DiscoveryFeed.Trending
+        Regional -> DiscoveryFeed.Regional
+        NewSongs -> DiscoveryFeed.NewSongs
+        Radios -> DiscoveryFeed.Radios
+        LikedSuggestions -> DiscoveryFeed.LikedSuggestions
+        SongSuggestions -> DiscoveryFeed.SongSuggestions
+        else -> null
+    }
 
     val subscriptionKind: CatalogKind? get() = when (this) {
         SavedAlbums -> CatalogKind.Albums
@@ -90,7 +106,7 @@ internal fun PhonePages(
     LaunchedEffect(tabVisible, provider, listeningPeriod, listeningSignedIn, model.subscriptionSessionVersion) {
         if (tabVisible && listeningPeriod != null && listeningSignedIn) model.loadListening(listeningPeriod)
     }
-    val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease }
+    val subscriptionKind = page?.subscriptionKind?.takeIf { provider == MusicProvider.Netease || provider == MusicProvider.QQ }
     LaunchedEffect(tabVisible, subscriptionKind, model.subscriptionSessionVersion) {
         if (tabVisible && subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
     }
@@ -104,6 +120,7 @@ internal fun PhonePages(
     var pendingDeletion by remember(model.subscriptionSessionVersion, page) { mutableStateOf<CloudSong?>(null) }
     LaunchedEffect(tabVisible, page, provider, model.subscriptionSessionVersion) {
         if (tabVisible && page == PhonePage.Cloud && provider == MusicProvider.Netease) model.loadMusicCloud()
+        if (tabVisible && page == PhonePage.Cloud && provider == MusicProvider.QQ) model.loadQQCloud()
     }
     if (tabVisible && page == PhonePage.Cloud) pendingDeletion?.let { song ->
         AlertDialog(
@@ -277,6 +294,25 @@ internal fun PhonePages(
                             listeningRows(model, listeningPeriod)
                         }
                     }
+                    page == PhonePage.Cloud && provider == MusicProvider.QQ -> {
+                        val cloud = model.qqCloud
+                        val tracks = cloud.files.mapNotNull(QQCloudFile::track)
+                        if (model.profileNickname(provider) == null) item {
+                            TextButton(onClick = onAccount) { Text("登录 QQ 音乐后查看") }
+                        } else {
+                            if (cloud.loading || cloud.error || cloud.files.isEmpty()) item {
+                                FeedStatus(cloud.loading, cloud.error, "云盘暂无歌曲") { model.loadQQCloud(refresh = true) }
+                            }
+                            if (tracks.isNotEmpty()) item {
+                                TextButton(onClick = { model.play(tracks, 0) }) { Text("播放全部") }
+                            }
+                            items(cloud.files, key = QQCloudFile::id) { file ->
+                                val track = file.track
+                                if (track == null) MutedText("${file.name} · 未匹配")
+                                else TrackRow(track, model, play = { model.play(tracks, tracks.indexOf(track)) })
+                            }
+                        }
+                    }
                     page == PhonePage.Cloud -> {
                         val cloud = model.musicCloud
                         val snapshot = cloud.snapshot
@@ -318,17 +354,39 @@ internal fun PhonePages(
                             }
                         }
                     }
-                    page == PhonePage.Daily || page == PhonePage.Radio -> {
-                        val feed = if (page == PhonePage.Daily) DiscoveryFeed.Daily else DiscoveryFeed.Radio
+                    page == PhonePage.Daily || page == PhonePage.Radio || page?.recommendation != null -> {
+                        val feed = page?.recommendation ?: if (page == PhonePage.Daily) DiscoveryFeed.Daily else DiscoveryFeed.Radio
                         val discovery = model.discoveryContent(feed)
                         val tracks = discovery.tracks
-                        if (tracks.isEmpty()) item {
-                            FeedStatus(discovery.loading, discovery.error != null, "暂无歌曲") {
+                        if (page == PhonePage.Regional) item { NeteaseRegionPicker(model) }
+                        if (feed == DiscoveryFeed.SongSuggestions) discovery.seed?.let { seed ->
+                            item { MutedText("根据「${seed.title}」为你推荐") }
+                        }
+                        if (feed == DiscoveryFeed.LikedSuggestions && !listeningSignedIn) item {
+                            TextButton(onClick = onAccount) { Text("登录后发现你喜欢的音乐") }
+                        }
+                        if (discovery.entries.isNotEmpty()) catalogRows(discovery.entries, onCollection) {}
+                        if (tracks.isEmpty() && discovery.entries.isEmpty() || discovery.error != null) item {
+                            val empty = when (feed) {
+                                DiscoveryFeed.LikedSuggestions -> if (listeningSignedIn) "收藏一些喜欢的歌曲，发现更多相似音乐" else ""
+                                DiscoveryFeed.SongSuggestions -> "播放一首歌曲，发现更多相似音乐"
+                                else -> "暂无歌曲"
+                            }
+                            FeedStatus(discovery.loading, discovery.error != null, empty) {
                                 model.loadDiscovery(feed, force = true)
                             }
-                        } else {
-                            item { TextButton(onClick = { model.play(tracks, 0) }) { Icon(Icons.Default.PlayArrow, null); Text("播放全部") } }
-                            trackRows(tracks, model)
+                        }
+                        if (tracks.isNotEmpty()) {
+                            val playTrack: (Int) -> Unit = { index ->
+                                if (page == PhonePage.Radio) model.playRadio(tracks, index) else model.play(tracks, index)
+                            }
+                            item { TextButton(onClick = { playTrack(0) }) { Icon(Icons.Default.PlayArrow, null); Text("播放全部") } }
+                            itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+                                TrackRow(track, model, { playTrack(index) },
+                                    remove = if (page == PhonePage.Daily && provider == MusicProvider.Netease) {
+                                        { model.dislikeDaily(track) }
+                                    } else null, removeLabel = "不感兴趣")
+                            }
                         }
                     }
                     page == PhonePage.Files || page == PhonePage.Favorites || page == PhonePage.History -> {
@@ -421,7 +479,8 @@ private fun LazyListScope.homeFeed(
     account: () -> Unit, wide: Boolean = false,
 ) {
     val netease = model.selectedProvider == MusicProvider.Netease
-    val personal = netease && model.account != null
+    val personal = netease && model.account != null || model.selectedProvider == MusicProvider.QQ &&
+        model.profileNickname(MusicProvider.QQ) != null
     val provider = model.selectedProvider
     val signedIn = if (netease) personal else model.providerAccounts[provider]?.nickname != null
     val inset = if (wide) catalogInset(true) else 0.dp
@@ -434,7 +493,7 @@ private fun LazyListScope.homeFeed(
             Button(onClick = account, modifier = Modifier.padding(top = 8.dp)) { Text("登录${provider.label}") }
         }
     }
-    if (personal) item {
+    if (personal && netease) item {
         val radars = model.radarPlaylists
         val columns = maxOf(2, (radars.size + 3) / 2)
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -444,7 +503,8 @@ private fun LazyListScope.homeFeed(
                 items(columns) { column ->
                     Column(Modifier.width(tile), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         when (column) {
-                            0 -> FeatureTile("每日推荐", "根据你的口味每天更新", model.dailyCover, Modifier.fillMaxWidth()) { open(PhonePage.Daily) }
+                            0 -> FeatureTile(PhonePage.Daily.titleFor(provider), "根据你的口味每天更新", model.dailyCover,
+                                Modifier.fillMaxWidth()) { open(PhonePage.Daily) }
                             1 -> FeatureTile("私人漫游", "随机探索", model.favorites.firstOrNull { it.artwork != null }?.artwork,
                                 Modifier.fillMaxWidth()) { open(PhonePage.Radio) }
                             else -> radars.getOrNull(column - 2)?.let { entry ->
@@ -459,7 +519,22 @@ private fun LazyListScope.homeFeed(
             }
         }
     }
-    if (trending != null) {
+    if (personal && provider == MusicProvider.QQ) {
+        item {
+            Row(Modifier.fillMaxWidth().padding(horizontal = inset), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("每日 30 首") { open(PhonePage.Daily) } }
+                TextButton(onClick = { model.startRadio(provider, guess = true) }) { Text("猜你喜欢") }
+                TextButton(onClick = { model.startRadio(provider) }) { Text("私人漫游") }
+            }
+        }
+        val daily = model.discoveryContent(DiscoveryFeed.Daily)
+        item {
+            if (daily.tracks.isEmpty()) FeedStatus(daily.loading, daily.error != null, "暂无歌曲") {
+                model.loadDiscovery(DiscoveryFeed.Daily, force = true)
+            } else CatalogTrackShelf(daily.tracks, model, wide, rowsPerColumn = 3)
+        }
+    }
+    if (trending != null && !netease && provider != MusicProvider.QQ) {
         homeSectionTitle(trending.title, inset) { onCollection(trending) }
         if (model.chartPreview.tracks.isNotEmpty()) {
             val tracks = model.chartPreview.tracks
@@ -467,12 +542,12 @@ private fun LazyListScope.homeFeed(
                 item { CatalogTrackShelf(tracks, model, wide = true, rowsPerColumn = 3, fixedColumnWidth = 357.dp) }
             } else {
                 itemsIndexed(tracks.take(3), key = { _, t -> "preview/${t.id}" }) { i, t ->
-                    TrackRow(t, model, { model.play(tracks, i) })
+                    TrackRow(t, model, { model.play(tracks, i) }, rank = model.chartPreview.ranks[t.id])
                 }
             }
         } else item { FeedStatus(model.chartPreview.loading, model.chartPreview.error != null, "暂无歌曲") { model.loadChartPreview(trending) } }
     }
-    if (netease) {
+    if (netease || provider == MusicProvider.QQ) {
         homeSectionTitle("推荐歌单", inset) { open(PhonePage.Playlists) }
         val discovery = model.discoveryContent(DiscoveryFeed.Playlists)
         val status: @Composable () -> Unit = {
@@ -482,6 +557,16 @@ private fun LazyListScope.homeFeed(
         }
         if (wide) homeCoverShelf(discovery.entries, inset, onCollection, status)
         else catalogRows(discovery.entries.take(4), onCollection, status)
+        homeDiscoveryShelf(model, DiscoveryFeed.Trending, PhonePage.Trending, inset, wide, open, onCollection)
+        if (netease) {
+            item { NeteaseRegionPicker(model) }
+            homeDiscoveryShelf(model, DiscoveryFeed.Regional, PhonePage.Regional, inset, wide, open, onCollection)
+            homeDiscoveryShelf(model, DiscoveryFeed.LikedSuggestions, PhonePage.LikedSuggestions, inset, wide, open, onCollection)
+            homeDiscoveryShelf(model, DiscoveryFeed.SongSuggestions, PhonePage.SongSuggestions, inset, wide, open, onCollection)
+        } else {
+            homeDiscoveryShelf(model, DiscoveryFeed.NewSongs, PhonePage.NewSongs, inset, wide, open, onCollection)
+            if (signedIn) homeDiscoveryShelf(model, DiscoveryFeed.Radios, PhonePage.Radios, inset, wide, open, onCollection)
+        }
     }
     homeSectionTitle("排行榜", inset) { open(PhonePage.Charts) }
     val chartStatus: @Composable () -> Unit = {
@@ -489,6 +574,45 @@ private fun LazyListScope.homeFeed(
     }
     if (wide) homeCoverShelf(model.charts, inset, onCollection, chartStatus)
     else catalogRows(model.charts.take(4), onCollection, chartStatus)
+}
+
+private fun LazyListScope.homeDiscoveryShelf(
+    model: CodaModel, feed: DiscoveryFeed, page: PhonePage, inset: Dp, wide: Boolean,
+    open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit,
+) {
+    val state = model.discoveryContent(feed)
+    homeSectionTitle(state.seed?.let { "根据「${it.title}」为你推荐" } ?: feed.title, inset) { open(page) }
+    val empty: @Composable () -> Unit = {
+        if (feed == DiscoveryFeed.LikedSuggestions && model.account == null) {
+            TextButton(onClick = { open(page) }) { Text("登录后发现你喜欢的音乐") }
+        } else {
+            val message = when (feed) {
+                DiscoveryFeed.LikedSuggestions -> "收藏一些喜欢的歌曲，发现更多相似音乐"
+                DiscoveryFeed.SongSuggestions -> "播放一首歌曲，发现更多相似音乐"
+                else -> "暂无内容"
+            }
+            FeedStatus(state.loading, state.error != null, message) { model.loadDiscovery(feed, force = true) }
+        }
+    }
+    when {
+        state.tracks.isNotEmpty() -> item(key = "feed:${feed.name}") {
+            CatalogTrackShelf(state.tracks, model, wide, rowsPerColumn = 3)
+        }
+        state.entries.isNotEmpty() -> homeCoverShelf(state.entries, inset, onCollection, empty)
+        else -> item { empty() }
+    }
+}
+
+@Composable
+private fun NeteaseRegionPicker(model: CodaModel) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+        items(NeteaseHomeRegion.entries) { region ->
+            TextButton(onClick = { model.selectNeteaseRegion(region) }, enabled = model.neteaseHomeRegion != region) {
+                Text(region.label, color = if (model.neteaseHomeRegion == region) MaterialTheme.colorScheme.primary else
+                    MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
 }
 
 private fun LazyListScope.homeSectionTitle(title: String, inset: Dp, open: () -> Unit) {

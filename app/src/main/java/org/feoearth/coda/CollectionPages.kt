@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -66,7 +68,7 @@ internal fun CollectionScreen(
     }
     val artist = entry.kind == CatalogKind.Artists
     val subscriptionKind = entry.kind.takeIf {
-        entry.provider == MusicProvider.Netease && (it == CatalogKind.Albums || it == CatalogKind.Artists)
+        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ) && (it == CatalogKind.Albums || it == CatalogKind.Artists)
     }
     LaunchedEffect(current, subscriptionKind, model.subscriptionSessionVersion) {
         if (current && subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
@@ -111,7 +113,11 @@ internal fun CollectionScreen(
                             }
                             if (artist) artistSections(model, entry, content.tracks, wide, openRelated, openSection)
                             else catalogTrackList(tracks, model, width, wide,
-                                remove = if (editable) ({ model.changeCloudPlaylist(entry, it, add = false) }) else null)
+                                remove = if (editable) ({ model.changeCloudPlaylist(entry, it, add = false) }) else null,
+                                ranks = content.details.ranks, source = entry.id.takeIf { entry.kind == CatalogKind.Playlists } ?: 0)
+                            if (artist && entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ)) item(key = "similar artists") {
+                                SimilarArtistShelf(entry, wide, openRelated)
+                            }
                         }
                     }
                 }
@@ -219,7 +225,9 @@ private fun CollectionActions(
 ) {
     val subscriptions = subscriptionKind?.let(model::subscriptionContent)
     val playlist = model.canSubscribePlaylist(entry)
-    val saved = if (playlist) model.isPlaylistSubscribed(entry) else subscriptions?.entries?.any { it.id == entry.id } == true
+    val saved = if (playlist) model.isPlaylistSubscribed(entry) else subscriptions?.entries?.any {
+        if (entry.remoteKey != null) it.remoteKey == entry.remoteKey else it.id == entry.id
+    } == true
     val saveLabel = when (entry.kind) {
         CatalogKind.Albums -> "收藏专辑"
         CatalogKind.Artists -> "关注歌手"
@@ -229,6 +237,7 @@ private fun CollectionActions(
     var menu by remember { mutableStateOf(false) }
     var batchDownload by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var rename by remember { mutableStateOf(false) }
     val tabVisible = LocalPhoneTabVisible.current
     if (tabVisible && batchDownload) {
         val download = tracks.filter(model::canDownload)
@@ -245,6 +254,15 @@ private fun CollectionActions(
         )
     }
     if (tabVisible && confirmDelete) DeleteCloudPlaylistDialog(model, entry, onDeleted) { confirmDelete = false }
+    if (tabVisible && rename) {
+        var title by rememberSaveable(entry.id) { mutableStateOf(entry.title) }
+        AlertDialog(onDismissRequest = { rename = false }, title = { Text("重命名歌单") },
+            text = { OutlinedTextField(title, { if (it.length <= 20) title = it }, singleLine = true) },
+            confirmButton = { TextButton(enabled = title.isNotBlank(), onClick = {
+                rename = false
+                model.renameQQPlaylist(entry, title)
+            }) { Text("保存") } }, dismissButton = { TextButton(onClick = { rename = false }) { Text("取消") } })
+    }
 
     DetailActionRow {
         DetailIconButton(
@@ -253,25 +271,34 @@ private fun CollectionActions(
             enabled = (subscriptionKind != null || playlist) && !model.cloudLibraryUpdating && subscriptions?.loading != true,
         ) {
             when {
-                model.account == null -> onAccount()
+                model.profileNickname(entry.provider) == null -> onAccount()
                 subscriptionKind != null && subscriptions?.error != null -> model.loadSubscriptions(subscriptionKind, refresh = true)
                 subscriptionKind != null -> model.toggleSubscription(entry)
-                !model.cloudPlaylistsReady -> model.refreshCloudPlaylists()
+                entry.provider == MusicProvider.Netease && !model.cloudPlaylistsReady -> model.refreshCloudPlaylists()
                 else -> model.togglePlaylistSubscription(entry)
             }
         }
         DetailPrimaryButton("播放", PlayerIcons.Play, Modifier.weight(1f), enabled = tracks.isNotEmpty()) {
-            model.play(tracks, 0)
+            model.play(tracks, 0, source = entry.id.takeIf { entry.kind == CatalogKind.Playlists } ?: 0)
         }
         Box {
-            DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable) { menu = true }
-            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = tabVisible && (downloadable || editable), width = 206.dp) {
+            val heartbeat = entry.provider == MusicProvider.Netease && entry.likedList && tracks.isNotEmpty()
+            DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable || heartbeat) { menu = true }
+            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = tabVisible && (downloadable || editable || heartbeat), width = 206.dp) {
+                if (heartbeat) CodaMenuItem("心动模式", icon = Icons.Default.Favorite) {
+                    menu = false
+                    model.playHeartbeat(entry, tracks.first())
+                }
                 if (downloadable) CodaMenuItem("下载全部", icon = PlayerIcons.Downloads) {
                     menu = false
                     batchDownload = true
                 }
                 if (editable) {
                     if (downloadable) CodaMenuDivider()
+                    if (entry.provider == MusicProvider.QQ) CodaMenuItem("重命名歌单", enabled = !model.cloudLibraryUpdating) {
+                        menu = false
+                        rename = true
+                    }
                     CodaMenuItem("删除歌单", destructive = true, enabled = !model.cloudLibraryUpdating) {
                         menu = false
                         confirmDelete = true

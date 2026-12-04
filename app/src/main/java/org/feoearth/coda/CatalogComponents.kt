@@ -197,6 +197,8 @@ internal fun CatalogTrackShelf(
 
 internal fun LazyListScope.catalogTrackList(
     tracks: List<Track>, model: CodaModel, width: Dp, wide: Boolean, remove: ((Track) -> Unit)? = null,
+    ranks: Map<String, ChartRank> = emptyMap(),
+    source: Long = 0,
 ) {
     val columns = if (wide && width >= 700.dp) 2 else 1
     val rows = (tracks.size + columns - 1) / columns
@@ -208,12 +210,42 @@ internal fun LazyListScope.catalogTrackList(
                 val track = tracks.getOrNull(index)
                 if (track == null) Spacer(Modifier.weight(1f))
                 else Column(Modifier.weight(1f)) {
-                    TrackRow(track, model, { model.play(tracks, index) },
-                        remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true)
+                    TrackRow(track, model, { model.play(tracks, index, source) },
+                        remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true,
+                        rank = ranks[track.id])
                     if (row + 1 < rows && index + 1 < tracks.size) CatalogTrackDivider()
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun TrackChartRank(rank: ChartRank) {
+    val colors = MaterialTheme.colorScheme
+    val change = rank.previous?.minus(rank.position)
+    val direction = rank.growth ?: change?.toDouble() ?: 0.0
+    val note = when {
+        rank.growth != null -> java.text.NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
+            .format(kotlin.math.abs(rank.growth)) + "%"
+        rank.previous == 0 -> "NEW"
+        change == null || change == 0 -> "—"
+        else -> kotlin.math.abs(change).toString()
+    }
+    val marker = if (rank.previous == 0) "" else when {
+        direction > 0 -> "▴"
+        direction < 0 -> "▾"
+        else -> ""
+    }
+    val tint = when {
+        rank.previous == 0 -> colors.primary
+        direction > 0 -> CodaRed
+        direction < 0 -> Color(0xFF278555)
+        else -> colors.onSurfaceVariant
+    }
+    Column(Modifier.widthIn(min = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(rank.position.toString(), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(marker + note, fontSize = 10.sp, color = tint)
     }
 }
 

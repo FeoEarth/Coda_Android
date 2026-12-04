@@ -110,8 +110,26 @@ internal fun ExploreRoot(
             }
             when {
                 keyword.isEmpty() && provider == MusicProvider.Netease -> {
+                    item(key = "catalog sections") {
+                        CatalogExploreLinks(inset, openCategory)
+                    }
                     items(neteaseExploreCategories, key = { "category:$it" }) { category ->
                         ExploreShelf(model, category, inset, { openCategory(category) }, open)
+                    }
+                }
+                keyword.isEmpty() && provider == MusicProvider.QQ -> {
+                    item(key = "qq catalog sections") { CatalogExploreLinks(inset, openCategory) }
+                    item(key = "qq recommendations") {
+                        ExploreShelf(model, "推荐歌单", inset, { openCategory("推荐歌单") }, open)
+                    }
+                    items(model.qqPlaylistCategories, key = QQPlaylistCategory::id) { category ->
+                        val route = "${category.id}/${category.title}"
+                        ExploreShelf(model, route, inset, { openCategory(route) }, open)
+                    }
+                    if (model.qqPlaylistCategories.isEmpty()) item {
+                        TextButton(onClick = model::loadQQCategories, modifier = Modifier.padding(horizontal = inset)) {
+                            Text("重新加载歌单分类")
+                        }
                     }
                 }
                 keyword.isEmpty() -> {
@@ -137,6 +155,14 @@ internal fun ExploreRoot(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CatalogExploreLinks(inset: Dp, open: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = { open("新碟") }) { Text("新碟") }
+        TextButton(onClick = { open("热门歌手") }) { Text("热门歌手") }
     }
 }
 
@@ -189,6 +215,9 @@ private fun LazyListScope.searchResults(
                                 entry.kind == CatalogKind.Albums
                             })
                         }
+                        if (result.data?.nextOffset != null) item(key = "next") {
+                            SearchContinuation(model, keyword, provider, requireNotNull(section.kind), result)
+                        }
                     }
                 }
             } else {
@@ -196,14 +225,27 @@ private fun LazyListScope.searchResults(
                 else catalogGrid(entries, width, inset, open) { entry ->
                     entry.subtitle.takeIf { entry.kind == CatalogKind.Albums }
                 }
+                if (result.data?.nextOffset != null) item(key = "next:${section.name}") {
+                    SearchContinuation(model, keyword, provider, requireNotNull(section.kind), result)
+                }
             }
         }
     }
     val loading = results.values.any { it.loading }
-    val error = results.values.any { it.error != null }
+    val error = results.values.any { it.data == null && it.error != null }
     val empty = results.values.none { !it.data?.tracks.isNullOrEmpty() || !it.data?.entries.isNullOrEmpty() }
     if (loading || error || empty) item {
         FeedStatus(loading, error, "没有找到相关结果") { model.search(keyword, tab, provider) }
+    }
+}
+
+@Composable
+private fun SearchContinuation(model: CodaModel, query: String, provider: MusicProvider, kind: CatalogKind, result: CatalogSearchResult) {
+    if (result.error == null) LaunchedEffect(query, provider, kind, result.data?.nextOffset) {
+        model.loadNextSearch(query, kind, provider)
+    }
+    FeedStatus(result.loadingMore || result.error == null, result.error != null, "") {
+        model.loadNextSearch(query, kind, provider)
     }
 }
 
@@ -218,7 +260,7 @@ private fun ExploreShelf(
     }
     val more = { loadExploreCategory(model, category) }
     Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        CatalogSectionHeader(category, Modifier.padding(start = inset), openCategory)
+        CatalogSectionHeader(category.substringAfter('/'), Modifier.padding(start = inset), openCategory)
         if (state.entries.isEmpty() && state.error) {
             FeedStatus(false, true, "", more)
         } else if (state.entries.isEmpty() && !state.loading) {
@@ -259,7 +301,7 @@ internal fun ExploreCategoryPage(
         if (tabVisible && category != "推荐歌单") model.loadExplorePlaylists(category)
     }
     Column(Modifier.fillMaxSize()) {
-        CatalogBackBar("探索", category, back)
+        CatalogBackBar("探索", category.substringAfter('/'), back)
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val width = maxWidth
             LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = bottom + 16.dp)) {

@@ -16,12 +16,14 @@ internal fun tabletSidebarLibrary(
     } else emptyList()
     val liked = entries.firstOrNull(CatalogEntry::likedList)
     val netease = provider == MusicProvider.Netease
+    val hasCollections = netease || provider == MusicProvider.QQ
     val separatesSaved = provider.separatesSavedPlaylists
     val shortcuts = buildList {
         if (signedIn && (netease || liked != null)) add(PhonePage.LikedSongs)
         if (netease || provider == MusicProvider.Kugou) add(PhonePage.Downloads)
         if (signedIn && provider.hasOnlineHistory) add(PhonePage.OnlineHistory)
-        if (signedIn && netease) {
+        if (signedIn && hasCollections) {
+            if (provider == MusicProvider.QQ) add(PhonePage.ListeningRank)
             add(PhonePage.Collections)
             add(PhonePage.Cloud)
         }
@@ -31,7 +33,7 @@ internal fun tabletSidebarLibrary(
         liked = liked,
         owned = entries.filter { !it.likedList && (!separatesSaved || it.owned) },
         saved = if (separatesSaved) entries.filterNot { it.owned || it.likedList } else emptyList(),
-        canCreate = signedIn && netease,
+        canCreate = signedIn && hasCollections,
     )
 }
 

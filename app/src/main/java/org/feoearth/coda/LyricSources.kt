@@ -70,13 +70,14 @@ internal object LyricSources {
         val id = candidate.id.substringAfter(':', candidate.id)
         val payload = when (source) {
             LyricSource.Netease -> Netease.lyrics(id.toLongOrNull() ?: return emptyList())
-            LyricSource.QQ -> QQMusic.lyrics(id)
+            LyricSource.QQ -> QQMusic.lyrics(id, candidate.providerSongID?.toLongOrNull())
             LyricSource.Kugou -> Kugou.lyrics(id, candidate.mediaMid, candidate.duration, "${candidate.title} ${candidate.artist}")
             LyricSource.Bodian -> Bodian.lyrics(id)
             LyricSource.Qishui -> Qishui.lyrics(id)
             else -> return emptyList()
         }
-        return Lyrics.parse(payload.original, payload.translation, payload.timed, payload.romanization)
+        return if (payload.instrumental) listOf(LyricLine(0, "纯音乐"))
+            else Lyrics.parse(payload.original, payload.translation, payload.timed, payload.romanization)
     }
 
     private fun lrclib(track: Track): List<LyricLine> {

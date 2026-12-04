@@ -1,5 +1,8 @@
 package org.feoearth.coda
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.PersistableBundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -228,11 +232,22 @@ private fun LazyListScope.settingsOverview(
 private fun SettingsAccounts(
     model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
 ) {
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    val saved = model.savedMusicAccounts
+    LaunchedEffect(model, saved) { model.refreshSavedAccountStatuses(saved) }
     SettingsSection("账号管理") {
-        MusicAccountCards(model, selectProvider, manageAccount)
-        SettingsDivider()
         var adding by remember { mutableStateOf(false) }
-        val available = MusicProvider.entries.filter { model.profileNickname(it) == null }
+        var addingProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
+        var removingAccount by remember { mutableStateOf<SavedMusicAccount?>(null) }
+        val managed = listOf(MusicProvider.Netease, MusicProvider.QQ)
+        MusicAccountCards(model, selectProvider, manageAccount, remove = { removingAccount = it })
+        SettingsDivider()
+        if (saved.any { it.provider == model.selectedProvider && it.active }) {
+            SettingsLine("以游客身份浏览", action = { model.switchMusicAccount(model.selectedProvider, null) })
+            SettingsDivider()
+        }
+        val available = MusicProvider.entries.filter { it in managed || model.profileNickname(it) == null }
         Box {
             SettingsLine("添加账号", icon = PlayerIcons.AddAccount, enabled = available.isNotEmpty(), accent = true,
                 trailing = { SettingsMenuArrow() }, action = { adding = true })
@@ -240,15 +255,42 @@ private fun SettingsAccounts(
                 available.forEach { provider ->
                     CodaMenuItem(provider.label) {
                         adding = false
-                        manageAccount(provider)
+                        if (provider in managed) addingProvider = provider else manageAccount(provider)
                     }
                 }
             }
         }
+        SettingsDivider(withIcon = true)
+        SettingsLine("导出登录数据到剪贴板", icon = SettingsIcons.Document, enabled = !model.transferringAccounts && saved.isNotEmpty(),
+            accent = true, action = {
+                model.exportMusicAccounts { data ->
+                    val item = ClipData.newPlainText("Coda 登录数据", data)
+                    item.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                    clipboard.setPrimaryClip(item)
+                }
+            })
+        SettingsDivider(withIcon = true)
+        SettingsLine("从剪贴板导入登录数据", icon = SettingsIcons.Import, enabled = !model.transferringAccounts,
+            accent = true, subtitle = model.accountTransferStatus, action = {
+                model.importMusicAccounts(clipboard.primaryClip?.getItemAt(0)?.text)
+            })
         if (MusicProvider.Qishui in available) {
             SettingsDivider(withIcon = true)
             SettingsLine("导入汽水音乐登录数据", icon = SettingsIcons.Import, accent = true,
                 action = { manageAccount(MusicProvider.Qishui) })
+        }
+        addingProvider?.let { provider ->
+            AccountSignInDialog(model, provider, addOnly = true) {
+                model.cancelAccountSignIn(provider, adding = true)
+                addingProvider = null
+            }
+        }
+        removingAccount?.let { item ->
+            AlertDialog(onDismissRequest = { removingAccount = null }, title = { Text("移除${item.nickname}？") },
+                text = { Text("将清除这台设备上保存的${item.provider.label}登录数据。") },
+                confirmButton = { TextButton(onClick = { model.removeSavedMusicAccount(item); removingAccount = null }) { Text("移除") } },
+                dismissButton = { TextButton(onClick = { removingAccount = null }) { Text("取消") } },
+                icon = { Icon(SettingsIcons.Remove, null) })
         }
     }
 }

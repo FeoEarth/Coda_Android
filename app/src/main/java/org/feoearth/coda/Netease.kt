@@ -2,6 +2,8 @@
 // Ported from Coda's NeteaseCrypto.swift, NeteaseClient.swift, NeteaseAPI.swift and Track.swift.
 package org.feoearth.coda
 
+import android.content.Context
+
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -25,9 +27,12 @@ data class Track(
     val mediaMid: String? = null,
     val providerToken: String? = null,
     val providerSongID: String? = null,
+    val albumId: Long? = null,
+    val fee: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
         .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken).put("providerSongID", providerSongID)
+        .put("albumId", albumId).put("fee", fee)
 
     companion object {
         fun fromJson(json: JSONObject) = Track(
@@ -35,6 +40,7 @@ data class Track(
             json.optString("album"), json.stringOrNull("artwork"), json.optLong("duration"),
             json.stringOrNull("localUri"), json.stringOrNull("mediaMid"), json.stringOrNull("providerToken"),
             json.stringOrNull("providerSongID"),
+            json.optLong("albumId").takeIf { it > 0 }, json.optInt("fee"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -50,10 +56,20 @@ data class Track(
                 album?.optString("name").orEmpty(),
                 artwork,
                 song.optLong("dt", song.optLong("duration")),
+                albumId = album?.optLong("id")?.takeIf { it > 0 },
+                fee = song.optInt("fee"),
             )
         }
     }
 }
+
+internal val Track.libraryProvider: MusicProvider?
+    get() = when {
+        localUri != null -> null
+        id.startsWith("qq:") -> MusicProvider.QQ
+        id.toLongOrNull() != null -> MusicProvider.Netease
+        else -> null
+    }
 
 private fun JSONObject.stringOrNull(key: String): String? =
     if (isNull(key)) null else optString(key).takeIf(String::isNotBlank)
@@ -93,15 +109,16 @@ internal object NeteaseCrypto {
     }
 }
 
-private class NeteaseServiceError(val code: Int) : IOException("网易云音乐请求失败（$code）")
+internal class NeteaseServiceError(val code: Int) : IOException("网易云音乐请求失败（$code）")
 
-internal class TrackUnavailable : IOException("当前平台未提供这首歌的完整音频")
+internal class TrackUnavailable(message: String = "当前平台未提供这首歌的完整音频") : IOException(message)
 
 internal data class TrackLyrics(
     val original: String,
     val translation: String,
     val timed: String,
     val romanization: String,
+    val instrumental: Boolean = false,
 )
 
 enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
@@ -135,6 +152,7 @@ data class CatalogEntry(
     val trackCount: Int = 0,
     val releaseTime: Long = 0,
     val releaseType: String? = null,
+    val isRadio: Boolean = false,
 ) : java.io.Serializable {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
 
@@ -143,9 +161,19 @@ data class CatalogEntry(
     }
 }
 
-internal data class CatalogResults(val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList())
+internal data class CatalogResults(
+    val tracks: List<Track> = emptyList(), val entries: List<CatalogEntry> = emptyList(), val nextOffset: Int? = null,
+) {
+    fun append(page: CatalogResults): CatalogResults {
+        val songs = (tracks + page.tracks).distinctBy(Track::id)
+        val cards = (entries + page.entries).distinctBy { it.remoteKey ?: it.id.toString() }
+        val next = page.nextOffset?.takeIf { it != nextOffset && (songs.size > tracks.size || cards.size > entries.size) }
+        return CatalogResults(songs, cards, next)
+    }
+}
 internal const val ARTIST_ALBUM_PAGE_SIZE = 20
 internal data class CatalogPage(val entries: List<CatalogEntry>, val next: String? = null)
+data class ChartRank(val position: Int, val previous: Int? = null, val growth: Double? = null)
 internal data class CollectionDetails(
     val tracks: List<Track> = emptyList(),
     val title: String? = null,
@@ -156,6 +184,7 @@ internal data class CollectionDetails(
     val albumCount: Int? = null,
     val releaseTime: Long = 0,
     val playCount: Long = 0,
+    val ranks: Map<String, ChartRank> = emptyMap(),
 )
 
 data class NeteaseAccount(val id: Long, val nickname: String, val avatar: String? = null)
@@ -168,6 +197,19 @@ internal object Netease {
     @Volatile
     var activeAccountID: Long? = null
 
+    @Volatile private var installationId: String? = null
+    val deviceId: String get() = installationId ?: fallbackDeviceId
+    private val fallbackDeviceId = java.util.UUID.randomUUID().toString().replace("-", "").uppercase()
+
+    @Synchronized
+    fun configure(context: Context) {
+        if (installationId != null) return
+        val preferences = context.applicationContext.getSharedPreferences("netease-installation", Context.MODE_PRIVATE)
+        installationId = preferences.getString("deviceId", null) ?: fallbackDeviceId.also {
+            preferences.edit().putString("deviceId", it).apply()
+        }
+    }
+
     fun qrKey(): String = request("/login/qrcode/unikey", JSONObject().put("type", 3), emptyMap())
         .stringOrNull("unikey") ?: throw IOException("无法生成登录二维码")
 
@@ -178,6 +220,27 @@ internal object Netease {
         val response = request("/login/qrcode/client/login", JSONObject().put("key", key).put("type", 3),
             emptyMap(), 800..803) { headers -> cookies = authCookies(headers) }
         return LoginPoll(response.getInt("code"), cookies)
+    }
+
+    fun sendSms(phone: String, countryCode: String) {
+        postWebForm("/api/sms/captcha/sent", mapOf("ctcode" to countryCode, "cellphone" to phone,
+            "secrete" to "music_middleuser_pclogin"), emptyMap(), WEB_AGENT)
+    }
+
+    fun loginCellphone(phone: String, countryCode: String, captcha: String): Map<String, String> {
+        var cookies = emptyMap<String, String>()
+        postWebForm("/api/w/login/cellphone", mapOf("type" to "1", "https" to "true", "phone" to phone,
+            "countrycode" to countryCode, "captcha" to captcha, "remember" to "true"), emptyMap(), WEB_AGENT,
+            onHeaders = { cookies = authCookies(it) })
+        if ("MUSIC_U" !in cookies) throw IOException("网易云音乐未返回登录凭证")
+        return cookies
+    }
+
+    fun renewSession(cookies: Map<String, String>): Map<String, String> {
+        if ("MUSIC_U" !in cookies) return cookies
+        var renewed = emptyMap<String, String>()
+        request("/login/token/refresh", JSONObject(), cookies, onHeaders = { renewed = authCookies(it) })
+        return cookies + renewed
     }
 
     fun account(cookies: Map<String, String> = session): NeteaseAccount? {
@@ -326,6 +389,7 @@ internal object Netease {
     private fun postWebForm(
         path: String, form: Map<String, String>, cookies: Map<String, String>,
         userAgent: String = "Mozilla/5.0", allowEmpty: Boolean = false,
+        onHeaders: ((Map<String?, List<String>>) -> Unit)? = null,
     ): JSONObject {
         val connection = URI("https://music.163.com$path").toURL().openConnection() as HttpURLConnection
         try {
@@ -349,6 +413,7 @@ internal object Netease {
             val data = JSONObject(response)
             val code = data.optInt("code", -1)
             if (code != 200) throw NeteaseServiceError(code)
+            onHeaders?.invoke(connection.headerFields)
             return data
         } finally {
             connection.disconnect()
@@ -394,8 +459,9 @@ internal object Netease {
                     cover, CatalogKind.Playlists)
             }.distinctBy { it.id }
 
-    fun dailySongs(cookies: Map<String, String> = session): List<Track> = tracks(
-        request("/v3/discovery/recommend/songs", JSONObject(), cookies).optJSONObject("data")?.optJSONArray("dailySongs"),
+    fun dailySongs(cookies: Map<String, String> = session, refresh: Boolean = false): List<Track> = tracks(
+        request("/v3/discovery/recommend/songs", JSONObject().apply { if (refresh) put("afresh", true) }, cookies)
+            .optJSONObject("data")?.optJSONArray("dailySongs"),
     )
 
     fun personalRadio(cookies: Map<String, String> = session): List<Track> =
@@ -416,13 +482,22 @@ internal object Netease {
         return SearchKeywords.netease(request(path, payload, cookies = emptyMap()), query.isBlank())
     }
 
-    fun search(keyword: String, kind: CatalogKind): CatalogResults {
+    fun search(keyword: String, kind: CatalogKind, offset: Int = 0, limit: Int = 50): CatalogResults {
         val response = request("/cloudsearch/pc", JSONObject().put("s", keyword)
-            .put("type", kind.searchCode).put("limit", 50).put("offset", 0).put("total", true))
+            .put("type", kind.searchCode).put("limit", limit).put("offset", offset).put("total", true))
         val result = response.optJSONObject("result")
         val items = result?.optJSONArray(kind.responseKey)
-        return if (kind == CatalogKind.Songs) CatalogResults(tracks = tracks(items))
-        else CatalogResults(entries = entries(items, kind))
+        val count = items?.length() ?: 0
+        val totalKey = when (kind) {
+            CatalogKind.Songs -> "songCount"
+            CatalogKind.Artists -> "artistCount"
+            CatalogKind.Albums -> "albumCount"
+            CatalogKind.Playlists -> "playlistCount"
+        }
+        val total = result?.optInt(totalKey, -1) ?: -1
+        val next = (offset + count).takeIf { count == limit && (total < 0 || it < total) }
+        return if (kind == CatalogKind.Songs) CatalogResults(tracks = tracks(items), nextOffset = next)
+        else CatalogResults(entries = entries(items, kind), nextOffset = next)
     }
 
     fun charts(): List<CatalogEntry> = entries(request("/toplist", JSONObject()).optJSONArray("list"), CatalogKind.Playlists)
@@ -462,12 +537,12 @@ internal object Netease {
                     albumCount = artist?.optInt("albumSize", -1)?.takeIf { it >= 0 },
                 )
             }
-            CatalogKind.Playlists -> playlistDetails(id, checkActive)
+            CatalogKind.Playlists -> playlistDetails(id, entry.isChart, checkActive)
             CatalogKind.Songs -> CollectionDetails()
         }
     }
 
-    private fun playlistDetails(id: Long, checkActive: () -> Unit): CollectionDetails {
+    private fun playlistDetails(id: Long, chart: Boolean, checkActive: () -> Unit): CollectionDetails {
         val cookies = session
         val playlist = request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0), cookies)
             .optJSONObject("playlist") ?: throw IOException("网易云歌单详情响应不完整")
@@ -479,6 +554,12 @@ internal object Netease {
         return CollectionDetails(
             songs, title = playlist.stringOrNull("name"), subtitle = creator?.stringOrNull("nickname"),
             artwork = playlist.artworkUrl(), avatar = creator?.artworkUrl(), playCount = playlist.optLong("playCount"),
+            ranks = if (chart) playlist.optJSONArray("trackIds").objects().mapIndexedNotNull { index, item ->
+                item.string("id")?.let { key ->
+                    key to ChartRank(index + 1, item.string("lr")?.toIntOrNull()?.let { if (it >= 0) it + 1 else 0 },
+                        item.optDouble("ratio").takeIf(Double::isFinite))
+                }
+            }.toMap() else emptyMap(),
         )
     }
 
@@ -503,12 +584,12 @@ internal object Netease {
         return tracks(body.optJSONArray("songs") ?: throw IOException("网易云歌曲详情响应不完整"))
     }
 
-    private fun tracks(items: JSONArray?): List<Track> =
+    internal fun tracks(items: JSONArray?): List<Track> =
         (0 until (items?.length() ?: 0)).mapNotNull { index ->
             items?.optJSONObject(index)?.takeIf { it.optLong("id") > 0 }?.let(Track::fromNetease)
         }.distinctBy(Track::id)
 
-    private fun entries(
+    internal fun entries(
         items: JSONArray?, kind: CatalogKind, ownerID: Long? = null,
     ): List<CatalogEntry> =
         (0 until (items?.length() ?: 0)).mapNotNull { index ->
@@ -542,33 +623,54 @@ internal object Netease {
 
     fun stream(id: Long): URI = stream(id, AudioQuality.Standard)
 
-    fun stream(id: Long, quality: AudioQuality): URI {
-        for (tier in quality.tiers()) {
+    fun stream(id: Long, quality: AudioQuality): URI = audioResource(id, quality).url
+
+    fun audioResource(id: Long, quality: AudioQuality, highest: Boolean = false): OfficialAudio {
+        val cookies = session
+        val basic = listOf(AudioQuality.HiRes, AudioQuality.Lossless, AudioQuality.Extra, AudioQuality.Higher, AudioQuality.Standard)
+        val candidates = if (highest) basic else listOf(quality) + basic.filter { it < quality }
+        var best: OfficialAudio? = null
+        var failure: Exception? = null
+        for (tier in candidates) {
+            if (best?.quality?.let { it >= tier } == true) break
+            if (session != cookies) throw IOException("网易云账号已切换")
             try {
-                return requestStream(id, tier)
-            } catch (error: TrackUnavailable) {
-                if (tier == AudioQuality.Standard) throw error
+                val item = requestStream(id, tier, cookies)
+                val url = playbackAddress(item, id, preview = false)
+                val bitrate = item.optInt("br").takeIf { it > 0 }
+                val advertised = AudioQuality.entries.firstOrNull { it.wire == item.string("level") }
+                    ?: bitrate?.let { AudioHeader.lossyTier(it) }
+                val codec = item.optString("type").lowercase()
+                val actual = if (advertised == AudioQuality.Lossless || advertised == AudioQuality.HiRes) {
+                    if (codec in setOf("mp3", "aac", "m4a", "ogg", "opus")) AudioHeader.lossyTier(bitrate)
+                    else OfficialAudioProbe.netease(url, bitrate).tier
+                        ?: if (codec in setOf("flac", "alac", "wav")) AudioQuality.Lossless else null
+                } else advertised
+                val candidate = OfficialAudio(NeteaseCdn.preferred(url), actual, item.optLong("size").takeIf { it > 0 }, bitrate,
+                    item.string("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) })
+                if ((best?.quality?.ordinal ?: -2) < (actual?.ordinal ?: -1)) best = candidate
+            } catch (error: IOException) {
+                failure = error
             }
         }
-        throw TrackUnavailable()
+        if (session != cookies) throw IOException("网易云账号已切换")
+        return best ?: throw (failure ?: TrackUnavailable())
     }
 
-    fun preview(id: Long): URI = requestStream(id, AudioQuality.Standard, preview = true)
+    fun preview(id: Long): URI = playbackAddress(requestStream(id, AudioQuality.Standard, session), id, preview = true)
 
-    private fun requestStream(id: Long, quality: AudioQuality, preview: Boolean = false): URI {
+    private fun requestStream(id: Long, quality: AudioQuality, cookies: Map<String, String>): JSONObject {
         val path = "/song/enhance/player/url/v1"
         val payload = JSONObject().put("ids", "[$id]").put("level", quality.wire)
-            .put("encodeType", if (quality >= AudioQuality.Lossless) "flac" else "mp3")
+            .put("encodeType", "flac")
         if (quality == AudioQuality.Spatial) payload.put("immerseType", "c51")
-        val cookies = session
         val response = try {
             request(path, payload, cookies, profile = IOS)
         } catch (error: NeteaseServiceError) {
             if (error.code != -460) throw error
             request(path, payload, cookies, profile = if (cookies.isEmpty()) emptyMap() else DESKTOP)
         }
-        val item = response.optJSONArray("data")?.optJSONObject(0) ?: throw TrackUnavailable()
-        return playbackAddress(item, id, preview)
+        return response.optJSONArray("data").objects().firstOrNull { it.optLong("id") == id } ?: throw TrackUnavailable()
     }
 
     internal fun playbackAddress(item: JSONObject, id: Long, preview: Boolean): URI {
@@ -580,10 +682,10 @@ internal object Netease {
         return mediaUri?.takeIf { it.scheme == "https" && it.host != null } ?: throw TrackUnavailable()
     }
 
-    fun download(track: Track, cookies: Map<String, String>): DownloadResource {
+    fun download(track: Track, cookies: Map<String, String>, quality: AudioQuality = AudioQuality.Standard): DownloadResource {
         val id = track.id.toLongOrNull() ?: throw TrackUnavailable()
         val item = request("/song/enhance/download/url/v1", JSONObject().put("id", id)
-            .put("level", "standard").put("immerseType", "c51"), cookies).optJSONObject("data")
+            .put("level", quality.wire).put("immerseType", "c51"), cookies).optJSONObject("data")
             ?: throw TrackUnavailable()
         val md5 = item.stringOrNull("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) }
             ?: throw TrackUnavailable()
@@ -601,14 +703,37 @@ internal object Netease {
     }
 
     fun lyrics(id: Long): TrackLyrics {
-        val response = request("/song/lyric/v1", JSONObject().put("id", id).put("cp", false)
-            .put("lv", 0).put("tv", 0).put("rv", 0).put("kv", 0).put("yv", 0).put("ytv", 0).put("yrv", 0))
+        val primary = runCatching { request("/song/lyric/v1", JSONObject().put("id", id).put("cp", false)
+            .put("lv", 0).put("tv", 0).put("rv", 0).put("kv", 0).put("yv", 0).put("ytv", 0).put("yrv", 0),
+            profile = IOS + ("osver" to "18.0")) }.getOrNull()
+        val response = primary?.takeIf { it.optBoolean("pureMusic") || !it.optJSONObject("lrc")?.string("lyric").isNullOrBlank() ||
+            !it.optJSONObject("yrc")?.string("lyric").isNullOrBlank() } ?: request("/song/lyric", JSONObject().put("id", id)
+            .put("lv", -1).put("tv", -1).put("rv", -1).put("kv", -1).put("_nmclfl", 1), profile = IOS + ("osver" to "18.0"))
         return TrackLyrics(
             response.optJSONObject("lrc")?.optString("lyric").orEmpty(),
             response.optJSONObject("tlyric")?.optString("lyric").orEmpty(),
             response.optJSONObject("yrc")?.optString("lyric").orEmpty(),
             response.optJSONObject("romalrc")?.optString("lyric").orEmpty(),
+            instrumental = response.optBoolean("pureMusic"),
         )
+    }
+
+    fun qualityOptions(id: Long): List<DetectedQuality> {
+        val data = request("/v3/song/detail", JSONObject().put("c", "[{\"id\":$id}]"))
+            .optJSONArray("songs")?.optJSONObject(0) ?: throw IOException("网易云未返回歌曲规格")
+        return parseQualityOptions(data)
+    }
+
+    internal fun parseQualityOptions(data: JSONObject): List<DetectedQuality> {
+        val duration = data.optLong("dt").takeIf { it > 0 }
+        return listOf("l", "m", "h", "sq", "hr", "je", "sk", "jm").mapIndexedNotNull { index, field ->
+            val item = data.optJSONObject(field) ?: return@mapIndexedNotNull null
+            val rate = item.optInt("br").takeIf { it > 0 }
+            val size = item.optLong("size").takeIf { it > 0 }
+            if (rate == null && size == null) return@mapIndexedNotNull null
+            val estimate = if (size != null && duration != null) (size.toDouble() * 8000 / duration).coerceAtMost(Int.MAX_VALUE.toDouble()).toInt() else null
+            DetectedQuality(AudioQuality.entries[index], rate ?: estimate, rate == null && estimate != null)
+        }
     }
 
     internal fun request(
@@ -620,8 +745,10 @@ internal object Netease {
         onHeaders: ((Map<String?, List<String>>) -> Unit)? = null,
     ): JSONObject {
         payload.put("e_r", false)
+        val now = System.currentTimeMillis()
         val headers = if (profile.isEmpty()) cookies else profile +
-            ("requestId" to "${System.currentTimeMillis()}_0000") + cookies
+            mapOf("requestId" to "%d_%04d".format(java.util.Locale.ROOT, now, (0..9999).random()),
+                "deviceId" to deviceId, "buildver" to (now / 1000).toString(), "__csrf" to "") + cookies
         if (headers.isEmpty()) payload.remove("header") else payload.put("header", JSONObject(headers))
         val connection = URI("https://interface.music.163.com/eapi$path").toURL()
             .openConnection() as HttpURLConnection
@@ -653,6 +780,9 @@ internal object Netease {
         }
     }
 
-    private val DESKTOP = mapOf("os" to "pc", "appver" to "3.1.17.204416", "channel" to "netease")
+    private val DESKTOP = mapOf("os" to "pc", "appver" to "3.1.17.204416", "channel" to "netease",
+        "osver" to "Microsoft-Windows-10-Professional-build-19045-64bit", "versioncode" to "140",
+        "mobilename" to "", "resolution" to "1920x1080")
     private val IOS = mapOf("os" to "ios", "appver" to "9.0.90", "osver" to "16.2", "channel" to "distribution")
+    private const val WEB_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 }

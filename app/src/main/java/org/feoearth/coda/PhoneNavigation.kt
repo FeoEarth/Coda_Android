@@ -8,6 +8,8 @@ internal enum class ArtistSection(val title: String) {
 
 internal data class ArtistSectionDestination(val artist: CatalogEntry, val section: ArtistSection) : Serializable
 
+internal data class QQSongDestination(val mid: String, val id: Long?, val origin: PhoneDestination) : Serializable
+
 internal data class TabletSidebarRoot(val key: String, val depth: Int) : Serializable {
     private companion object {
         const val serialVersionUID = 1L
@@ -22,18 +24,22 @@ internal data class PhoneDestination(
     val exploreCategory: String? = null,
     val artistSection: ArtistSectionDestination? = null,
     val sidebarRoot: TabletSidebarRoot? = null,
+    val qqSong: QQSongDestination? = null,
 ) : Serializable {
     val collections: List<CatalogEntry> get() = ancestors.orEmpty() + listOfNotNull(collection)
-    val depth: Int get() = (if (page != null) 1 else 0) + collections.size + (if (artistSection != null) 1 else 0)
+    val depth: Int get() = (if (page != null) 1 else 0) + collections.size + (if (artistSection != null) 1 else 0) +
+        (qqSong?.let { it.origin.depth + 1 } ?: 0)
     val isSidebarRoot: Boolean get() = sidebarRoot?.depth == depth
     val visibleArtistSection: ArtistSection? get() = artistSection?.takeIf { collection?.matches(it.artist) == true }?.section
     val pageTitle: String? get() = exploreCategory ?: page?.titleFor(collection?.provider ?: MusicProvider.Netease)
-    val pageStateKey: String get() = exploreCategory?.let { "$tab/$page/$it" } ?: "$tab/$page"
+        ?: "歌曲相关内容".takeIf { qqSong != null }
+    val pageStateKey: String get() = qqSong?.let { "$tab/qq-song/${it.mid}/${it.origin.depth}" }
+        ?: exploreCategory?.let { "$tab/$page/$it" } ?: "$tab/$page"
     val collectionStateKey: String? get() = collection?.let { entry ->
         visibleArtistSection?.let { sectionKey(entry, it) } ?: stateKey(entry)
     }
     val collectionStateKeys: List<String> get() = collections.map(::stateKey) +
-        listOfNotNull(artistSection?.let { sectionKey(it.artist, it.section) })
+        listOfNotNull(artistSection?.let { sectionKey(it.artist, it.section) }) + qqSong?.origin?.collectionStateKeys.orEmpty()
 
     private fun stateKey(entry: CatalogEntry) =
         "$pageStateKey/${entry.provider}/${entry.kind}/${entry.id}/${entry.remoteKey}"
@@ -53,6 +59,7 @@ internal data class PhoneDestination(
         val parent = when {
             visibleArtistSection != null -> copy(artistSection = null)
             collection != null -> copy(collection = trail.lastOrNull(), ancestors = trail.dropLast(1).takeIf { it.isNotEmpty() })
+            qqSong != null -> qqSong.origin
             else -> copy(page = null, exploreCategory = null)
         }
         return if (sidebarRoot != null && parent.depth < sidebarRoot.depth) parent.copy(sidebarRoot = null) else parent

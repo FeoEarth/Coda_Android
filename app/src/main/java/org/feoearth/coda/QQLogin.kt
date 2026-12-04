@@ -91,15 +91,8 @@ internal class QQLogin {
         val rpc = envelope.optJSONObject("req")
         val data = rpc?.optJSONObject("data")
         if (envelope.optInt("code", -1) != 0 || rpc.optCode() != 0 || data == null) throw IOException("QQ 音乐拒绝登录")
-        val id = listOf(data.optString("str_musicid"), data.optString("musicid")).firstOrNull {
-            it.matches(Regex("[1-9][0-9]{0,19}"))
-        } ?: throw IOException("QQ 账号无效")
-        val key = data.optString("musickey").takeIf(::validValue) ?: throw IOException("QQ 音乐凭证无效")
-        val account = mutableMapOf("uin" to id, "qqmusic_key" to key, "nickname" to nickname.orEmpty().take(100))
-        for (field in listOf("encryptUin", "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn")) {
-            data.optString(field).takeIf(::validValue)?.let { account[field] = it }
-        }
-        return account
+        return qqLoginCredentials(data, 2, nickname)
+
     }
 
     private fun JSONObject?.optCode(): Int = this?.optInt("code", -1) ?: -1

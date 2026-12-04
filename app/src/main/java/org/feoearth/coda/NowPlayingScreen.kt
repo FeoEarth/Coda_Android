@@ -409,7 +409,7 @@ private fun PlayerTrackInfo(
                 color = Color.White.copy(alpha = .62f), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (track != null) {
-            if (track.localUri == null && track.id.toLongOrNull() != null) {
+            if (track.libraryProvider != null) {
                 PlayerButton(PlayerIcons.PlaylistAdd, "添加到歌单", selected = addSelected, onClick = onAdd)
             }
             val liked = model.favorites.any { it.id == track.id }
@@ -423,7 +423,10 @@ private fun PlayerTrackInfo(
 
 @Composable
 internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color.White) {
+    val openQQSong = LocalOpenQQSong.current
     var menu by remember(track.id) { mutableStateOf(false) }
+    var similar by remember(track.id) { mutableStateOf(false) }
+    if (similar) SimilarSongsDialog(track, model) { similar = false }
     var section by remember(track.id) { mutableStateOf(PlayerMenu.Actions) }
     Box {
         PlayerButton(PlayerIcons.More, PlayerMenu.Actions.title, selected = menu, tint = tint) {
@@ -445,6 +448,14 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
             val disclosure = Icons.AutoMirrored.Filled.KeyboardArrowRight
             when (section) {
                 PlayerMenu.Actions -> {
+                    if (track.libraryProvider == MusicProvider.Netease) {
+                        CodaMenuItem("相似歌曲") { menu = false; similar = true }
+                    } else if (track.libraryProvider == MusicProvider.QQ) {
+                        CodaMenuItem("歌曲相关内容") { menu = false; openQQSong(track) }
+                    }
+                    if (model.personalFmPlaying && track.libraryProvider == MusicProvider.Netease) {
+                        CodaMenuItem("不喜欢这首歌", destructive = true) { menu = false; model.trashRadioSong() }
+                    }
                     CodaMenuItem(PlayerMenu.LyricSource.title, icon = disclosure, subtitle = model.lyricSource.label) {
                         section = PlayerMenu.LyricSource
                     }
@@ -516,22 +527,30 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
 
 @Composable
 private fun PlayerPlaylistPanel(model: CodaModel, track: Track, onNeteaseLogin: () -> Unit, close: () -> Unit) {
+    val provider = track.libraryProvider ?: return
     var query by rememberSaveable(track.id) { mutableStateOf("") }
     var creating by rememberSaveable(track.id) { mutableStateOf(false) }
+    var qqSignIn by rememberSaveable(track.id) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    LaunchedEffect(model.account?.id) {
-        if (model.account != null && !model.cloudPlaylistsReady) model.refreshCloudPlaylists()
+    val nickname = model.profileNickname(provider)
+    val ready = if (provider == MusicProvider.Netease) model.cloudPlaylistsReady else model.providerAccounts[provider]?.playlists?.isNotEmpty() == true
+    val refresh = { if (provider == MusicProvider.Netease) model.refreshCloudPlaylists() else model.refreshProviderAccount(provider) }
+    LaunchedEffect(nickname, provider) {
+        if (nickname != null && !ready) refresh()
+        if (nickname != null) qqSignIn = false
     }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("添加到歌单", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold)
             PlayerButton(Icons.Default.Close, "关闭添加歌单", onClick = close)
         }
-        if (model.account == null) {
-            TextButton(onClick = onNeteaseLogin) { Text("登录网易云音乐") }
+        if (nickname == null) {
+            TextButton(onClick = { if (provider == MusicProvider.Netease) onNeteaseLogin() else qqSignIn = true }) {
+                Text("登录${provider.label}")
+            }
         } else {
             SearchField(query, { query = it }, "搜索歌单", { focus.clearFocus() }, capsule = true)
-            val playlists = model.cloudPlaylists.filter { it.owned && !it.likedList && it.title.contains(query.trim(), true) }
+            val playlists = model.accountPlaylists(provider).filter { it.owned && !it.likedList && it.title.contains(query.trim(), true) }
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 item(key = "create") {
                     TextButton(onClick = { creating = true }, enabled = !model.cloudLibraryUpdating) {
@@ -552,9 +571,9 @@ private fun PlayerPlaylistPanel(model: CodaModel, track: Track, onNeteaseLogin: 
                 }
                 if (playlists.isEmpty()) item {
                     when {
-                        model.cloudPlaylistsReady -> MutedText(if (query.isBlank()) "暂无可编辑歌单" else "没有找到匹配的歌单")
+                        ready -> MutedText(if (query.isBlank()) "暂无可编辑歌单" else "没有找到匹配的歌单")
                         model.loginWorking -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                        else -> TextButton(onClick = model::refreshCloudPlaylists) { Text("重新加载歌单") }
+                        else -> TextButton(onClick = refresh) { Text("重新加载歌单") }
                     }
                 }
             }
@@ -562,7 +581,11 @@ private fun PlayerPlaylistPanel(model: CodaModel, track: Track, onNeteaseLogin: 
             model.cloudLibraryStatus?.let { MutedText(it) }
         }
     }
-    if (creating && model.account != null) CreateCloudPlaylistDialog(model) { creating = false }
+    if (creating && nickname != null) CreateCloudPlaylistDialog(model, provider) { creating = false }
+    if (qqSignIn && nickname == null) AccountSignInDialog(model, provider) {
+        model.cancelAccountSignIn(provider)
+        qqSignIn = false
+    }
 }
 
 @Composable
