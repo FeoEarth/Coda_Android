@@ -177,6 +177,23 @@ class CompatibilityTest {
     }
 
     @Test
+    fun lxQualitySwitchRequestsTheServingScriptsOwnDeclaredToken() {
+        val prelude = java.io.File("src/main/assets/lx-host.js").readText()
+        val script = """
+            lx.on(lx.EVENT_NAMES.request, command => 'https://audio.example.com/' + command.info.type)
+            lx.send(lx.EVENT_NAMES.inited, { sources: { wy: {
+              type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac']
+            } } })
+        """.trimIndent()
+        fun resolve(quality: AudioQuality, exact: Boolean = false) =
+            LxRuntime(prelude, script, "wy", JSONObject().put("songmid", "17")).resolve(quality, exact)?.path
+        assertEquals("/128k", resolve(AudioQuality.Standard))
+        assertEquals("/320k", resolve(AudioQuality.Extra))
+        assertEquals("/flac", resolve(AudioQuality.HiRes))
+        assertEquals(null, resolve(AudioQuality.HiRes, exact = true))
+    }
+
+    @Test
     fun qishuiMp4RestoresAnAuthorizedAudioSample() {
         fun number(value: Int) = java.nio.ByteBuffer.allocate(4).putInt(value).array()
         fun box(type: String, data: ByteArray) = number(data.size + 8) + type.toByteArray() + data

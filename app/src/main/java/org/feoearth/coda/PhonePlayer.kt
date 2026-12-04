@@ -70,7 +70,7 @@ internal fun PhoneDock(
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
                     .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    DockTrackSummary(track, model.playingPreview, openPlayer, Modifier.weight(1f))
+                    DockTrackSummary(track, model.playingPreview, openPlayer, Modifier.weight(1f), capsule = true)
                     DockTransport(model, track != null)
                 }
             }
@@ -114,12 +114,18 @@ internal fun TabletPlayerDock(
 }
 
 @Composable
-private fun DockTrackSummary(track: Track?, preview: Boolean, openPlayer: () -> Unit, modifier: Modifier) {
+private fun DockTrackSummary(track: Track?, preview: Boolean, openPlayer: () -> Unit, modifier: Modifier, capsule: Boolean = false) {
     val colors = MaterialTheme.colorScheme
+    val radius = if (capsule) 6.dp else 7.dp
+    val shape = if (capsule) ContinuousArtworkShape(radius) else RoundedCornerShape(radius)
+    val artwork = Modifier.size(40.dp).then(if (capsule) Modifier.shadow(
+        4.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = .15f), spotColor = Color.Black.copy(alpha = .15f),
+    ) else Modifier)
     Row(modifier.clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
-        .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (track != null) Artwork(track, Modifier.size(40.dp), 7.dp, 128)
-        else Box(Modifier.size(40.dp).background(colors.surfaceVariant, RoundedCornerShape(7.dp)),
+        .padding(start = if (capsule) 4.dp else 0.dp)
+        .padding(vertical = if (capsule) 6.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (track != null) Artwork(track, artwork, radius, 128, continuous = capsule)
+        else Box(artwork.background(colors.surfaceVariant, shape),
             contentAlignment = Alignment.Center) {
             Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
         }

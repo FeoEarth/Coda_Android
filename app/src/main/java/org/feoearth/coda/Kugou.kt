@@ -414,31 +414,100 @@ internal object Kugou {
     fun stream(hash: String, albumAudio: String?, album: String?): URI =
         stream(hash, albumAudio, album, AudioQuality.Standard)
 
-    fun stream(hash: String, albumAudio: String?, album: String?, quality: AudioQuality): URI {
-        if (!hashFormat.matches(hash)) throw TrackUnavailable()
-        val account = credentials
-        val concept = account["token"] != null
-        val user = account["userid"] ?: "0"
-        val params = playbackParams(hash, albumAudio, album, account, if (concept) "3116" else "1005")
-        val tiers = when {
-            quality >= AudioQuality.HiRes -> listOf("high", "flac", "320", "128")
-            quality == AudioQuality.Lossless -> listOf("flac", "320", "128")
-            quality >= AudioQuality.Higher -> listOf("320", "128")
-            else -> listOf("128")
+    fun stream(hash: String, albumAudio: String?, album: String?, quality: AudioQuality): URI =
+        audioResource(hash, albumAudio, album, quality).url
+
+    private val streamTiers = listOf(
+        AudioQuality.HiRes to "high", AudioQuality.Lossless to "flac",
+        AudioQuality.Extra to "320", AudioQuality.Standard to "128",
+    )
+
+    fun audioResource(
+        hash: String, albumAudio: String?, album: String?, quality: AudioQuality, duration: Long = 0,
+    ): OfficialAudio = audioResource(Track("kugou:$hash", "", "", duration = duration,
+        mediaMid = albumAudio, providerToken = album), quality)
+
+    fun audioResource(
+        track: Track, quality: AudioQuality, highest: Boolean = false, rejected: RejectedAudio = RejectedAudio(),
+    ): OfficialAudio {
+        val order = AudioQualityPolicy.order(MusicProvider.Kugou, quality, highest)
+        val candidates = AudioCandidates(order, rejected)
+        val reader = PlaybackReader(track, enrich = order.first() != AudioQuality.Standard)
+        for ((tier, code) in streamTiers) {
+            if (tier !in order) continue
+            val resource = candidates.tryResource { reader.mobile(tier, code, rejected) }
+            candidates.offer(resource, fallback = tier == AudioQuality.Standard)
+            if (candidates.canStop(tier)) break
         }
-        for (tier in tiers) {
-            val mobile = runCatching {
-                request("/v5/url", params + ("quality" to tier), router = "trackercdngz.kugou.com",
-                    account = account, useStandardProfile = !concept)
+        if (!candidates.canStop(order.first())) {
+            candidates.offer(candidates.tryResource { reader.web(rejected) }, fallback = order.last() == AudioQuality.Standard)
+        }
+        reader.checkAccount()
+        return candidates.result()
+    }
+
+    fun qualityOptions(track: Track): List<DetectedQuality> {
+        val reader = PlaybackReader(track, enrich = true)
+        val candidates = AudioCandidates(AudioQualityPolicy.basic, RejectedAudio())
+        val media = streamTiers.mapNotNull { (tier, code) ->
+            candidates.tryResource { reader.mobile(tier, code, RejectedAudio()) }
+        }
+        reader.checkAccount()
+        return media.qualityOptions()
+    }
+
+    private class PlaybackReader(private val track: Track, enrich: Boolean) {
+        private val account = credentials
+        private val concept = account["token"] != null
+        private val hash = track.id.removePrefix("kugou:").takeIf(hashFormat::matches) ?: throw TrackUnavailable()
+        private val metadata = if (enrich && track.qualityHashes.size < streamTiers.size && track.canMatchPlaybackSource()) {
+            runCatching {
+                val matches = search("${track.title} ${track.artist.substringBefore(" / ")}").take(12)
+                matches.firstOrNull { it.mediaMid != null && it.mediaMid == track.mediaMid }
+                    ?: TrackMatch.find(track, matches)
             }.getOrNull()
-            playable(mobile)?.let { return it }
+        } else null
+
+        fun checkAccount() {
+            checkAudioRequest()
+            if (credentials != account) throw IOException("酷狗音乐账号已切换")
         }
-        val web = get("https://wwwapi.kugou.com/yy/index.php", mapOf(
-            "r" to "play/getdata", "hash" to hash.uppercase(Locale.ROOT), "appid" to "1014", "platid" to "4",
-            "mid" to mid, "dfid" to "-", "userid" to user, "token" to account["token"].orEmpty(),
-            "album_id" to album.orEmpty(), "album_audio_id" to albumAudio.orEmpty(),
-        ), mapOf("User-Agent" to webUA, "Referer" to "https://www.kugou.com/"))
-        return playable(web) ?: throw TrackUnavailable()
+
+        fun mobile(tier: AudioQuality, code: String, rejected: RejectedAudio): OfficialAudio? {
+            checkAccount()
+            val files = listOfNotNull(track.qualityHashes[tier.wire], metadata?.qualityHashes?.get(tier.wire), hash).distinct()
+            for (file in files) {
+                val variant = "kugou/$code/$file"
+                if (variant in rejected.variants) continue
+                val params = playbackParams(file, metadata?.mediaMid ?: track.mediaMid, metadata?.providerToken ?: track.providerToken,
+                    account, if (concept) "3116" else "1005")
+                val reply = request("/v5/url", params + ("quality" to code), router = "trackercdngz.kugou.com",
+                    account = account, useStandardProfile = !concept)
+                val audio = checked(reply, variant) ?: continue
+                if (rejected.accepts(audio)) return audio
+            }
+            return null
+        }
+
+        fun web(rejected: RejectedAudio): OfficialAudio? {
+            checkAccount()
+            val variant = "kugou/web/$hash"
+            if (variant in rejected.variants) return null
+            val reply = get("https://wwwapi.kugou.com/yy/index.php", mapOf(
+                "r" to "play/getdata", "hash" to hash.uppercase(Locale.ROOT), "appid" to "1014", "platid" to "4",
+                "mid" to mid, "dfid" to "-", "userid" to account["userid"].orEmpty().ifBlank { "0" },
+                "token" to account["token"].orEmpty(), "album_id" to track.providerToken.orEmpty(),
+                "album_audio_id" to track.mediaMid.orEmpty(),
+            ), mapOf("User-Agent" to webUA, "Referer" to "https://www.kugou.com/"))
+            return checked(reply, variant)
+        }
+
+        private fun checked(response: JSONObject?, variant: String): OfficialAudio? {
+            val url = playable(response) ?: return null
+            val data = response?.optJSONObject("data") ?: response ?: return null
+            val bitrate = bitrateBps(data.first("bitrate", "bit_rate", "Bitrate")?.toLongOrNull())
+            return OfficialAudioProbe.remote(url, "https://www.kugou.com/", track.duration, bitrate)?.copy(tierCode = variant)
+        }
     }
 
     private fun playbackParams(hash: String, albumAudio: String?, album: String?,
@@ -462,12 +531,8 @@ internal object Kugou {
     fun download(track: Track, account: Map<String, String>, quality: AudioQuality): DownloadResource {
         if (account["token"].isNullOrBlank()) throw TrackUnavailable()
         val hash = track.id.removePrefix("kugou:").takeIf(hashFormat::matches) ?: throw TrackUnavailable()
-        val tier = when {
-            quality >= AudioQuality.HiRes -> "high"
-            quality == AudioQuality.Lossless -> "flac"
-            quality >= AudioQuality.Higher -> "320"
-            else -> "128"
-        }
+        val allowed = AudioQualityPolicy.order(MusicProvider.Kugou, quality, alwaysHighest = false)
+        val tier = streamTiers.first { it.first in allowed }.second
         for (appID in listOf("3116", "1005")) {
             val params = playbackParams(hash, track.mediaMid, track.providerToken, account, appID) + ("quality" to tier)
             val envelope = runCatching {
@@ -519,23 +584,36 @@ internal object Kugou {
                 mapOf("r" to "commentsv2/getCommentWithLike", "childrenid" to id, "code" to code,
                     "extdata" to "0", "p" to page.toString(), "pagesize" to "30"), mapOf("User-Agent" to webUA)) },
         )
-        var emptyResponse = false
+        var emptyResponse: CommentsPage? = null
         for (attempt in attempts) {
             val json = runCatching(attempt).getOrNull() ?: continue
             val data = json.optJSONObject("data") ?: json
             val fields = listOf("commentlist", "comments", "list", "comment", "hot_comment", "hot_comments")
-            val items = fields.flatMap { data.optJSONArray(it).objects() }
+            val groups = listOf(data) + fields.mapNotNull(data::optJSONObject)
+            val arrays = groups.flatMap { group -> fields.mapNotNull(group::optJSONArray) }
+            val items = arrays.flatMap { it.objects() }
+            fun author(item: JSONObject): SongComment.Author? {
+                val user = item.optJSONObject("user") ?: item
+                return commentAuthor(user.string("userid", "user_id", "uid"),
+                    item.string("nick", "nickname", "username", "user_name", "author") ?: user.string("nick", "nickname", "username"),
+                    item.string("avatarurl", "avatar_url", "avatar", "user_pic", "headurl")
+                        ?: user.string("avatarurl", "avatar_url", "avatar", "user_pic", "headurl"))
+            }
             val rows = items.mapNotNull { item ->
-                val likes = item.string("praisenum", "like_count", "liked_count", "likes")?.toIntOrNull() ?: 0
-                commentRow(item.string("commentid", "comment_id", "id", "cid"),
-                    item.string("nick", "nickname", "username", "user_name", "author"),
-                    item.string("content", "comment_content", "commentContent", "text"), likes)
+                commentRow(item.string("commentid", "comment_id", "id", "cid"), author(item),
+                    item.string("content", "comment_content", "commentContent", "text"),
+                    item.commentCount("praisenum", "like_count", "liked_count", "likes") ?: 0,
+                    item.commentFlag("liked", "is_liked") == true,
+                    commentTime(item.string("addtime", "add_time", "time", "timestamp", "created_at")),
+                    item.commentReplies("beReplied", "replies", "reply_list") { author(it) }, fallbackName = "酷狗用户")
             }.distinctBy(SongComment::id)
-            if (rows.isNotEmpty()) return CommentsPage(rows, (page + 1).toString().takeIf { rows.size >= 30 })
-            emptyResponse = emptyResponse || fields.any(data::has)
+            val total = (groups + json).firstNotNullOfOrNull { it.commentCount("total", "commenttotal", "comment_total") }
+            val more = groups.firstNotNullOfOrNull { it.commentFlag("more", "hasMore", "has_more") }
+                ?: (total?.let { page * 30L < it } ?: (items.size >= 30))
+            if (rows.isNotEmpty()) return CommentsPage(rows, (page + 1).toString().takeIf { page < 10000 && more }, total)
+            if (arrays.isNotEmpty()) emptyResponse = CommentsPage(emptyList(), null, total)
         }
-        if (emptyResponse) return CommentsPage(emptyList(), null)
-        throw IOException("酷狗评论暂时无法读取")
+        return emptyResponse ?: throw IOException("酷狗评论暂时无法读取")
     }
 
     fun lyrics(hash: String, albumAudio: String?, duration: Long, keyword: String): TrackLyrics {
@@ -603,6 +681,19 @@ internal object Kugou {
             ?: if (duration > 1000) duration else duration * 1000
         val artwork = item.first("pic", "img", "image", "cover", "album_sizable_cover", "sizable_cover")
             ?: album?.first("sizable_cover", "cover") ?: item.optJSONObject("trans_param")?.first("union_cover")
+        val artistLinks = item.rows("authors", "singerinfo").mapNotNull { row ->
+            val name = row.first("author_name", "name", "singername") ?: return@mapNotNull null
+            TrackArtist(name, row.first("author_id", "singerid", "id")?.toLongOrNull() ?: 0L)
+        }
+        val trans = item.optJSONObject("trans_param")
+        val qualityHashes = listOf(
+            AudioQuality.Standard to listOf(audio?.first("hash_128"), item.first("128hash", "hash_128"), trans?.first("ogg_128_hash"), hash),
+            AudioQuality.Extra to listOf(audio?.first("hash_320"), item.first("320hash", "HQFileHash", "HQHash"), trans?.first("ogg_320_hash")),
+            AudioQuality.Lossless to listOf(audio?.first("hash_flac"), item.first("sqhash", "SQFileHash", "flac_hash", "SQHash"), trans?.first("sqhash")),
+            AudioQuality.HiRes to listOf(audio?.first("hash_high"), item.first("hrhash", "high_hash", "ResFileHash", "HiResHash"), trans?.first("high_hash")),
+        ).mapNotNull { (tier, values) ->
+            values.firstOrNull { it != null && hashFormat.matches(it) }?.let { tier.wire to it.lowercase(Locale.ROOT) }
+        }.toMap()
         return Track("kugou:${hash.lowercase(Locale.ROOT)}", title, artist,
             item.first("album_name", "albumname", "AlbumName", "album") ?: album?.first("album_name", "name").orEmpty(),
             https(artwork?.replace("{size}", "300"))?.toASCIIString(),
@@ -610,7 +701,8 @@ internal object Kugou {
             mediaMid = item.first("album_audio_id", "AlbumAudioID") ?: base?.first("album_audio_id")
                 ?: item.first("audio_id", "mixsongid"),
             providerToken = item.first("album_id", "albumid", "AlbumID") ?: base?.first("album_id"),
-            providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"))
+            providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"), qualityHashes = qualityHashes,
+            artists = artistLinks)
     }
 
     private fun request(

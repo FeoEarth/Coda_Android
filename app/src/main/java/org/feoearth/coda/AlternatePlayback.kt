@@ -2,11 +2,8 @@
 // Follows Coda's official → custom → other platforms playback order.
 package org.feoearth.coda
 
-import java.net.URI
 import java.text.Normalizer
 import java.util.Locale
-
-internal data class AlternateStream(val url: URI, val referer: String)
 
 internal object TrackMatch {
     fun find(track: Track, candidates: List<Track>): Track? {
@@ -30,7 +27,7 @@ internal object TrackMatch {
 }
 
 internal object AlternatePlayback {
-    fun resolve(track: Track, provider: MusicProvider, quality: AudioQuality): AlternateStream? {
+    fun match(track: Track, provider: MusicProvider): Track? {
         if (!track.canMatchPlaybackSource()) return null
         val keyword = "${track.title} ${track.artist.substringBefore(" / ")}"
         val matches = when (provider) {
@@ -40,17 +37,7 @@ internal object AlternatePlayback {
             MusicProvider.Bodian -> Bodian.search(keyword, CatalogKind.Songs).tracks
             MusicProvider.Qishui -> emptyList()
         }
-        val candidate = TrackMatch.find(track, matches.take(12)) ?: return null
         if (Thread.currentThread().isInterrupted) return null
-        val id = candidate.id.substringAfter(':', candidate.id)
-        return when (provider) {
-            MusicProvider.Netease -> AlternateStream(Netease.stream(id.toLong(), quality), "https://music.163.com/")
-            MusicProvider.QQ -> AlternateStream(QQMusic.stream(id, candidate.mediaMid, quality), "https://y.qq.com/")
-            MusicProvider.Kugou -> AlternateStream(
-                Kugou.stream(id, candidate.mediaMid, candidate.providerToken, quality), "https://www.kugou.com/",
-            )
-            MusicProvider.Bodian -> AlternateStream(Bodian.stream(id, candidate.providerToken, quality), "https://bodian-oia.kuwo.cn/")
-            MusicProvider.Qishui -> null
-        }
+        return TrackMatch.find(track, matches.take(12))
     }
 }

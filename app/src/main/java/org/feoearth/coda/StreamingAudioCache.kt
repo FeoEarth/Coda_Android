@@ -13,6 +13,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.SimpleCache
 import java.io.File
 import java.io.IOException
@@ -40,12 +41,23 @@ internal class StreamingAudioCache private constructor(context: Context) {
         }
     }
 
-    fun readComplete(request: DataSpec, scope: String, id: String, quality: AudioQuality, highest: Boolean): DataSpec? {
+    fun readComplete(request: DataSpec, scope: String, id: String, quality: AudioQuality, highest: Boolean): Pair<String, OfficialAudio>? {
         val slot = selection(scope, id, quality, highest)
         val key = index.getString(slot, null)?.takeIf { it.startsWith(FILE_PREFIX) } ?: return null
-        val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        val metadata = cache.getContentMetadata(key)
+        val length = ContentMetadata.getContentLength(metadata)
         if (length <= 0 || !cache.isCached(key, 0, length)) return null
-        return request.buildUpon().setKey(key).build()
+        val tier = AudioQuality.parse(metadata.get("coda.tier", "")) ?: return null
+        val spec = metadata.get("coda.mime", "").orEmpty().takeIf(String::isNotBlank)?.let {
+            AudioSpecification(it, metadata.get("coda.sample-rate", 0L).toInt(), metadata.get("coda.bits-per-sample", 0L).toInt(),
+                metadata.get("coda.channels", 0L).toInt())
+        }
+        if (tier.isSpecial && spec == null) return null
+        return key to OfficialAudio(URI(request.uri.toString()), tier,
+            length, metadata.get("coda.bitrate", 0L).toInt().takeIf { it > 0 },
+            fileId = metadata.get("coda.file-id", "").orEmpty().takeIf(String::isNotBlank),
+            tierCode = metadata.get("coda.variant", "").orEmpty().takeIf(String::isNotBlank),
+            estimatedBitrate = metadata.get("coda.bitrate-estimated", 0L) == 1L, specification = spec)
     }
 
     fun remember(request: DataSpec, scope: String, id: String, quality: AudioQuality, highest: Boolean, audio: OfficialAudio): DataSpec {
@@ -53,6 +65,15 @@ internal class StreamingAudioCache private constructor(context: Context) {
         val identity = audio.fileId ?: return resolved
         if (!audio.verified || audio.quality == null) return resolved
         val key = FILE_PREFIX + digest(listOf(scope, id, audio.quality.wire, identity, audio.bytes ?: 0).joinToString("|"))
+        runCatching {
+            val spec = audio.specification
+            cache.applyContentMetadataMutations(key, ContentMetadataMutations()
+                .set("coda.tier", audio.quality.wire).set("coda.bitrate", audio.bitrate?.toLong() ?: 0L)
+                .set("coda.file-id", identity).set("coda.variant", audio.tierCode.orEmpty())
+                .set("coda.mime", spec?.mime.orEmpty()).set("coda.sample-rate", spec?.sampleRate?.toLong() ?: 0L)
+                .set("coda.bits-per-sample", spec?.bitsPerSample?.toLong() ?: 0L).set("coda.channels", spec?.channels?.toLong() ?: 0L)
+                .set("coda.bitrate-estimated", if (audio.estimatedBitrate) 1L else 0L))
+        }
         val slot = selection(scope, id, quality, highest)
         index.edit().putString(slot, key).apply()
         PlaybackAudioFacts.set(scope, id, audio)
@@ -121,8 +142,6 @@ internal class StreamingAudioCache private constructor(context: Context) {
 
 internal object PlaybackAudioFacts {
     private val latest = LinkedHashMap<Pair<String, String>, OfficialAudio>(32, .75f, true)
-    private data class Pending(val quality: AudioQuality, val highest: Boolean, val audio: OfficialAudio, val until: Long)
-    private val pending = mutableMapOf<Pair<String, String>, Pending>()
 
     @Synchronized
     fun set(scope: String, id: String, audio: OfficialAudio) {
@@ -133,15 +152,6 @@ internal object PlaybackAudioFacts {
     @Synchronized
     fun get(scope: String, id: String): OfficialAudio? = latest[scope to id]
 
-    @Synchronized
-    fun offer(scope: String, id: String, quality: AudioQuality, highest: Boolean, audio: OfficialAudio) {
-        pending.entries.removeAll { System.nanoTime() >= it.value.until }
-        pending[scope to id] = Pending(quality, highest, audio, System.nanoTime() + 30_000_000_000)
-    }
-
-    @Synchronized
-    fun take(scope: String, id: String, quality: AudioQuality, highest: Boolean): OfficialAudio? =
-        pending.remove(scope to id)?.takeIf { it.quality == quality && it.highest == highest && System.nanoTime() < it.until }?.audio
 }
 
 @OptIn(UnstableApi::class)

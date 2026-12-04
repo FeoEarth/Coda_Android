@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -150,37 +148,31 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             }
         }
     }
-    LaunchedEffect(tab, page, route.exploreCategory, provider, model.account?.id, model.profileNickname(provider), model.subscriptionSessionVersion) {
-        if (tab == PhoneTab.Home || model.account == null || provider != MusicProvider.Netease) model.loadPersonalHome()
-        if (tab == PhoneTab.Home || page == PhonePage.Charts || (tab == PhoneTab.Explore && provider != MusicProvider.Netease)) {
+    val homeAccount = model.homeAccountState(provider)
+    LaunchedEffect(tab, page, route.exploreCategory, provider, homeAccount, model.subscriptionSessionVersion) {
+        if (!provider.usesRecommendationHome && tab == PhoneTab.Home || page == PhonePage.Charts ||
+            tab == PhoneTab.Explore && provider != MusicProvider.Netease) {
             model.loadCharts(provider)
         }
-        if (provider == MusicProvider.Netease || provider == MusicProvider.QQ) {
+        if (provider.usesRecommendationHome) {
             val feed = when {
                 page == PhonePage.Daily -> DiscoveryFeed.Daily
                 page == PhonePage.Radio -> DiscoveryFeed.Radio
+                page == PhonePage.Regional -> model.neteaseRegionFeed()
                 page == PhonePage.Playlists || route.exploreCategory == "推荐歌单" ||
-                    (page == null && tab != PhoneTab.Library) -> DiscoveryFeed.Playlists
+                    (page == null && tab == PhoneTab.Explore) -> DiscoveryFeed.Playlists
+                page == PhonePage.LikedSuggestions || page == PhonePage.SongSuggestions -> null
                 else -> page?.recommendation
             }
-            if (feed != null) model.loadDiscovery(feed)
-            if (tab == PhoneTab.Home && page == null) {
-                model.loadDiscovery(DiscoveryFeed.Trending)
-                if (provider == MusicProvider.Netease) model.loadDiscovery(DiscoveryFeed.Regional)
-                else {
-                    model.loadDiscovery(DiscoveryFeed.NewSongs)
-                    if (model.profileNickname(provider) != null) {
-                        model.loadDiscovery(DiscoveryFeed.Radios)
-                        model.loadDiscovery(DiscoveryFeed.Daily)
-                    }
-                }
-            }
+            if (feed != null && (feed !in setOf(DiscoveryFeed.Daily, DiscoveryFeed.Radio, DiscoveryFeed.Radios) ||
+                    homeAccount == HomeAccountState.SignedIn)) model.loadDiscovery(feed)
             if (tab == PhoneTab.Explore && page == null && provider == MusicProvider.QQ) model.loadQQCategories()
         }
     }
-    LaunchedEffect(provider, tab, page, model.cloudLikedIDs, model.current?.id, model.subscriptionSessionVersion) {
-        if (provider == MusicProvider.Netease && tab == PhoneTab.Home &&
-            (page == null || page == PhonePage.LikedSuggestions || page == PhonePage.SongSuggestions)) model.loadPersonalSuggestions()
+    val hasProviderLikes = if (provider == MusicProvider.QQ) model.qqLikedIDs.isNotEmpty() else model.cloudLikedIDs.isNotEmpty()
+    LaunchedEffect(provider, tab, page, homeAccount, hasProviderLikes, model.current?.id, model.subscriptionSessionVersion) {
+        if (provider.usesRecommendationHome && tab == PhoneTab.Home &&
+            (page == PhonePage.LikedSuggestions || page == PhonePage.SongSuggestions)) model.loadPersonalSuggestions()
     }
     val exploreRoot = tab == PhoneTab.Explore && route.depth == 0
     val keywordQuery = query.trim()
@@ -434,7 +426,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             }
         }
         PlayerPresentation(model, expanded && mainPresentationsEnabled, if (keyboardVisible) null else playerSource,
-            onNeteaseLogin = { accountProvider = MusicProvider.Netease }) { expanded = false }
+            onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
+                expanded = false
+                openCollection(entry)
+            }) { expanded = false }
         if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
             model, wide = false, selectProvider, manageAccount = { accountProvider = it },
             openDownloads = openSettingsDownloads, dismiss = closeSettings,
@@ -447,7 +442,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             openCollection(it)
         }, onSignOut = resetNavigation) {
             accountProvider = null
-            model.cancelAccountSignIn(account)
+            model.cancelAccountSignIn(account, adding = model.homeAccountState(account) == HomeAccountState.Expired)
         }
     }
 }
@@ -485,7 +480,7 @@ private fun AccountDialog(
     onSignOut: () -> Unit, dismiss: () -> Unit,
 ) {
     val profile = model.profileNickname(provider)
-    if (profile == null) {
+    if (profile == null || model.homeAccountState(provider) == HomeAccountState.Expired) {
         AccountSignInDialog(model, provider, dismiss = dismiss)
         return
     }
@@ -612,6 +607,7 @@ internal fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 internal fun TrackRow(
     track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
     removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false, rank: ChartRank? = null,
+    homeStyle: Boolean = false,
 ) {
     val selected = model.current?.id == track.id
     val trackProvider = track.libraryProvider
@@ -641,7 +637,10 @@ internal fun TrackRow(
         )
     }
     val colors = MaterialTheme.colorScheme
-    val rowStyle = if (libraryStyle) {
+    val rowStyle = if (homeStyle) {
+        Modifier.combinedClickable(onClick = play, onLongClickLabel = "歌曲操作", onLongClick = { actions = true })
+            .height(homeTrackHeight()).padding(horizontal = 12.dp)
+    } else if (libraryStyle) {
         Modifier.combinedClickable(onClick = play, onLongClickLabel = "歌曲操作", onLongClick = { actions = true })
             .heightIn(min = 64.dp).padding(horizontal = 12.dp, vertical = 8.dp)
     } else {
@@ -716,10 +715,22 @@ internal fun TrackRow(
         }
     }
     Row(Modifier.fillMaxWidth().then(rowStyle), verticalAlignment = Alignment.CenterVertically) {
-        if (rank != null) TrackChartRank(rank)
-        Artwork(track, Modifier.size(if (libraryStyle) 48.dp else 44.dp), pixels = 128)
-        SongText(track, Modifier.weight(1f).padding(start = 12.dp), libraryStyle, selected)
-        if (libraryStyle && selected) PlayingIndicator(model.playing, Modifier.padding(start = 8.dp))
+        if (rank != null && !homeStyle) TrackChartRank(rank)
+        val artworkSize = if (homeStyle) homeTrackArtworkSize() else if (libraryStyle) 48.dp else 44.dp
+        Artwork(track, Modifier.size(artworkSize), pixels = 128, continuous = homeStyle)
+        SongText(track, Modifier.weight(1f).padding(start = 12.dp), libraryStyle, selected, homeStyle)
+        if (homeStyle) {
+            Box(Modifier.padding(start = 12.dp).width(if (rank == null) 36.dp else HomeChartRankWidth),
+                contentAlignment = Alignment.Center) {
+                when {
+                    selected -> PlayingIndicator(model.playing, Modifier)
+                    rank != null -> TrackChartRank(rank, homeStyle = true)
+                    track.duration > 0 -> Text(timeText(track.duration), fontSize = 13.sp, lineHeight = 17.sp,
+                        color = colors.onSurfaceVariant.copy(alpha = .74f), maxLines = 1,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"))
+                }
+            }
+        } else if (libraryStyle && selected) PlayingIndicator(model.playing, Modifier.padding(start = 8.dp))
         else if (track.duration > 0) Text(timeText(track.duration), fontSize = if (libraryStyle) 13.sp else 12.sp,
             color = colors.onSurfaceVariant.copy(alpha = if (libraryStyle) .74f else 1f), modifier = Modifier.padding(start = 8.dp))
         if (libraryStyle) menu() else Box {
@@ -732,16 +743,25 @@ internal fun TrackRow(
 }
 
 @Composable
-internal fun SongText(track: Track, modifier: Modifier = Modifier, libraryStyle: Boolean = false, selected: Boolean = false) {
+internal fun SongText(
+    track: Track, modifier: Modifier = Modifier, libraryStyle: Boolean = false, selected: Boolean = false,
+    homeStyle: Boolean = false,
+) {
     val colors = MaterialTheme.colorScheme
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (libraryStyle) 4.dp else 3.dp)) {
         Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = if (homeStyle) LocalTextStyle.current.copy(fontSize = 17.sp, lineHeight = 22.sp, letterSpacing = 0.sp)
+                else LocalTextStyle.current,
             fontWeight = if (libraryStyle) FontWeight.Medium else FontWeight.SemiBold,
             color = if (libraryStyle && selected) colors.primary else LocalContentColor.current)
         val subtitle = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(if (libraryStyle) " - " else " · ")
         if (subtitle.isNotEmpty()) Text(
             subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = if (libraryStyle) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+            style = when {
+                homeStyle -> MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp, letterSpacing = 0.sp)
+                libraryStyle -> MaterialTheme.typography.bodyMedium
+                else -> MaterialTheme.typography.bodySmall
+            },
             color = colors.onSurfaceVariant,
         )
     }
@@ -751,6 +771,7 @@ internal fun SongText(track: Track, modifier: Modifier = Modifier, libraryStyle:
 internal fun Artwork(
     track: Track, modifier: Modifier = Modifier, radius: androidx.compose.ui.unit.Dp = 6.dp, pixels: Int = 384,
     circular: Boolean = false,
+    continuous: Boolean = false,
     placeholder: @Composable () -> Unit = {
         Icon(if (circular) Icons.Default.Person else PlayerIcons.Note, null, Modifier.fillMaxSize(.38f),
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f))
@@ -760,7 +781,9 @@ internal fun Artwork(
         modifier.drawWithCache {
             // Clip the pixels when recording the backdrop too. Android 9 can lose layer outlines on replay.
             val corner = if (circular) size.minDimension / 2 else radius.toPx()
-            val corners = Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(corner))) }
+            val corners = if (continuous && !circular) {
+                ContinuousArtworkShape(radius).createOutline(size, layoutDirection, this).path
+            } else Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(corner))) }
             onDrawWithContent { clipPath(corners) { this@onDrawWithContent.drawContent() } }
         }.background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
@@ -777,117 +800,6 @@ internal fun coverUrl(url: String, pixels: Int): String {
     val parsed = url.toHttpUrlOrNull() ?: return url
     if (!parsed.host.endsWith(".music.126.net")) return url
     return parsed.newBuilder().scheme("https").setQueryParameter("param", "${pixels}y${pixels}").build().toString()
-}
-
-@Composable
-internal fun CommentsPanel(model: CodaModel, track: Track?, onNeteaseLogin: () -> Unit) {
-    if (track == null || track.localUri != null) {
-        CenterMessage { Text("本地歌曲没有平台评论") }
-        return
-    }
-    var hot by rememberSaveable { mutableStateOf(true) }
-    var editor by rememberSaveable(track.id) { mutableStateOf("") }
-    var replying by remember(track.id) { mutableStateOf<SongComment?>(null) }
-    var deleting by remember(track.id) { mutableStateOf<SongComment?>(null) }
-    val netease = track.id.toLongOrNull() != null
-    val editable = netease && model.account != null
-    LaunchedEffect(track.id, hot) { model.loadComments(track, hot) }
-    val saved = model.commentSaved
-    var observed by remember { mutableIntStateOf(saved) }
-    LaunchedEffect(saved) {
-        if (saved != observed) {
-            observed = saved
-            editor = ""
-            replying = null
-        }
-    }
-    deleting?.let { item ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text("删除这条评论？") },
-            text = { Text(item.content) },
-            confirmButton = { TextButton(onClick = {
-                deleting = null
-                model.removeComment(track, item)
-            }) { Text("删除") } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
-        )
-    }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("歌曲评论", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (!track.id.startsWith("kugou:")) CommentSort(hot, !model.commentPosting) { hot = it }
-        }
-        model.commentsError?.let { error ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(error, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = { model.loadComments(track, hot) }) { Text("重试") }
-            }
-        }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 8.dp)) {
-            itemsIndexed(model.comments, key = { _, comment -> comment.id }) { _, item ->
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(item.author, style = MaterialTheme.typography.titleSmall)
-                    Text(item.content, Modifier.padding(top = 4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (editable) {
-                            TextButton(onClick = { model.toggleCommentLike(track, item) }, enabled = !model.commentPosting) {
-                                Text(if (item.liked) "已赞 ${item.likes}" else "点赞 ${item.likes}")
-                            }
-                            TextButton(onClick = { replying = item }, enabled = !model.commentPosting) { Text("回复") }
-                            if (item.owner == model.account?.id) {
-                                TextButton(onClick = { deleting = item }, enabled = !model.commentPosting) { Text("删除") }
-                            }
-                        } else if (item.likes > 0) {
-                            Text("${item.likes} 赞", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 5.dp))
-                        }
-                    }
-                }
-                HorizontalDivider()
-            }
-            item {
-                when {
-                    model.commentsLoading -> CircularProgressIndicator(Modifier.size(23.dp).padding(top = 4.dp))
-                    model.moreComments -> TextButton(onClick = { model.loadComments(track, hot, next = true) }) { Text("加载更多") }
-                    model.comments.isEmpty() && model.commentsError == null -> Text("暂无评论", Modifier.padding(top = 9.dp))
-                }
-            }
-        }
-        if (editable) {
-            replying?.let { comment ->
-                TextButton(onClick = { replying = null }) { Text("回复 ${comment.author} · 取消") }
-            }
-            Row(
-                Modifier.fillMaxWidth().imePadding(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedTextField(editor, { if (it.length <= 500) editor = it }, Modifier.weight(1f),
-                    label = { Text("写评论") }, maxLines = 3, enabled = !model.commentPosting)
-                Button(onClick = { model.sendComment(track, hot, editor, replying) },
-                    enabled = editor.isNotBlank() && !model.commentPosting) { Text("发送") }
-            }
-        } else if (netease) TextButton(onClick = onNeteaseLogin) { Text("登录网易云音乐后发表评论") }
-    }
-}
-
-@Composable
-private fun CommentSort(hot: Boolean, enabled: Boolean, select: (Boolean) -> Unit) {
-    Row(Modifier.width(156.dp).height(44.dp).padding(vertical = 5.dp)
-        .background(Color.Black.copy(alpha = .14f), RoundedCornerShape(8.dp)).padding(3.dp)
-        .selectableGroup()) {
-        listOf(true, false).forEach { option ->
-            val selected = hot == option
-            Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(6.dp))
-                .background(if (selected) Color.White.copy(alpha = .18f) else Color.Transparent)
-                .selectable(selected, enabled = enabled, role = Role.Tab) { select(option) },
-                contentAlignment = Alignment.Center) {
-                Text(if (option) "热门" else "最新", fontSize = 12.sp,
-                    color = Color.White.copy(alpha = if (selected) 1f else .7f))
-            }
-        }
-    }
 }
 
 internal fun timeText(milliseconds: Long): String {

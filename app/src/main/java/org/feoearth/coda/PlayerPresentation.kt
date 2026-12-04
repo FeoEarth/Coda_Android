@@ -38,6 +38,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -92,7 +95,8 @@ internal fun Modifier.playerVerticalDrag(
 
 @Composable
 internal fun PlayerPresentation(
-    model: CodaModel, expanded: Boolean, source: Rect?, onNeteaseLogin: () -> Unit, close: () -> Unit,
+    model: CodaModel, expanded: Boolean, source: Rect?, onNeteaseLogin: () -> Unit,
+    openCollection: (CatalogEntry) -> Unit, close: () -> Unit,
 ) {
     val transition = updateTransition(expanded, label = "Player presentation")
     val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
@@ -107,7 +111,22 @@ internal fun PlayerPresentation(
 
     val dismiss by rememberUpdatedState(close)
     val density = LocalDensity.current
-    val handleBottom = WindowInsets.safeDrawing.getTop(density) + with(density) { 52.dp.toPx() }
+    val direction = LocalLayoutDirection.current
+    val window = LocalWindowInfo.current.containerSize
+    val safe = WindowInsets.safeDrawing
+    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val layout = with(density) {
+        NowPlayingLayout.forWindow(
+            (window.width - safe.getLeft(density, direction) - safe.getRight(density, direction)).coerceAtLeast(0).toDp(),
+            (window.height - safe.getTop(density) - safe.getBottom(density)).coerceAtLeast(0).toDp(), tablet,
+        )
+    }
+    val landscape = layout == NowPlayingLayout.Landscape
+    val handleBottom = safe.getTop(density) + with(density) {
+        (if (landscape) PhoneLandscapePlayerPlan.ContentTop else 34.dp).toPx()
+    }
+    val handleCenter = (window.width + safe.getLeft(density, direction) - safe.getRight(density, direction)) / 2f
+    val handleHalfWidth = with(density) { PhoneLandscapePlayerPlan.HandleTouchWidth.toPx() / 2 }
     val dismissDistance = with(density) { 110.dp.toPx() }
     val predictionDistance = with(density) { 190.dp.toPx() }
     var dragDistance by remember { mutableFloatStateOf(0f) }
@@ -123,7 +142,9 @@ internal fun PlayerPresentation(
     val mask = remember { Path() }
 
     Box(Modifier.fillMaxSize().semantics { paneTitle = "正在播放" }
-        .playerVerticalDrag(true, acceptDown = { expanded && it.y <= handleBottom }, direction = 1,
+        .playerVerticalDrag(true, acceptDown = {
+            expanded && it.y <= handleBottom && (!landscape || abs(it.x - handleCenter) <= handleHalfWidth)
+        }, direction = 1,
             onDrag = {
                 dragging = true
                 dragDistance = it.coerceAtLeast(0f)
@@ -173,7 +194,7 @@ internal fun PlayerPresentation(
             }
         }) {
             val moving = transition.isRunning || transition.currentState != transition.targetState || dragging
-            PlayerScreen(model, expanded, moving, dismiss, onNeteaseLogin)
+            PlayerScreen(model, expanded, moving, dismiss, onNeteaseLogin, openCollection)
         }
     }
 }

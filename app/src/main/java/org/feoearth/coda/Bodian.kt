@@ -144,25 +144,64 @@ internal object Bodian {
 
     fun stream(id: String, freeSign: String?): URI = stream(id, freeSign, AudioQuality.Standard)
 
-    fun stream(id: String, freeSign: String?, quality: AudioQuality): URI {
-        require(numericID.matches(id))
-        val allowed = mapOf("musicId" to id, "freeSign" to freeSign.orEmpty().take(4096))
-        val account = credentials
-        val right = data("play/music/v2/checkRight", allowed, account, signed = true).optInt("status", -1)
-        if (right == 3 || right == 7 || right == -1) throw TrackUnavailable()
-        val tiers = when {
-            quality >= AudioQuality.Lossless -> listOf("flac" to "2000kflac", "mp3" to "320kmp3", "mp3" to "128kmp3")
-            quality >= AudioQuality.Extra -> listOf("mp3" to "320kmp3", "mp3" to "128kmp3")
-            else -> listOf("mp3" to "128kmp3")
+    fun stream(id: String, freeSign: String?, quality: AudioQuality): URI = audioResource(id, freeSign, quality).url
+
+    private val streamTiers = listOf(
+        AudioQuality.Lossless to ("flac" to "2000kflac"),
+        AudioQuality.Extra to ("mp3" to "320kmp3"),
+        AudioQuality.Standard to ("mp3" to "128kmp3"),
+    )
+
+    fun audioResource(
+        id: String, freeSign: String?, quality: AudioQuality, duration: Long = 0,
+        highest: Boolean = false, rejected: RejectedAudio = RejectedAudio(),
+    ): OfficialAudio {
+        val order = AudioQualityPolicy.order(MusicProvider.Bodian, quality, highest)
+        val reader = PlaybackReader(id, freeSign, duration)
+        val candidates = AudioCandidates(order, rejected)
+        for ((tier, encoding) in streamTiers) {
+            if (tier !in order || "bodian/${encoding.second}" in rejected.variants) continue
+            candidates.offer(candidates.tryResource { reader.read(encoding) }, fallback = tier == AudioQuality.Standard)
+            if (candidates.canStop(tier)) break
         }
-        for ((format, rate) in tiers) {
+        reader.checkAccount()
+        return candidates.result()
+    }
+
+    fun qualityOptions(id: String, freeSign: String?, duration: Long): List<DetectedQuality> {
+        val reader = PlaybackReader(id, freeSign, duration)
+        val candidates = AudioCandidates(AudioQualityPolicy.basic, RejectedAudio())
+        val media = streamTiers.mapNotNull { (_, encoding) -> candidates.tryResource { reader.read(encoding) } }
+        reader.checkAccount()
+        return media.qualityOptions()
+    }
+
+    private class PlaybackReader(id: String, freeSign: String?, val duration: Long) {
+        private val account = credentials
+        private val allowed = mapOf("musicId" to id, "freeSign" to freeSign.orEmpty().take(4096))
+
+        init {
+            if (!numericID.matches(id)) throw TrackUnavailable()
+            val right = data("play/music/v2/checkRight", allowed, account, signed = true).optInt("status", -1)
+            if (right in setOf(-1, 3, 7)) throw TrackUnavailable()
+        }
+
+        fun checkAccount() {
+            checkAudioRequest()
+            if (credentials != account) throw IOException("波点音乐账号已切换")
+        }
+
+        fun read(encoding: Pair<String, String>): OfficialAudio? {
+            checkAccount()
+            val (format, rate) = encoding
             val audio = data("play/music/v2/audioUrl", allowed + mapOf(
                 "devId" to deviceID, "format" to format, "br" to rate,
             ), account, signed = true)
-            val uri = audio.text("audioHttpsUrl") ?: audio.text("audioUrl") ?: continue
-            safeHttps(uri)?.let { return it }
+            val url = safeHttps(audio.text("audioHttpsUrl") ?: audio.text("audioUrl") ?: return null) ?: return null
+            val bitrate = bitrateBps(audio.text("bitrate")?.toLongOrNull())
+            return OfficialAudioProbe.remote(url, "https://bodian-oia.kuwo.cn/", duration, bitrate)
+                ?.copy(tierCode = "bodian/$rate")
         }
-        throw TrackUnavailable()
     }
 
     fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {
@@ -170,12 +209,20 @@ internal object Bodian {
         val path = if (hot) "/api/comments/v3/hot" else "/api/comments/v3/new"
         val body = call(path, mapOf("moduleType" to "2", "moduleId" to id,
             "pn" to page.toString(), "rn" to "30"), platform = "android").optJSONObject("data")
-        val items = body?.optJSONArray("comment_list").objects()
-        val rows = items.mapNotNull { item ->
-            commentRow(item.string("id"), item.string("nickname") ?: item.optJSONObject("userInfo")?.string("nickname"),
-                item.string("content"), item.optInt("likeCount"))
+            ?: throw IOException("波点评论暂时无法读取")
+        val items = body.optJSONArray("comment_list").objects()
+        fun author(item: JSONObject): SongComment.Author? {
+            val user = item.optJSONObject("userInfo") ?: item.optJSONObject("user") ?: item
+            return commentAuthor(user.string("userId", "uid"), item.string("nickname") ?: user.string("nickname"),
+                item.string("headImg") ?: user.string("headImg", "avatarUrl"))
         }
-        return CommentsPage(rows, (page + 1).toString().takeIf { items.isNotEmpty() && body?.optBoolean("more") == true })
+        val rows = items.mapNotNull { item ->
+            commentRow(item.string("id"), author(item), item.string("content"), item.commentCount("likeCount") ?: 0,
+                item.commentFlag("liked", "isLiked") == true, commentTime(item.string("createTime")),
+                item.commentReplies("beReplied", "replyList") { author(it) }, fallbackName = "波点音乐用户")
+        }
+        return CommentsPage(rows, (page + 1).toString().takeIf { items.isNotEmpty() && body.commentFlag("more") == true },
+            body.commentCount("comment_total"))
     }
 
     fun lyrics(id: String): TrackLyrics {
@@ -244,10 +291,14 @@ internal object Bodian {
     private fun song(item: JSONObject): Track? {
         val id = item.text("id")?.takeIf(numericID::matches) ?: return null
         val title = item.text("songName") ?: item.text("name") ?: return null
-        val artists = item.rows("artists").mapNotNull { it.text("name") }.joinToString(" / ")
-        return Track("bodian:$id", title, artists.ifBlank { item.optString("artist") }, item.optString("album"),
+        val artists = item.rows("artists").mapNotNull { row ->
+            row.text("name")?.let { TrackArtist(it, (row.text("id") ?: row.text("artistId"))?.toLongOrNull() ?: 0L) }
+        }
+        val artistNames = artists.joinToString(" / ", transform = TrackArtist::name).ifBlank { item.optString("artist") }
+        return Track("bodian:$id", title, artistNames, item.optString("album"),
             image(item.text("albumPic")), item.optLong("duration").coerceAtLeast(0L) * 1000,
-            providerToken = (item.text("freeSign") ?: item.text("fsig"))?.take(4096))
+            providerToken = (item.text("freeSign") ?: item.text("fsig"))?.take(4096),
+            albumId = item.text("albumId")?.toLongOrNull(), artists = artists)
     }
 
     private fun entry(item: JSONObject, kind: CatalogKind, source: Int? = null): CatalogEntry? {

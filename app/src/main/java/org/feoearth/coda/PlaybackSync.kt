@@ -134,7 +134,7 @@ internal object HandoffCodec {
     fun uuid(value: String): Boolean = value.length == 36 && runCatching { UUID.fromString(value) }.isSuccess
 }
 
-internal data class PortableSettings(val quality: AudioQuality, val translation: Boolean)
+internal data class PortableSettings(val quality: AudioQuality, val translation: Boolean, val alwaysHighest: Boolean = false)
 
 internal data class SettingRevision(val counter: Long, val deviceID: String) : Comparable<SettingRevision> {
     override fun compareTo(other: SettingRevision): Int =
@@ -153,6 +153,7 @@ internal data class SettingRevision(val counter: Long, val deviceID: String) : C
 
 internal object PortableSettingsCodec {
     const val QUALITY = "settings.audioQuality"
+    const val HIGHEST_QUALITY = "settings.alwaysHighestAudioQuality"
     const val TRANSLATION = "settings.showLyricsTranslation"
 
     fun encode(value: Any, revision: SettingRevision): JSONObject {
@@ -170,7 +171,7 @@ internal object PortableSettingsCodec {
         val value = edit?.optJSONObject("value") ?: return null
         val parsed = when (key) {
             QUALITY -> value.optJSONObject("string")?.opt("_0")?.takeIf { it is String && AudioQuality.entries.any { tier -> tier.wire == it } }
-            TRANSLATION -> value.optJSONObject("boolean")?.opt("_0")?.takeIf { it is Boolean }
+            HIGHEST_QUALITY, TRANSLATION -> value.optJSONObject("boolean")?.opt("_0")?.takeIf { it is Boolean }
             else -> null
         } ?: return null
         return revision to parsed
@@ -268,7 +269,7 @@ internal class PlaybackSync(private val context: Context) {
         val devices = directory(root(), "Devices")
         val freshest = mutableMapOf<String, Pair<SettingRevision, Any>>()
         var observed = preferences.getLong("sync-counter", 0L)
-        val keys = listOf(PortableSettingsCodec.QUALITY, PortableSettingsCodec.TRANSLATION)
+        val keys = listOf(PortableSettingsCodec.QUALITY, PortableSettingsCodec.HIGHEST_QUALITY, PortableSettingsCodec.TRANSLATION)
         for (device in devices.listFiles()) {
             if (!device.isDirectory || !HandoffCodec.uuid(device.name.orEmpty())) continue
             val pointer = device.findFile("preferences.json") ?: device.findFile("preferences.previous.json") ?: continue
@@ -287,6 +288,7 @@ internal class PlaybackSync(private val context: Context) {
         if (observed !in 0 until Long.MAX_VALUE) throw IOException("同步版本无效")
         val counter = SettingRevision(observed + 1, deviceID)
         val values = mapOf(PortableSettingsCodec.QUALITY to local.quality.wire,
+            PortableSettingsCodec.HIGHEST_QUALITY to local.alwaysHighest,
             PortableSettingsCodec.TRANSLATION to local.translation)
         val fields = JSONObject()
         for ((key, value) in values) {
@@ -303,7 +305,10 @@ internal class PlaybackSync(private val context: Context) {
             ?.second as? String
         val translation = PortableSettingsCodec.decode(PortableSettingsCodec.TRANSLATION,
             fields.optJSONObject(PortableSettingsCodec.TRANSLATION))?.second as? Boolean
-        return PortableSettings(AudioQuality.fromWire(quality), translation ?: local.translation)
+        val highest = PortableSettingsCodec.decode(PortableSettingsCodec.HIGHEST_QUALITY,
+            fields.optJSONObject(PortableSettingsCodec.HIGHEST_QUALITY))?.second as? Boolean
+        return PortableSettings(AudioQuality.parse(quality) ?: local.quality, translation ?: local.translation,
+            highest ?: local.alwaysHighest)
     }
 
     private fun replaceRecord(parent: DocumentFile, name: String, json: JSONObject) {

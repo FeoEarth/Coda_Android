@@ -14,10 +14,11 @@ internal object QQPlayback {
     private data class Tier(val prefix: String, val ext: String, val field: String, val quality: AudioQuality)
     private val standard = Tier("M500", "mp3", "size_128mp3", AudioQuality.Standard)
     private val aac = Tier("C400", "m4a", "size_96aac", AudioQuality.Standard)
+    private val higher = Tier("O600", "ogg", "size_192ogg", AudioQuality.Higher)
     private val extra = Tier("M800", "mp3", "size_320mp3", AudioQuality.Extra)
     private val lossless = Tier("F000", "flac", "size_flac", AudioQuality.Lossless)
     private val hires = Tier("RS01", "flac", "size_hires", AudioQuality.HiRes)
-    private val tiers = listOf(standard, extra, lossless, hires)
+    private val tiers = listOf(hires, lossless, extra, higher, standard, aac)
     private val guid = (1_000_000_000L..9_999_999_999L).random().toString()
     private val midPattern = Regex("[A-Za-z0-9]{1,32}")
     private val cdns = listOf("https://isure.stream.qqmusic.qq.com/", "https://dl.stream.qqmusic.qq.com/",
@@ -74,9 +75,9 @@ internal object QQPlayback {
 
     fun lookupSongId(mid: String): Long? = detail(mid, QQMusic.credentials)?.id
 
-    fun resolve(mid: String, mediaMid: String?, quality: AudioQuality, afterFailure: String? = null): OfficialAudio {
+    fun resolve(mid: String, mediaMid: String?, quality: AudioQuality, highest: Boolean = false, rejected: RejectedAudio = RejectedAudio()): OfficialAudio {
         val account = QQMusic.credentials
-        val first = resolveOnce(mid, mediaMid, quality, account, afterFailure)
+        val first = resolveOnce(mid, mediaMid, quality, highest, account, rejected)
         first.audio?.let { return it }
         val login = first.login
         if (login != null) {
@@ -86,7 +87,7 @@ internal object QQPlayback {
             }
             if (status == AccountValidity.Expired) {
                 if (QQMusic.credentials == account && QQMusic.renewSession(force = true)) {
-                    resolveOnce(mid, mediaMid, quality, QQMusic.credentials, afterFailure).audio?.let { return it }
+                    resolveOnce(mid, mediaMid, quality, highest, QQMusic.credentials, rejected).audio?.let { return it }
                 }
                 throw TrackUnavailable("QQ 音乐登录已过期，请重新扫码登录")
             }
@@ -95,61 +96,79 @@ internal object QQPlayback {
         throw TrackUnavailable()
     }
 
-    private fun resolveOnce(mid: String, mediaMid: String?, quality: AudioQuality, session: Map<String, String>, afterFailure: String?): Answer {
+    private fun resolveOnce(
+        mid: String, mediaMid: String?, quality: AudioQuality, highest: Boolean,
+        session: Map<String, String>, rejected: RejectedAudio,
+    ): Answer {
         if (!midPattern.matches(mid)) throw TrackUnavailable()
         val detail = detail(mid, session)
         val media = mediaMid?.takeIf(midPattern::matches) ?: detail?.mid ?: mid
-        val preferred = when (quality) {
-            AudioQuality.Standard -> standard
-            AudioQuality.Higher, AudioQuality.Extra -> extra
-            AudioQuality.Lossless -> lossless
-            else -> hires
-        }
-        var best: OfficialAudio? = null
-        var failure: Exception? = null
+        val order = AudioQualityPolicy.order(MusicProvider.QQ, quality, highest)
+        val candidates = AudioCandidates(order, rejected)
         var errors = 0
         var login: LoginReply? = null
-        val candidates = listOf(preferred, lossless, extra, standard, aac).distinct()
-        val fallback = afterFailure?.let { failed ->
-            candidates.indexOfFirst { it.prefix == failed }.takeIf { it >= 0 }?.let { candidates.drop(it + 1) }
-        } ?: candidates
-        for (tier in fallback) {
+        for (tier in tiers) {
+            if (tier.quality !in order || tier.prefix in rejected.variants) continue
+            checkAudioRequest()
             checkSession(session)
             if (detail?.file?.has(tier.field) == true && detail.file.optLong(tier.field) <= 0) continue
-            val result = try {
-                answer(mid, media, tier, session, detail)
-            } catch (error: IOException) {
-                failure = error
-                if (++errors >= 2) break
-                continue
+            val result = candidates.tryResource {
+                try {
+                    val answer = answer(mid, media, tier, session, detail)
+                    if (login == null || answer.login == LoginReply.Expired) login = answer.login
+                    answer.audio
+                } catch (error: IOException) {
+                    errors++
+                    throw error
+                }
             }
-            checkSession(session)
-            if (login == null || result.login == LoginReply.Expired) login = result.login
-            val audio = result.audio ?: continue
-            if ((audio.quality?.ordinal ?: -1) > (best?.quality?.ordinal ?: -2)) best = audio
-            if (tier == hires && audio.quality != AudioQuality.HiRes ||
-                tier == lossless && audio.quality != AudioQuality.Lossless && audio.quality != AudioQuality.HiRes) continue
-            return Answer(best)
+            candidates.offer(result, fallback = tier.quality == AudioQuality.Standard)
+            if (candidates.canStop(tier.quality) || errors >= 2) break
         }
-        if (best == null && login == null && failure != null) throw failure
-        return Answer(best, login = login)
+        checkSession(session)
+        return try {
+            Answer(candidates.result())
+        } catch (error: IOException) {
+            if (login == null && error !is TrackUnavailable) throw error
+            Answer(login = login)
+        }
     }
 
     fun options(track: Track): List<DetectedQuality> {
         val mid = track.id.removePrefix("qq:")
-        val account = QQMusic.credentials
-        val detail = detail(mid, account)
-        val media = track.mediaMid?.takeIf(midPattern::matches) ?: detail?.mid ?: mid
-        val result = mutableListOf<DetectedQuality>()
-        for (tier in tiers) {
-            if (detail?.file?.has(tier.field) == true && detail.file.optLong(tier.field) <= 0) continue
-            val audio = answer(mid, media, tier, account, detail).audio ?: continue
-            val quality = audio.quality ?: continue
-            val rate = audio.bitrate
-            if (audio.verified) result += DetectedQuality(quality, rate, estimated = rate != null)
+        var account = QQMusic.credentials
+        for (attempt in 0..1) {
+            val detail = detail(mid, account)
+            val media = track.mediaMid?.takeIf(midPattern::matches) ?: detail?.mid ?: mid
+            val resources = mutableListOf<OfficialAudio>()
+            var expired = false
+            var answered = false
+            var lastError: IOException? = null
+            for (tier in tiers) {
+                checkAudioRequest()
+                checkSession(account)
+                if (detail?.file?.has(tier.field) == true && detail.file.optLong(tier.field) <= 0) continue
+                try {
+                    val reply = answer(mid, media, tier, account, detail)
+                    if (reply.login == LoginReply.Expired) {
+                        expired = true
+                        break
+                    }
+                    answered = true
+                    reply.audio?.let(resources::add)
+                } catch (error: IOException) {
+                    lastError = error
+                }
+            }
+            checkSession(account)
+            if (attempt == 0 && expired && QQMusic.credentials == account && QQMusic.renewSession(force = true)) {
+                account = QQMusic.credentials
+                continue
+            }
+            if (!answered) lastError?.let { throw it }
+            return resources.qualityOptions()
         }
-        checkSession(account)
-        return result.distinctBy(DetectedQuality::quality).sortedBy { it.quality.ordinal }
+        return emptyList()
     }
 
     private fun checkSession(expected: Map<String, String>) {
@@ -225,20 +244,23 @@ internal object QQPlayback {
         val bitrate = if (size != null && duration != null) (size.toDouble() * 8 / duration).toInt() else null
         val remembered = preferredHost?.takeIf { it.second > System.nanoTime() }?.first
         val first = candidates.filter { it.host == remembered }
-        val firstResult = OfficialAudioProbe.race(first, "https://y.qq.com/", bitrate)
-        val tested = if (firstResult.candidate != null) firstResult
-            else OfficialAudioProbe.race(candidates - first.toSet(), "https://y.qq.com/", bitrate)
+        val firstResult = OfficialAudioProbe.race(first, "https://y.qq.com/", bitrate, (duration ?: 0L) * 1000, tier.quality)
+        val tested = if (firstResult.response?.tier == tier.quality) firstResult else {
+            val other = OfficialAudioProbe.race(candidates - first.toSet(), "https://y.qq.com/", bitrate, (duration ?: 0L) * 1000, tier.quality)
+            if (other.response?.tier == tier.quality || firstResult.candidate == null) other else firstResult
+        }
         val chosen = tested.candidate
         if (chosen != null) {
             preferredHost = chosen.host to (System.nanoTime() + 30 * 60_000_000_000L)
-            val actual = if (tier == hires || tier == lossless) tested.response?.tier else tier.quality
-            return Answer(OfficialAudio(chosen, actual, tested.response?.length ?: size, bitrate,
-                chosen.path.substringAfterLast('/'), tierCode = tier.prefix))
+            val verified = tested.response
+            return Answer(OfficialAudio(chosen, verified?.tier, verified?.length ?: size, verified?.bitrate,
+                chosen.path.substringAfterLast('/'), tierCode = tier.prefix, estimatedBitrate = verified?.estimated == true,
+                specification = verified?.specification))
         }
         val refusedFiles = firstResult.refused + tested.refused
         val fallback = candidates.firstOrNull { it.path.substringAfterLast('/') !in refusedFiles }
         return if (fallback == null) Answer(refused = true) else
-            Answer(OfficialAudio(fallback, tier.quality.takeUnless { tier == hires || tier == lossless }, size, bitrate,
+            Answer(OfficialAudio(fallback, null, size, null,
                 fallback.path.substringAfterLast('/'), verified = false, tierCode = tier.prefix))
     }
 

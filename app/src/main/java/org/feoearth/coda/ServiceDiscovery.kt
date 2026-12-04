@@ -84,11 +84,11 @@ internal object NeteaseDiscovery {
         Netease.tracks(Netease.request("/v1/discovery/new/songs", JSONObject().put("areaId", area).put("total", true),
             cookies).optJSONArray("data"))
 
-    fun newAlbums(offset: Int, area: String = "ALL"): CatalogPage {
-        val albums = Netease.request("/album/new", JSONObject().put("area", area).put("limit", 30).put("offset", offset)
+    fun newAlbums(offset: Int, area: String = "ALL", limit: Int = 30): CatalogPage {
+        val albums = Netease.request("/album/new", JSONObject().put("area", area).put("limit", limit).put("offset", offset)
             .put("total", true)).optJSONArray("albums") ?: throw IOException("网易云新碟响应不完整")
         return CatalogPage(Netease.entries(albums, CatalogKind.Albums),
-            (offset + albums.length()).toString().takeIf { albums.length() == 30 })
+            (offset + albums.length()).toString().takeIf { albums.length() == limit })
     }
 
     fun topArtists(): List<CatalogEntry> = Netease.entries(Netease.request("/toplist/artist",
@@ -130,8 +130,7 @@ internal object NeteaseDiscovery {
         Netease.request("/radio/trash/add", JSONObject().put("alg", "RT").put("songId", track.id).put("time", "25"), cookies)
     }
 
-    fun heartbeat(track: Track, playlist: CatalogEntry, cookies: Map<String, String>): List<Track> {
-        val id = track.id.toLong()
+    fun heartbeat(id: Long, playlist: CatalogEntry, cookies: Map<String, String>): List<Track> {
         val response = Netease.request("/playmode/intelligence/list", JSONObject().put("songId", id).put("type", "fromPlayOne")
             .put("playlistId", playlist.id).put("startMusicId", id).put("count", 1), cookies)
         val tracks = JSONArray()
@@ -265,8 +264,8 @@ internal object QQDiscovery {
     fun newSongs(): List<Track> = songs(QQMusic.publicOperation("newsong.NewSongServer", "get_new_song_info",
         JSONObject().put("type", 5)), "songlist")
 
-    fun trending(): List<Track> {
-        if (QQMusic.credentials.isNotEmpty()) return guessYouLike()
+    fun trending(preferAccount: Boolean = true): List<Track> {
+        if (preferAccount && QQMusic.credentials.isNotEmpty()) return guessYouLike()
         val charts = listOf(26L, 27L, 62L).flatMap { id ->
             runCatching {
                 QQMusic.tracks(QQMusic.get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg",
@@ -321,12 +320,12 @@ internal object QQDiscovery {
         return songs(QQMusic.accountOperation("music.radioProxy.MbTrackRadioSvr", "get_radio_track", params), "tracks")
     }
 
-    fun similarSongs(id: Long, account: Map<String, String>): List<Track> {
+    fun similarSongs(id: Long, account: Map<String, String>, limit: Int = 20): List<Track> {
         val data = QQMusic.accountOperation("music.recommend.TrackRelationServer", "GetSimilarSongs", JSONObject().put("songid", id), account)
         val rows = JSONArray()
         data.optJSONArray("vecSongNew").objects().flatMap { it.optJSONArray("songs").objects() }
             .mapNotNull { it.optJSONObject("track") }.forEach(rows::put)
-        return QQMusic.tracks(rows).take(20)
+        return QQMusic.tracks(rows).take(limit)
     }
 
     fun topArtists(): List<CatalogEntry> {
@@ -346,9 +345,9 @@ internal object QQDiscovery {
         }
     }
 
-    fun newAlbums(offset: Int, area: Int = 1): CatalogPage {
+    fun newAlbums(offset: Int, area: Int = 1, limit: Int = 30): CatalogPage {
         val data = QQMusic.publicOperation("newalbum.NewAlbumServer", "get_new_album_info",
-            JSONObject().put("area", area).put("sin", 0).put("start", offset).put("num", 30))
+            JSONObject().put("area", area).put("sin", 0).put("start", offset).put("num", limit))
         val rows = data.optJSONArray("albums") ?: throw IOException("QQ 音乐新碟响应不完整")
         val items = rows.objects().mapNotNull {
             val mid = it.string("mid") ?: return@mapNotNull null
@@ -358,7 +357,7 @@ internal object QQDiscovery {
                 "https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg", CatalogKind.Albums, MusicProvider.QQ,
                 remoteKey = mid, trackCount = it.optJSONObject("ex")?.optInt("track_nums") ?: 0)
         }
-        return CatalogPage(items, (offset + rows.length()).toString().takeIf { rows.length() == 30 })
+        return CatalogPage(items, (offset + rows.length()).toString().takeIf { rows.length() == limit })
     }
 
     private fun artist(mid: String?, name: String?, image: String?): CatalogEntry? {

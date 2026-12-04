@@ -29,10 +29,18 @@ data class Track(
     val providerSongID: String? = null,
     val albumId: Long? = null,
     val fee: Int = 0,
+    val qualityHashes: Map<String, String> = emptyMap(),
+    val artists: List<TrackArtist> = emptyList(),
+    val albumMid: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
         .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken).put("providerSongID", providerSongID)
-        .put("albumId", albumId).put("fee", fee)
+        .put("albumId", albumId).put("fee", fee).put("albumMid", albumMid).apply {
+            if (qualityHashes.isNotEmpty()) put("qualityHashes", JSONObject(qualityHashes))
+            if (artists.isNotEmpty()) put("artistLinks", JSONArray(artists.map {
+                JSONObject().put("name", it.name).put("id", it.id).put("mid", it.mid)
+            }))
+        }
 
     companion object {
         fun fromJson(json: JSONObject) = Track(
@@ -41,6 +49,13 @@ data class Track(
             json.stringOrNull("localUri"), json.stringOrNull("mediaMid"), json.stringOrNull("providerToken"),
             json.stringOrNull("providerSongID"),
             json.optLong("albumId").takeIf { it > 0 }, json.optInt("fee"),
+            json.optJSONObject("qualityHashes")?.let { hashes ->
+                hashes.keys().asSequence().mapNotNull { key -> hashes.stringOrNull(key)?.let { key to it } }.toMap()
+            }.orEmpty(),
+            json.optJSONArray("artistLinks").objects().mapNotNull { item ->
+                item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id"), item.stringOrNull("mid")) }
+            },
+            json.stringOrNull("albumMid"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -58,10 +73,15 @@ data class Track(
                 song.optLong("dt", song.optLong("duration")),
                 albumId = album?.optLong("id")?.takeIf { it > 0 },
                 fee = song.optInt("fee"),
+                artists = artists.objects().mapNotNull { item ->
+                    item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id")) }
+                },
             )
         }
     }
 }
+
+data class TrackArtist(val name: String, val id: Long = 0, val mid: String? = null)
 
 internal val Track.libraryProvider: MusicProvider?
     get() = when {
@@ -346,19 +366,27 @@ internal object Netease {
         }
     }
 
-    fun comments(id: Long, hot: Boolean, cursor: String?): CommentsPage {
-        val offset = cursor?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    fun comments(id: Long, hot: Boolean, cursor: String?, cookies: Map<String, String> = session): CommentsPage {
+        val (offset, beforeTime) = NeteaseCommentCursor.decode(cursor)
+        val pageSize = 20
         val path = if (hot) "/v1/resource/hotcomments/R_SO_4_$id" else "/v1/resource/comments/R_SO_4_$id"
-        val response = webRequest(path, JSONObject().put("rid", id).put("offset", offset).put("limit", 20).put("beforeTime", 0))
+        val response = webRequest(path, JSONObject().put("rid", id).put("offset", offset).put("limit", pageSize)
+            .put("beforeTime", beforeTime), cookies)
         val list = response.optJSONArray(if (hot) "hotComments" else "comments").objects()
-        val rows = list.mapNotNull { item ->
-            val user = item.optJSONObject("user")
-            commentRow(item.string("commentId"), user?.string("nickname"), item.string("content"),
-                item.optInt("likedCount"), item.optBoolean("liked"), user?.optLong("userId"))
+        fun author(user: JSONObject?) = commentAuthor(user?.string("userId"), user?.string("nickname"), user?.string("avatarUrl"))
+        val rows = list.mapNotNull { row ->
+            val commentId = row.string("commentId")?.toLongOrNull()?.toString() ?: return@mapNotNull null
+            val user = author(row.optJSONObject("user")) ?: SongComment.Author(nickname = "网易云用户")
+            SongComment(commentId, user.copy(nickname = user.nickname.ifBlank { "网易云用户" }),
+                row.opt("content") as? String ?: "", commentTime(row.string("time")), row.commentCount("likedCount") ?: 0,
+                row.commentFlag("liked") == true, row.commentReplies("beReplied") { author(it.optJSONObject("user")) })
         }
-        return CommentsPage(rows, (offset + list.size).toString().takeIf {
-            list.isNotEmpty() && response.optBoolean(if (hot) "hasMore" else "more")
-        })
+        val more = (if (hot) response.commentFlag("hasMore", "more") else response.commentFlag("more", "hasMore"))
+            ?: (list.size >= pageSize)
+        val nextOffset = offset + list.size
+        val nextBefore = if (nextOffset >= 5000) list.lastOrNull()?.optLong("time")?.takeIf { it > 0 } ?: beforeTime else 0L
+        val next = if (list.isNotEmpty() && more) NeteaseCommentCursor(nextOffset, nextBefore).encode() else null
+        return CommentsPage(rows, next, response.commentCount("total"))
     }
 
     fun changeCommentLike(track: Long, comment: Long, liked: Boolean, cookies: Map<String, String>) {
@@ -439,7 +467,8 @@ internal object Netease {
         return CatalogPage(entries(rows, CatalogKind.Playlists), next.toString().takeIf { more })
     }
 
-    fun radarPlaylists(): List<CatalogEntry> = radarEntries(request("/pc/customize/block/page", JSONObject().put("newStyle", true)))
+    fun radarPlaylists(cookies: Map<String, String> = session): List<CatalogEntry> =
+        radarEntries(request("/pc/customize/block/page", JSONObject().put("newStyle", true), cookies))
 
     internal fun radarEntries(response: JSONObject): List<CatalogEntry> =
         response.optJSONObject("data")?.optJSONArray("blocks").objects()
@@ -542,11 +571,16 @@ internal object Netease {
         }
     }
 
-    private fun playlistDetails(id: Long, chart: Boolean, checkActive: () -> Unit): CollectionDetails {
-        val cookies = session
-        val playlist = request("/v6/playlist/detail", JSONObject().put("id", id).put("n", 1000).put("s", 0), cookies)
+    internal fun chartPreview(id: Long, cookies: Map<String, String>, checkActive: () -> Unit): CollectionDetails =
+        playlistDetails(id, chart = true, checkActive = checkActive, limit = 10, cookies = cookies)
+
+    private fun playlistDetails(
+        id: Long, chart: Boolean, checkActive: () -> Unit, limit: Int? = null,
+        cookies: Map<String, String> = session,
+    ): CollectionDetails {
+        val playlist = request("/v6/playlist/detail", JSONObject().put("id", id).put("n", limit ?: 1000).put("s", 0), cookies)
             .optJSONObject("playlist") ?: throw IOException("网易云歌单详情响应不完整")
-        val songs = resolvePlaylistTracks(playlist) {
+        val songs = resolvePlaylistTracks(playlist, limit) {
             checkActive()
             songDetails(it, cookies)
         }
@@ -554,7 +588,8 @@ internal object Netease {
         return CollectionDetails(
             songs, title = playlist.stringOrNull("name"), subtitle = creator?.stringOrNull("nickname"),
             artwork = playlist.artworkUrl(), avatar = creator?.artworkUrl(), playCount = playlist.optLong("playCount"),
-            ranks = if (chart) playlist.optJSONArray("trackIds").objects().mapIndexedNotNull { index, item ->
+            ranks = if (chart) playlist.optJSONArray("trackIds").objects().asSequence()
+                .take(limit ?: Int.MAX_VALUE).mapIndexedNotNull { index, item ->
                 item.string("id")?.let { key ->
                     key to ChartRank(index + 1, item.string("lr")?.toIntOrNull()?.let { if (it >= 0) it + 1 else 0 },
                         item.optDouble("ratio").takeIf(Double::isFinite))
@@ -563,13 +598,16 @@ internal object Netease {
         )
     }
 
-    internal fun resolvePlaylistTracks(playlist: JSONObject, load: (List<Long>) -> List<Track>): List<Track> {
+    internal fun resolvePlaylistTracks(
+        playlist: JSONObject, limit: Int? = null, load: (List<Long>) -> List<Track>,
+    ): List<Track> {
         val tracks = tracks(playlist.optJSONArray("tracks"))
         val references = playlist.optJSONArray("trackIds")
-        val ids = (0 until (references?.length() ?: 0)).mapNotNull {
+        val count = minOf(references?.length() ?: 0, limit ?: Int.MAX_VALUE)
+        val ids = (0 until count).mapNotNull {
             references?.optJSONObject(it)?.optLong("id")?.takeIf { id -> id > 0 }
         }.distinct()
-        if (ids.isEmpty()) return tracks
+        if (ids.isEmpty()) return if (limit != null) tracks.take(limit) else tracks
         val byId = tracks.associateByTo(mutableMapOf(), Track::id)
         ids.filterNot { it.toString() in byId }.chunked(200).forEach { missing ->
             load(missing).forEach { byId.putIfAbsent(it.id, it) }
@@ -625,45 +663,87 @@ internal object Netease {
 
     fun stream(id: Long, quality: AudioQuality): URI = audioResource(id, quality).url
 
-    fun audioResource(id: Long, quality: AudioQuality, highest: Boolean = false): OfficialAudio {
+    fun audioResource(
+        id: Long, quality: AudioQuality, highest: Boolean = false, exact: Boolean = false,
+        output: AudioOutputCapabilities = PlaybackOutput.current, rejected: RejectedAudio = RejectedAudio(),
+        duration: Long = 0,
+    ): OfficialAudio {
         val cookies = session
-        val basic = listOf(AudioQuality.HiRes, AudioQuality.Lossless, AudioQuality.Extra, AudioQuality.Higher, AudioQuality.Standard)
-        val candidates = if (highest) basic else listOf(quality) + basic.filter { it < quality }
-        var best: OfficialAudio? = null
-        var failure: Exception? = null
-        for (tier in candidates) {
-            if (best?.quality?.let { it >= tier } == true) break
-            if (session != cookies) throw IOException("网易云账号已切换")
-            try {
-                val item = requestStream(id, tier, cookies)
-                val url = playbackAddress(item, id, preview = false)
-                val bitrate = item.optInt("br").takeIf { it > 0 }
-                val advertised = AudioQuality.entries.firstOrNull { it.wire == item.string("level") }
-                    ?: bitrate?.let { AudioHeader.lossyTier(it) }
-                val codec = item.optString("type").lowercase()
-                val actual = if (advertised == AudioQuality.Lossless || advertised == AudioQuality.HiRes) {
-                    if (codec in setOf("mp3", "aac", "m4a", "ogg", "opus")) AudioHeader.lossyTier(bitrate)
-                    else OfficialAudioProbe.netease(url, bitrate).tier
-                        ?: if (codec in setOf("flac", "alac", "wav")) AudioQuality.Lossless else null
-                } else advertised
-                val candidate = OfficialAudio(NeteaseCdn.preferred(url), actual, item.optLong("size").takeIf { it > 0 }, bitrate,
-                    item.string("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) })
-                if ((best?.quality?.ordinal ?: -2) < (actual?.ordinal ?: -1)) best = candidate
-            } catch (error: IOException) {
-                failure = error
+        val order = if (exact && !highest) listOf(quality) else AudioQualityPolicy.order(MusicProvider.Netease, quality, highest)
+        val candidates = AudioCandidates(order, rejected)
+        for (tier in order) {
+            val modes = if (tier == AudioQuality.Spatial) output.spatialTypes else listOf(null)
+            for (mode in modes) {
+                val variant = streamVariant(tier, mode)
+                if (variant in rejected.variants) continue
+                val resource = candidates.tryResource {
+                    checkPlaybackAccount(cookies)
+                    streamAudio(requestStream(id, tier, cookies, mode), id, tier, mode, output, duration)
+                }
+                candidates.offer(resource, fallback = tier == AudioQuality.Standard && !exact)
+                if (candidates.canStop(tier)) break
             }
+            if (candidates.canStop(tier)) break
         }
-        if (session != cookies) throw IOException("网易云账号已切换")
-        return best ?: throw (failure ?: TrackUnavailable())
+        checkPlaybackAccount(cookies)
+        return candidates.result()
     }
 
-    fun preview(id: Long): URI = playbackAddress(requestStream(id, AudioQuality.Standard, session), id, preview = true)
+    fun previewResource(id: Long, quality: AudioQuality = AudioQuality.Standard): OfficialAudio {
+        val cookies = session
+        // Trial playback has its own URL and must never be counted as a full tier.
+        val item = requestStream(id, AudioQualityPolicy.order(null, quality, false).first(), cookies)
+        val url = playbackAddress(item, id, preview = true)
+        checkPlaybackAccount(cookies)
+        return OfficialAudio(NeteaseCdn.preferred(url), null, bitrate = bitrateBps(item.optLong("br")),
+            verified = false, preview = true)
+    }
 
-    private fun requestStream(id: Long, quality: AudioQuality, cookies: Map<String, String>): JSONObject {
+    private fun streamVariant(quality: AudioQuality, mode: String?) =
+        "netease/${quality.wire}" + (mode?.let { "/$it" } ?: "")
+
+    private fun checkPlaybackAccount(cookies: Map<String, String>) {
+        checkAudioRequest()
+        if (session != cookies) throw IOException("网易云账号已切换")
+    }
+
+    private fun streamAudio(
+        item: JSONObject, id: Long, requested: AudioQuality, mode: String?,
+        output: AudioOutputCapabilities, duration: Long,
+    ): OfficialAudio? {
+        val url = playbackAddress(item, id, preview = false)
+        val bitrate = bitrateBps(item.optLong("br"))
+        val actualLevel = AudioQuality.parse(item.string("level"))
+        if (actualLevel?.isSpecial == true && actualLevel != requested) return null
+        val (address, probe) = OfficialAudioProbe.netease(url, bitrate, duration.takeIf { it > 0 } ?: item.optLong("time"))
+        if (probe.result == OfficialAudioProbe.Result.Forbidden ||
+            duration > 0 && probe.duration?.let { it + maxOf(2000, duration / 33) < duration } == true) return null
+        val spec = probe.specification
+        val actual = when (actualLevel) {
+            AudioQuality.Master -> AudioQuality.Master.takeIf { spec?.lossless == true } ?: return null
+            AudioQuality.Effect -> AudioQuality.Effect.takeIf { spec != null } ?: return null
+            AudioQuality.Spatial -> {
+                val servedMode = item.string("immerseType", "immerse_type") ?: mode
+                val channels = spec?.channels ?: 0
+                val minimum = if (servedMode == "c512" || servedMode == "c51") 6 else 1
+                if (servedMode !in output.spatialTypes || channels !in minimum..output.channels) return null
+                AudioQuality.Spatial
+            }
+            else -> probe.tier
+        }
+        // A request for a high tier may return an ordinary full stream. Rank
+        // the actual stream and keep looking while a better tier is possible.
+        return OfficialAudio(address, actual, probe.length ?: item.optLong("size").takeIf { it > 0 }, probe.bitrate,
+            item.string("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) },
+            verified = probe.result == OfficialAudioProbe.Result.Playable,
+            tierCode = streamVariant(requested, mode), estimatedBitrate = probe.estimated, specification = spec)
+    }
+
+    private fun requestStream(id: Long, quality: AudioQuality, cookies: Map<String, String>, mode: String? = null): JSONObject {
         val path = "/song/enhance/player/url/v1"
         val payload = JSONObject().put("ids", "[$id]").put("level", quality.wire)
             .put("encodeType", "flac")
-        if (quality == AudioQuality.Spatial) payload.put("immerseType", "c51")
+        if (quality == AudioQuality.Spatial && mode != null) payload.put("immerseType", mode)
         val response = try {
             request(path, payload, cookies, profile = IOS)
         } catch (error: NeteaseServiceError) {
@@ -718,21 +798,51 @@ internal object Netease {
         )
     }
 
-    fun qualityOptions(id: Long): List<DetectedQuality> {
-        val data = request("/v3/song/detail", JSONObject().put("c", "[{\"id\":$id}]"))
-            .optJSONArray("songs")?.optJSONObject(0) ?: throw IOException("网易云未返回歌曲规格")
-        return parseQualityOptions(data)
+    fun qualityOptions(id: Long, output: AudioOutputCapabilities, duration: Long): List<DetectedQuality> {
+        val cookies = session
+        var lastError: IOException? = null
+        var responded = false
+        val resources = buildList {
+            for (tier in AudioQualityPolicy.highest) {
+                val modes = if (tier == AudioQuality.Spatial) output.spatialTypes else listOf(null)
+                for (mode in modes) {
+                    checkPlaybackAccount(cookies)
+                    val audio = try {
+                        val item = requestStream(id, tier, cookies, mode)
+                        responded = true
+                        streamAudio(item, id, tier, mode, output, duration)
+                    } catch (error: TrackUnavailable) {
+                        responded = true
+                        null
+                    } catch (error: IOException) {
+                        lastError = error
+                        null
+                    }
+                    if (audio != null) {
+                        add(audio)
+                        if (audio.quality == tier && audio.specification?.hasDecoder() == true) break
+                    }
+                }
+            }
+        }
+        checkPlaybackAccount(cookies)
+        if (!responded) lastError?.let { throw it }
+        return resources.qualityOptions()
     }
 
     internal fun parseQualityOptions(data: JSONObject): List<DetectedQuality> {
         val duration = data.optLong("dt").takeIf { it > 0 }
-        return listOf("l", "m", "h", "sq", "hr", "je", "sk", "jm").mapIndexedNotNull { index, field ->
-            val item = data.optJSONObject(field) ?: return@mapIndexedNotNull null
+        val fields = listOf(
+            AudioQuality.Standard to "l", AudioQuality.Higher to "m", AudioQuality.Extra to "h", AudioQuality.Lossless to "sq",
+            AudioQuality.HiRes to "hr", AudioQuality.Effect to "je", AudioQuality.Spatial to "sk", AudioQuality.Master to "jm",
+        )
+        return fields.mapNotNull { (quality, field) ->
+            val item = data.optJSONObject(field) ?: return@mapNotNull null
             val rate = item.optInt("br").takeIf { it > 0 }
             val size = item.optLong("size").takeIf { it > 0 }
-            if (rate == null && size == null) return@mapIndexedNotNull null
+            if (rate == null && size == null) return@mapNotNull null
             val estimate = if (size != null && duration != null) (size.toDouble() * 8000 / duration).coerceAtMost(Int.MAX_VALUE.toDouble()).toInt() else null
-            DetectedQuality(AudioQuality.entries[index], rate ?: estimate, rate == null && estimate != null)
+            DetectedQuality(quality, rate ?: estimate, rate == null && estimate != null)
         }
     }
 

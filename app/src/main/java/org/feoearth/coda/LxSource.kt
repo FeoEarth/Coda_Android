@@ -77,7 +77,13 @@ internal class LxSource(private val context: Context) {
         }
     }
 
-    fun stream(track: Track): URI? {
+    fun audioResource(track: Track, quality: AudioQuality, exact: Boolean = false): OfficialAudio? {
+        val url = runtime(track)?.resolve(quality, exact) ?: return null
+        val audio = OfficialAudioProbe.remote(url, referer = null, track.duration, imported = true)
+        return audio
+    }
+
+    private fun runtime(track: Track): LxRuntime? {
         if (!enabled()) return null
         val info = JSONObject().put("name", track.title).put("singer", track.artist).put("albumName", track.album)
             .put("interval", String.format(Locale.ROOT, "%02d:%02d", track.duration / 60_000, track.duration / 1000 % 60))
@@ -100,7 +106,7 @@ internal class LxSource(private val context: Context) {
         }
         val prelude = context.assets.open("lx-host.js").bufferedReader().use { it.readText() }
         val script = file.readFully().toString(Charsets.UTF_8)
-        return LxRuntime(prelude, script, source, info).resolve()
+        return LxRuntime(prelude, script, source, info)
     }
 
     companion object {
@@ -137,7 +143,7 @@ internal class LxRuntime(
         override fun observeInstructionCount(cx: JsContext, instructionCount: Int) = checkTime()
     }
 
-    fun resolve(): URI? = factory.call { cx ->
+    fun resolve(requested: AudioQuality = AudioQuality.Standard, exact: Boolean = false): URI? = factory.call { cx ->
         val scope = cx.initSafeStandardObjects(null, false)
         val host = cx.newObject(scope)
         fun bridge(name: String, implementation: (Array<out Any>) -> Any?) {
@@ -223,9 +229,17 @@ internal class LxRuntime(
         pump { initialized != null }
         val capability = initialized?.optJSONObject(source) ?: return@call null
         val qualities = capability.optJSONArray("qualitys") ?: return@call null
-        val quality = (0 until qualities.length()).map(qualities::optString)
-            .let { list -> listOf("128k", "320k", "flac").firstOrNull(list::contains) }
-            ?: return@call null
+        val declared = (0 until qualities.length()).map(qualities::optString)
+        val tokens = listOf("128k", "320k", "flac", "flac24bit")
+        val target = when (requested) {
+            AudioQuality.Standard -> 0
+            AudioQuality.Higher, AudioQuality.Extra -> 1
+            AudioQuality.Lossless -> 2
+            else -> 3
+        }
+        val quality = if (exact) tokens[target].takeIf { it in declared }
+            else tokens.take(target + 1).lastOrNull { it in declared } ?: tokens.firstOrNull { it in declared }
+        if (quality == null) return@call null
         val call = JSONObject().put("id", job).put("source", source).put("action", "musicUrl")
             .put("info", JSONObject().put("type", quality).put("musicInfo", info))
         dispatch("call", call.toString())

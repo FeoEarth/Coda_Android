@@ -226,32 +226,19 @@ internal fun CodaMenuDivider() {
 
 @Composable
 internal fun AudioQualityMenu(
-    model: CodaModel, expanded: Boolean, onDismissRequest: () -> Unit, atPlayer: Boolean = false,
+    model: CodaModel, expanded: Boolean, onDismissRequest: () -> Unit,
 ) {
-    val track = model.current?.takeIf { atPlayer && it.libraryProvider != null }
-    LaunchedEffect(expanded, track?.id, model.subscriptionSessionVersion) {
-        if (expanded && track != null) model.loadQualityOptions(track)
-    }
-    CodaMenu(expanded, onDismissRequest, if (track == null) "播放音质偏好" else "可用音质", preferAbove = atPlayer,
-        alignment = if (atPlayer) Alignment.CenterHorizontally else Alignment.End, width = 194.dp) {
+    CodaMenu(expanded, onDismissRequest, "播放音质偏好", alignment = Alignment.End, width = 194.dp) {
         Column(Modifier.selectableGroup()) {
-            CodaMenuItem("优先最高音质", selected = model.alwaysHighestQuality) {
+            CodaMenuItem("总是最高", selected = model.alwaysHighestQuality) {
                 onDismissRequest()
                 model.changeAlwaysHighestQuality()
             }
             CodaMenuDivider()
-            val options = if (track == null) AudioQuality.entries.map { DetectedQuality(it) } else model.qualityOptions
-            if (options == null && model.qualityError == null) {
-                Text("正在检测歌曲音质", Modifier.padding(14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (track != null && model.qualityError != null) {
-                CodaMenuItem("重新检测音质") { model.loadQualityOptions(track, retry = true) }
-            }
-            if (options?.isEmpty() == true) Text("当前账号暂无可用音质", Modifier.padding(14.dp))
-            options.orEmpty().forEach { option ->
-                CodaMenuItem(option.label, selected = !model.alwaysHighestQuality && option.quality == model.audioQuality) {
+            AudioQualityPolicy.settings.forEach { option ->
+                CodaMenuItem(option.label, selected = !model.alwaysHighestQuality && option == model.audioQuality.preferenceGroup) {
                     onDismissRequest()
-                    model.changeAudioQuality(option.quality)
+                    model.changeAudioQuality(option)
                 }
             }
         }

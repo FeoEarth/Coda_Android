@@ -11,12 +11,10 @@ internal enum class NowPlayingLayout {
     val showsSidePanel: Boolean get() = this == Landscape || this == TabletLandscape
 
     companion object {
-        fun forWindow(width: Dp, height: Dp): NowPlayingLayout = when {
-            width >= 600.dp && height > width -> TabletPortrait
-            width >= 600.dp && height >= 480.dp -> TabletLandscape
-            width >= 560.dp && width > height -> Landscape
-            else -> Portrait
-        }
+        fun forWindow(width: Dp, height: Dp, tablet: Boolean = width >= 600.dp && height >= 480.dp): NowPlayingLayout =
+            if (width < 600.dp || height > width) {
+                if (tablet) TabletPortrait else Portrait
+            } else if (tablet) TabletLandscape else Landscape
     }
 }
 
@@ -35,14 +33,93 @@ internal fun tabletPortraitPlayerWidth(width: Dp): Dp {
     return (width - inset * 2).coerceIn(0.dp, 960.dp)
 }
 
+// NowPlayingView.ControlMetrics. The slider and control spacing share one scale.
+internal class PlayerControlMetrics(val scale: Float) {
+    val progressHeight = 52.dp * scale
+    val progressGap = 24.dp * scale
+    val transportHeight = 82.dp * scale
+    val transportGap = 36.dp * scale
+    val volumeHeight = 32.dp * scale
+    val utilityGap = 4.dp * scale
+    val utilityHeight = 50.dp * scale
+    val sliderHeight = 7.dp * scale
+    val overlayHeight = 280.dp * scale
+    companion object {
+        fun forWidth(width: Dp) = PlayerControlMetrics((width / 356.dp).coerceIn(.95f, 1.15f))
+    }
+}
+
+internal class NowPlayingSplitGeometry(
+    width: Dp, height: Dp, reservedLeftHeight: Dp,
+    handleWidth: Dp = 44.dp, handleSpacing: Dp = 32.dp,
+    preferredInset: Dp = (width * .05f).coerceIn(24.dp, 72.dp),
+) {
+    val top = 8.dp + 5.dp + handleSpacing
+    val contentHeight = (height - top - 8.dp).coerceAtLeast(0.dp)
+    val halfWidth = ((width - handleWidth) / 2).coerceAtLeast(0.dp)
+    private val coverHeight = (contentHeight - reservedLeftHeight).coerceAtLeast(0.dp)
+    val horizontalInset = minOf(halfWidth / 2, maxOf(preferredInset, (halfWidth - coverHeight) / 2))
+    val playerWidth = (halfWidth - horizontalInset * 2).coerceAtLeast(0.dp)
+    val panelWidth = (width - halfWidth - horizontalInset).coerceAtLeast(0.dp)
+}
+
+// NowPlayingView.phoneRegularLayout, measured after applying the system insets.
+internal class PhoneLandscapePlayerPlan(private val width: Dp, private val height: Dp, val metadataHeight: Dp = 56.dp) {
+    private fun geometry(reserved: Dp) = NowPlayingSplitGeometry(width, height, reserved, HandleWidth, 16.dp, 20.dp)
+    val contentHeight = geometry(0.dp).contentHeight
+    val metrics = PlayerControlMetrics((contentHeight.value * .62f / 280f).coerceIn(.72f, 1f)
+        .coerceAtMost(contentHeight.value / 280f))
+    val metadataBottom = maxOf(-VerticalInset, (metrics.utilityHeight - metadataHeight) / 2)
+    private val reserved = metadataHeight + 14.dp + metadataBottom
+    private val split = geometry(reserved)
+    val leftWidth = split.halfWidth
+    val trailingInset = split.horizontalInset
+    val coverSize = minOf(split.playerWidth, contentHeight - reserved).coerceAtLeast(0.dp)
+    val panelWidth = split.panelWidth
+    val controlsWidth = portraitControlsWidth(panelWidth + 16.dp, tablet = false)
+
+    val progressHeight get() = metrics.progressHeight
+    val progressGap get() = metrics.progressGap
+    val transportHeight get() = metrics.transportHeight
+    val transportGap get() = metrics.transportGap
+    val volumeHeight get() = metrics.volumeHeight
+    val utilityGap get() = metrics.utilityGap
+    val utilityHeight get() = metrics.utilityHeight
+    val sliderHeight get() = metrics.sliderHeight
+    val overlayHeight get() = metrics.overlayHeight
+
+    companion object {
+        val VerticalInset = 8.dp
+        val HandleWidth = 60.dp
+        val HandleHeight = 5.dp
+        val HandleTouchWidth = 180.dp
+        val ContentTop = VerticalInset + HandleHeight + 16.dp
+    }
+}
+
+private fun portraitControlsWidth(width: Dp, tablet: Boolean) =
+    if (tablet) width else (width - 16.dp).coerceIn(0.dp, 420.dp)
+
+internal class PortraitPlayerPlan(width: Dp, height: Dp, tablet: Boolean, val metadataHeight: Dp) {
+    val narrow = width < 600.dp
+    val artworkWidth = if (narrow) (width - 48.dp).coerceAtLeast(0.dp) else tabletPortraitPlayerWidth(width)
+    val controlsWidth = portraitControlsWidth(artworkWidth, tablet)
+    val top = if (tablet) 64.dp else 34.dp
+    val bottom = 8.dp
+    val contentHeight = (height - top - bottom).coerceAtLeast(0.dp)
+    val metrics = PlayerControlMetrics.forWidth(controlsWidth)
+    val coverSize = minOf(artworkWidth, contentHeight - metrics.overlayHeight - metadataHeight - 32.dp).coerceAtLeast(0.dp)
+}
+
 @Immutable
-internal data class LyricControlsInsets(val visible: Dp = 0.dp, val expanded: Dp = 0.dp)
+internal data class LyricControlsInsets(val visible: Dp = 0.dp, val expanded: Dp = 0.dp, val fullHeightAnchor: Boolean = false)
 
 internal fun lyricViewportPadding(height: Dp, controls: LyricControlsInsets): PaddingValues {
     val visibleHeight = (height - controls.visible).coerceAtLeast(0.dp)
     val expandedHeight = (height - controls.expanded).coerceAtLeast(0.dp)
     // Use the same reading position with the controls shown or hidden. A short
     // window brings it up enough to keep wrapped lines clear of the controls.
-    val focus = minOf(height * LyricFocusAnchor, expandedHeight * .52f, visibleHeight)
-    return PaddingValues(top = focus, bottom = visibleHeight - focus)
+    val focus = if (controls.fullHeightAnchor) height * LyricFocusAnchor
+        else minOf(height * LyricFocusAnchor, expandedHeight * .52f, visibleHeight)
+    return PaddingValues(top = focus, bottom = (visibleHeight - focus).coerceAtLeast(0.dp))
 }

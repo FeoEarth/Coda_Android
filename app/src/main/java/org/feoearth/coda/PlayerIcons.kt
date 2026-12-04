@@ -17,6 +17,7 @@ internal object PlayerIcons {
     val Shuffle = glyph("Shuffle", "M16,3 L22,7 L16,11 V8 H15 Q13.8,8 12.6,9.8 L8.5,16.1 Q6.8,19 3,19 H2 V17 H3 Q5.6,17 7,14.9 L11,8.7 Q12.7,6 15,6 H16 Z M2,6 H3 Q6.5,6 8.2,8.7 L9.3,10.3 L8,12.2 L6.5,9.8 Q5.3,8 3,8 H2 Z M13,14.5 Q14,16.9 16,17 V14 L22,18 L16,22 V19 Q13.1,19 11.7,16.5 Z")
     val Repeat = glyph("Repeat", "M16,2 L21,6 L16,10 V7 H7 Q4,7 4,10 V13 H2 V10 Q2,5 7,5 H16 Z M8,22 L3,18 L8,14 V17 H17 Q20,17 20,14 V11 H22 V14 Q22,19 17,19 H8 Z")
     val Note = glyph("Note", "M9,5 L21,2.5 V16.8 C21,20.5 14,21.6 14,18 C14,15.6 17,14.5 19,15 V7 L11,8.8 V19 C11,22.7 4,23.5 4,20 C4,17.6 7,16.5 9,17 Z")
+    val Radio = outlined("Radio", "M4 9c1.3 1.6 1.3 4.4 0 6 M9 6c2.7 3.2 2.7 8.8 0 12 M14 3c4 4.8 4 13.2 0 18")
     val Lyrics = glyph("Lyrics", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H12 L7,22 V18 H4 Q2,18 2,16 V5 Q2,3 4,3 Z M5,5 V15.8 H9 V18 L11.4,15.8 H19.8 V5 Z M7,8 H11 L9,12 H7.4 L8.3,10 H7 Z M13,8 H17 L15,12 H13.4 L14.3,10 H13 Z")
     // Lucide languages and letters from Coda's iPad lyric controls.
     val Translation = outlined("Lyrics translation", "m5 8 6 6 m-7 0 6-6 2-3 M2 5h12 M7 2h1 m14 20-5-10-5 10 M14 18h6")
@@ -25,6 +26,13 @@ internal object PlayerIcons {
             "M3 18h4a2 2 0 0 1 0 4H3.5a.5 .5 0 0 1-.5-.5v-7a.5 .5 0 0 1 .5-.5H6a2 2 0 0 1 0 4 " +
             "m2-8 3.453-7.648a.6 .6 0 0 1 1.094 0L16 10")
     val Comments = glyph("Comments", "M4,3 H20 Q22,3 22,5 V16 Q22,18 20,18 H10 L4,22 V18 Q2,18 2,16 V5 Q2,3 4,3 Z M4,5 V16 H6 V18.3 L9.4,16 H20 V5 Z M7,9 H9 V11 H7 Z M11,9 H13 V11 H11 Z M15,9 H17 V11 H15 Z")
+    val CommentLike = outlined("Like comment",
+        "M7 10v12 M15 5.9l-1 4.1h5.8a2 2 0 0 1 1.9 2.6l-2.3 7.9a2 2 0 0 1-1.9 1.5H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.8a2 2 0 0 0 1.8-1.1L12 2a3.1 3.1 0 0 1 3 3.9Z")
+    val CommentLiked = glyph("Liked comment",
+        "M7,22 H4 Q2,22 2,20 V12 Q2,10 4,10 H7 Z M9,10 L12,3 Q12.4,2 13.2,2 C15.2,2 16,4 15.5,6 L14.5,10 H20 Q22,10 21.6,12.4 L19.4,20.5 Q19,22 17.4,22 H9 Z")
+    val SendComment = outlined("Send comment", "M12 21V3 M5 10l7-7 7 7")
+    val CancelReply = glyph("Cancel reply", "M12,2 a10,10 0 1 1 0,20 a10,10 0 1 1 0,-20 Z " +
+        "M7.3,8.6 L10.7,12 7.3,15.4 8.6,16.7 12,13.3 15.4,16.7 16.7,15.4 13.3,12 16.7,8.6 15.4,7.3 12,10.7 8.6,7.3 Z")
     val PlaylistAdd = outlined("Add to playlist", "M4 6h15 M4 11h10 M4 16h7 M18 12v8 M14 16h8")
     val More = glyph("More", "M3,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M10,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0 M17,12 a2,2 0,1 0,4 0 a2,2 0,1 0,-4 0")
     val Cloud = glyph("Cloud", "M6.7,19 C3.6,19 1.4,17 1.4,14.1 C1.4,11.4 3.3,9.4 5.8,9.1 C6.4,6.1 8.7,4.1 11.8,4.1 C15.4,4.1 17.9,6.8 18.2,9.8 C21,10 22.6,11.9 22.6,14.5 C22.6,17.1 20.5,19 17.7,19 Z")

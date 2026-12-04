@@ -366,7 +366,8 @@ private fun PlaybackSettingsSection(model: CodaModel) {
         SettingsSection("播放") {
             var qualityMenu by remember { mutableStateOf(false) }
             Box {
-                SettingsLine("播放音质偏好", model.audioQuality.label, trailing = { SettingsMenuArrow() },
+                SettingsLine("播放音质偏好", if (model.alwaysHighestQuality) "总是最高" else model.audioQuality.label,
+                    trailing = { SettingsMenuArrow() },
                     action = { qualityMenu = true })
                 AudioQualityMenu(model, qualityMenu, onDismissRequest = { qualityMenu = false })
             }

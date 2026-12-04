@@ -255,7 +255,7 @@ private fun ExploreShelf(
 ) {
     val state = exploreCategoryState(model, category)
     val tabVisible = LocalPhoneTabVisible.current
-    LaunchedEffect(category, tabVisible) {
+    LaunchedEffect(category, tabVisible, model.subscriptionSessionVersion) {
         if (tabVisible && category != "推荐歌单") model.loadExplorePlaylists(category)
     }
     val more = { loadExploreCategory(model, category) }
@@ -294,14 +294,20 @@ private fun ExploreShelf(
 @Composable
 internal fun ExploreCategoryPage(
     model: CodaModel, category: String, bottom: Dp, wide: Boolean, back: () -> Unit, open: (CatalogEntry) -> Unit,
+    origin: String = "探索",
 ) {
     val state = exploreCategoryState(model, category)
     val tabVisible = LocalPhoneTabVisible.current
-    LaunchedEffect(category, tabVisible) {
+    LaunchedEffect(category, tabVisible, model.subscriptionSessionVersion) {
         if (tabVisible && category != "推荐歌单") model.loadExplorePlaylists(category)
     }
     Column(Modifier.fillMaxSize()) {
-        CatalogBackBar("探索", category.substringAfter('/'), back)
+        val title = if (origin == "推荐") when (category) {
+            "新碟" -> "新碟上架"
+            "热门歌手" -> "推荐歌手"
+            else -> category.substringAfter('/')
+        } else category.substringAfter('/')
+        CatalogBackBar(origin, title, back)
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val width = maxWidth
             LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = bottom + 16.dp)) {

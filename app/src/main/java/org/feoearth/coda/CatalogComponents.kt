@@ -8,6 +8,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,6 +69,16 @@ internal fun playCountText(count: Long): String = when {
     else -> count.toString()
 }
 
+private fun homePlayCount(count: Long): String = if (Locale.getDefault().language == "zh") when {
+    count >= 100_000_000 -> String.format(Locale.ROOT, "%.1f亿", count / 100_000_000.0)
+    count >= 10_000 -> String.format(Locale.ROOT, "%.1f万", count / 10_000.0)
+    else -> count.toString()
+} else when {
+    count >= 1_000_000_000 -> String.format(Locale.ROOT, "%.1fB", count / 1_000_000_000.0)
+    count >= 10_000 -> playCountText(count)
+    else -> count.toString()
+}
+
 @Composable
 internal fun CatalogSectionHeader(title: String, modifier: Modifier = Modifier, open: (() -> Unit)? = null) {
     Row(
@@ -104,14 +116,19 @@ internal fun CatalogCoverCard(
     open: (CatalogEntry) -> Unit,
     subtitle: String? = null,
     reserveTitleSpace: Boolean = false,
+    homeStyle: Boolean = false,
 ) {
     val artist = entry.kind == CatalogKind.Artists
     Column(
-        modifier.clip(RoundedCornerShape(8.dp)).clickable { open(entry) },
+        if (homeStyle) modifier.homeCardClick { open(entry) }
+        else modifier.clip(RoundedCornerShape(8.dp)).clickable { open(entry) },
         horizontalAlignment = if (artist) Alignment.CenterHorizontally else Alignment.Start,
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
-            Artwork(entry.displayTrack(), Modifier.fillMaxSize(), CatalogCoverRadius, circular = artist)
+            Artwork(entry.displayTrack(), Modifier.fillMaxSize(), CatalogCoverRadius, circular = artist, continuous = homeStyle)
+            if (homeStyle) Box(Modifier.matchParentSize().border(
+                .5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .08f), ContinuousArtworkShape(CatalogCoverRadius),
+            ))
             if (entry.kind == CatalogKind.Playlists && entry.playCount > 0) {
                 Row(
                     Modifier.align(Alignment.TopEnd).padding(8.dp).clip(CircleShape)
@@ -120,7 +137,8 @@ internal fun CatalogCoverCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(PlayerIcons.Play, null, Modifier.size(8.dp), tint = Color.White)
-                    Text(playCountText(entry.playCount), color = Color.White, fontSize = 10.sp,
+                    Text(if (homeStyle) homePlayCount(entry.playCount) else playCountText(entry.playCount),
+                        color = Color.White, fontSize = if (homeStyle) 11.sp else 10.sp,
                         lineHeight = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -221,7 +239,7 @@ internal fun LazyListScope.catalogTrackList(
 }
 
 @Composable
-internal fun TrackChartRank(rank: ChartRank) {
+internal fun TrackChartRank(rank: ChartRank, homeStyle: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val change = rank.previous?.minus(rank.position)
     val direction = rank.growth ?: change?.toDouble() ?: 0.0
@@ -240,12 +258,28 @@ internal fun TrackChartRank(rank: ChartRank) {
     val tint = when {
         rank.previous == 0 -> colors.primary
         direction > 0 -> CodaRed
-        direction < 0 -> Color(0xFF278555)
+        direction < 0 -> if (homeStyle) Color(0xFF34C759) else Color(0xFF278555)
         else -> colors.onSurfaceVariant
     }
-    Column(Modifier.widthIn(min = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(rank.position.toString(), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-        Text(marker + note, fontSize = 10.sp, color = tint)
+    if (homeStyle) {
+        Column(Modifier.width(HomeChartRankWidth), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(rank.position.toString(), fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
+                color = if (rank.position <= 3) Color.Red else colors.onSurfaceVariant,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"))
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (marker.isNotEmpty()) Text(marker, fontSize = 7.sp, lineHeight = 10.sp, color = tint)
+                val isNew = rank.previous == 0 && rank.growth == null
+                Text(note, fontSize = if (isNew) 9.sp else 10.sp, lineHeight = 12.sp,
+                    fontWeight = if (isNew) FontWeight.SemiBold else FontWeight.Normal, color = tint,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"), maxLines = 1)
+            }
+        }
+    } else {
+        Column(Modifier.widthIn(min = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(rank.position.toString(), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(marker + note, fontSize = 10.sp, color = tint)
+        }
     }
 }
 

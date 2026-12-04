@@ -210,21 +210,21 @@ internal object QQMusic {
         }.distinctBy(CatalogEntry::id)
     }
 
-    internal fun chartDetails(id: Long): CollectionDetails {
-        val params = JSONObject().put("topid", id).put("offset", 0).put("num", CHART_SIZE)
+    internal fun chartDetails(id: Long, limit: Int = CHART_SIZE): CollectionDetails {
+        val params = JSONObject().put("topid", id).put("offset", 0).put("num", limit)
         val request = JSONObject().put("comm", JSONObject().put("ct", 24).put("cv", 0).put("format", "json"))
             .put("req_0", JSONObject().put("module", "musicToplist.ToplistInfoServer").put("method", "GetDetail").put("param", params))
         val details = try {
             val reply = get("https://u.y.qq.com/cgi-bin/musicu.fcg", mapOf("format" to "json", "data" to request.toString()))
             val block = reply.getJSONObject("req_0")
             if (block.optInt("code") != 0) throw IOException("QQ 音乐排行榜读取失败")
-            rankedDetails(block.getJSONObject("data"))
+            rankedDetails(block.getJSONObject("data"), limit)
         } catch (_: Exception) {
             null
         }
         if (details != null && details.tracks.isNotEmpty()) return details
 
-        val tracks = legacyRankedTracks { offset, pageSize ->
+        val tracks = legacyRankedTracks(limit) { offset, pageSize ->
             get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg", mapOf(
                 "format" to "json", "page" to "detail", "type" to "top", "topid" to id.toString(),
                 "song_begin" to offset.toString(), "song_num" to pageSize.toString(),
@@ -233,11 +233,11 @@ internal object QQMusic {
         return CollectionDetails(tracks, ranks = tracks.mapIndexed { index, track -> track.id to ChartRank(index + 1) }.toMap())
     }
 
-    internal fun legacyRankedTracks(loadPage: (offset: Int, pageSize: Int) -> JSONObject): List<Track> {
+    internal fun legacyRankedTracks(limit: Int = CHART_SIZE, loadPage: (offset: Int, pageSize: Int) -> JSONObject): List<Track> {
         val result = linkedMapOf<String, Track>()
         var offset = 0
-        while (offset < CHART_SIZE) {
-            val pageSize = minOf(50, CHART_SIZE - offset)
+        while (offset < limit) {
+            val pageSize = minOf(50, limit - offset)
             val page = try {
                 loadPage(offset, pageSize)
             } catch (error: Exception) {
@@ -252,12 +252,12 @@ internal object QQMusic {
             val lastPage = if (total > 0) offset >= total else rows.length() < pageSize
             if (lastPage || result.size == before) break
         }
-        return result.values.take(CHART_SIZE)
+        return result.values.take(limit)
     }
 
     internal fun rankedTracks(payload: JSONObject): List<Track> = rankedDetails(payload).tracks
 
-    internal fun rankedDetails(payload: JSONObject): CollectionDetails {
+    internal fun rankedDetails(payload: JSONObject, limit: Int = CHART_SIZE): CollectionDetails {
         if (payload.optInt("retCode") != 0) throw IOException("QQ 音乐排行榜读取失败")
         val songs = tracks(payload.getJSONArray("songInfoList")).distinctBy(Track::providerSongID).associateBy(Track::providerSongID)
         val chart = payload.getJSONObject("data")
@@ -276,7 +276,7 @@ internal object QQMusic {
             }
             val growth = if (type == 6) value.removeSuffix("%").toDoubleOrNull()?.takeIf(Double::isFinite) else null
             track to ChartRank(rank, previous, growth)
-        }.distinctBy { it.first.id }.take(CHART_SIZE)
+        }.distinctBy { it.first.id }.take(limit)
         return CollectionDetails(entries.map { it.first }, title = chart.string("title"),
             artwork = QQLibrary.qqImage(chart.string("frontPicUrl", "headPicUrl", "picUrl")),
             ranks = entries.associate { it.first.id to it.second })
@@ -381,7 +381,10 @@ internal object QQMusic {
                 song.optString("albumname", album?.optString("name").orEmpty()),
                 albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" },
                 song.optLong("interval") * 1000L, mediaMid = mediaMid,
-                providerSongID = song.string("songid", "id"))
+                providerSongID = song.string("songid", "id"), albumMid = albumMid,
+                artists = singers.objects().mapNotNull { row ->
+                    row.string("name")?.let { TrackArtist(it, row.optLong("id"), row.string("mid", "singer_mid")) }
+                })
         }.distinctBy(Track::id)
 
     fun stream(mid: String, mediaMid: String?): URI = stream(mid, mediaMid, AudioQuality.Standard)
@@ -405,17 +408,103 @@ internal object QQMusic {
             connection.outputStream.use { it.write(body.toByteArray()) }
             if (connection.responseCode !in 200..299) throw IOException("QQ 评论暂时不可用")
             val json = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
-            val group = json.optJSONObject(if (hot) "hot_comment" else "comment")
+            val status = json.string("code", "retcode")?.toIntOrNull()
+            if (status != null && status != 0) throw IOException("QQ 评论暂时不可用（$status）")
+            val regular = json.optJSONObject("comment")
+            val group = if (hot) json.optJSONObject("hot_comment") else regular
             val items = group?.optJSONArray("commentlist").objects()
+            val total = regular?.commentCount("commenttotal")?.takeIf { it > 0 || items.isEmpty() }
+            fun author(item: JSONObject) = commentAuthor(item.string("uin", "userId"),
+                item.string("nick", "rootcommentnick", "nickname")?.removePrefix("@"), item.string("avatarurl", "avatarUrl"))
             val rows = items.mapNotNull { item ->
-                commentRow(item.string("commentid", "rootcommentid"), item.string("nick", "rootcommentnick")?.removePrefix("@"),
-                    item.string("rootcommentcontent"), item.optInt("praisenum"))
+                val key = listOfNotNull(item.string("rootcommentid"), item.string("commentid"))
+                    .joinToString("_").takeIf(String::isNotEmpty)
+                val replies = item.commentReplies("beReplied", "reply_comments", "replies") {
+                    author(it.optJSONObject("user") ?: it)
+                }.map { it.copy(content = it.content?.let(::decodeCommentText)) }
+                commentRow(key, author(item), item.string("rootcommentcontent", "commentcontent")?.let(::decodeCommentText),
+                    item.commentCount("praisenum") ?: 0, item.commentFlag("isPraise", "ispraise") == true,
+                    commentTime(item.string("time")), replies, fallbackName = "QQ 音乐用户")
             }
-            return CommentsPage(rows, (page + 1).toString().takeIf { !hot && items.size >= 20 })
+            val more = total?.let { (page + 1L) * 20 < it } ?: (items.size >= 20)
+            return CommentsPage(rows, (page + 1).toString().takeIf { !hot && items.isNotEmpty() && more }, total)
         } finally {
             connection.disconnect()
         }
     }
+
+    private val commentEmojiPattern = Regex("""\[em\](e\d+)\[/em\]""")
+    private val commentEmojis = mapOf(
+        "e400846" to "😘",
+        "e400874" to "😴",
+        "e400825" to "😃",
+        "e400847" to "😙",
+        "e400835" to "😍",
+        "e400873" to "😳",
+        "e400836" to "😎",
+        "e400867" to "😭",
+        "e400832" to "😊",
+        "e400837" to "😏",
+        "e400875" to "😫",
+        "e400831" to "😉",
+        "e400855" to "😡",
+        "e400823" to "😄",
+        "e400862" to "😨",
+        "e400844" to "😖",
+        "e400841" to "😓",
+        "e400830" to "😈",
+        "e400828" to "😆",
+        "e400833" to "😋",
+        "e400822" to "😀",
+        "e400843" to "😕",
+        "e400829" to "😇",
+        "e400824" to "😂",
+        "e400834" to "😌",
+        "e400877" to "😷",
+        "e400132" to "🍉",
+        "e400181" to "🍺",
+        "e401067" to "☕️",
+        "e400186" to "🥧",
+        "e400343" to "🐷",
+        "e400116" to "🌹",
+        "e400126" to "🍃",
+        "e400613" to "💋",
+        "e401236" to "❤️",
+        "e400622" to "💔",
+        "e400637" to "💣",
+        "e400643" to "💩",
+        "e400773" to "🔪",
+        "e400102" to "🌛",
+        "e401328" to "🌞",
+        "e400420" to "👏",
+        "e400914" to "🙌",
+        "e400408" to "👍",
+        "e400414" to "👎",
+        "e401121" to "✋",
+        "e400396" to "👋",
+        "e400384" to "👉",
+        "e401115" to "✊",
+        "e400402" to "👌",
+        "e400905" to "🙈",
+        "e400906" to "🙉",
+        "e400907" to "🙊",
+        "e400562" to "👻",
+        "e400932" to "🙏",
+        "e400644" to "💪",
+        "e400611" to "💉",
+        "e400185" to "🎁",
+        "e400655" to "💰",
+        "e400325" to "🐥",
+        "e400612" to "💊",
+        "e400198" to "🎉",
+        "e401685" to "⚡️",
+        "e400631" to "💝",
+        "e400768" to "🔥",
+        "e400432" to "👑",
+    )
+
+    private fun decodeCommentText(text: String): String =
+        commentEmojiPattern.replace(text) { commentEmojis[it.groupValues[1]].orEmpty() }.replace("\\n", "\n")
 
     fun lyrics(mid: String, songID: Long? = null): TrackLyrics {
         val resolved = songID?.takeIf { it > 0 } ?: QQPlayback.lookupSongId(mid)

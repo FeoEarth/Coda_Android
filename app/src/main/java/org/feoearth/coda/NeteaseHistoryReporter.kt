@@ -104,10 +104,11 @@ internal class NeteaseHistoryReporter(context: Context, private val player: ExoP
         if (!player.isPlaying) return
         val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: track.duration
         val audio = PlaybackAudioFacts.get("netease/" + account.id, id.toString())
-        val rate = audio?.bitrate ?: player.audioFormat?.bitrate?.takeIf { it > 0 }
+        val served = PlayerQuality.state.value.takeIf { it.item == item.playbackResourceId() }?.served
+        val rate = served?.bitrate ?: audio?.bitrate ?: player.audioFormat?.bitrate?.takeIf { it > 0 }
         val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID)?.takeIf { it > 0 } ?: track.albumId ?: 0
         val song = NeteasePlaybackLog.Song(id, source, (duration / 1000).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
-            audio?.quality, track.fee, rate?.div(1000))
+            served?.quality ?: audio?.quality, track.fee, rate?.div(1000))
         val session = Session(item.mediaId, account, song, System.currentTimeMillis(), player.currentPosition,
             SystemClock.elapsedRealtime(), true)
         current = session

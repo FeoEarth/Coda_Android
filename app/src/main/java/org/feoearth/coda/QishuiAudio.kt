@@ -14,7 +14,9 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-internal data class QishuiStream(val url: URI, val bitrate: Long, val playAuth: String?)
+internal data class QishuiStream(
+    val url: URI, val bitrate: Long, val playAuth: String?, val quality: AudioQuality? = null, val bytes: Long? = null,
+)
 
 internal object QishuiAudio {
     fun key(playAuth: String): ByteArray {

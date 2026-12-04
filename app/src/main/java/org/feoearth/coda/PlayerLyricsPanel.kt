@@ -131,11 +131,13 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
         object : NestedScrollConnection {
             private val tracker = LyricScrollVisibility()
             private var flinging = false
+            private var dragging = false
             private var interfaceVisible = currentPresentation.controlsVisible
 
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    if (!browsing) tracker.begin(currentPresentation.controlsVisible)
+                    if (!dragging) tracker.begin(currentPresentation.controlsVisible)
+                    dragging = true
                     browsing = true
                     feedback = null
                     motion.cascade = null
@@ -163,6 +165,7 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                 flinging = false
+                dragging = false
                 return Velocity.Zero
             }
         }

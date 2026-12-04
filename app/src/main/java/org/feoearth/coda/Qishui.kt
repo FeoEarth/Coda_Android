@@ -241,16 +241,35 @@ internal object Qishui {
         return plays
     }
 
-    fun comments(id: String, hot: Boolean, cursor: String?): CommentsPage {
+    fun comments(id: String, hot: Boolean, cursor: String?, cookies: Map<String, String> = credentials): CommentsPage {
         val body = get("$pc/luna/pc/comments", mapOf("aid" to "386088", "group_id" to id, "group_type" to "0",
             "count" to "20", "cursor" to cursor.orEmpty(), "sort_type" to (if (hot) "hot" else "time"),
-            "image_strategy" to "2"), account = credentials)
-        val items = body.optJSONArray("comments").objects()
-        val rows = items.mapNotNull { item ->
-            commentRow(item.string("id"), item.optJSONObject("user")?.string("nickname"),
-                item.string("content"), item.optInt("count_digged"), item.flag("user_digged"))
+            "image_strategy" to "2"), account = cookies)
+        val total = body.commentCount("count")
+        val more = body.flag("has_more")
+        val comments = body.optJSONArray("comments")
+        if (comments == null && (total != 0 || more)) throw IOException("汽水评论暂时无法读取")
+        val next = body.string("cursor")?.takeIf { it != cursor }
+        if (more && next == null) throw IOException("汽水评论分页无效")
+        fun author(user: JSONObject?): SongComment.Author? {
+            val avatar = listOf("thumb_avatar_url", "medium_avatar_url").firstNotNullOfOrNull { key ->
+                val value = user?.opt(key)
+                commentAvatar(when (value) {
+                    is String -> value
+                    is JSONArray -> value.optString(0)
+                    else -> image(value, size = 96)
+                })
+            }
+            return commentAuthor(user?.string("id"), user?.string("nickname"), avatar)
         }
-        return CommentsPage(rows, body.string("cursor")?.takeIf { it != cursor && body.flag("has_more") })
+        val items = comments.objects()
+        val rows = items.mapNotNull { item ->
+            commentRow(item.string("id"), author(item.optJSONObject("user")), item.string("content"),
+                item.commentCount("count_digged") ?: 0, item.flag("user_digged"), commentTime(item.string("time_created")),
+                item.commentReplies("beReplied", "reply_comments", "replies") { author(it.optJSONObject("user")) },
+                fallbackName = "汽水音乐用户")
+        }
+        return CommentsPage(rows, next.takeIf { more }, total)
     }
 
     fun lyrics(id: String): TrackLyrics {
@@ -289,35 +308,74 @@ internal object Qishui {
         if (resource.playAuth == null) resource.url else throw TrackUnavailable()
     }
 
-    fun resolveStream(id: String, prepare: (QishuiStream, Map<String, String>) -> URI): URI {
+    fun resolveStream(id: String, prepare: (QishuiStream, Map<String, String>) -> URI): URI =
+        audioResource(id, null, prepare).url
+
+    fun audioResource(
+        id: String, requested: AudioQuality?, prepare: (QishuiStream, Map<String, String>) -> URI,
+        highest: Boolean = requested == null, rejected: RejectedAudio = RejectedAudio(), duration: Long = 0,
+    ): OfficialAudio {
         val session = credentials
+        val order = AudioQualityPolicy.order(MusicProvider.Qishui, requested ?: AudioQuality.Standard, highest)
+        val candidates = AudioCandidates(order, rejected)
+        val resources = playbackBatches(id, session).flatten().distinctBy(QishuiStream::url).toList()
+            .sortedWith(compareBy<QishuiStream> { order.indexOf(it.quality).takeIf { rank -> rank >= 0 } ?: order.size }
+                .thenBy { it.playAuth != null }.thenByDescending(QishuiStream::bitrate))
+        for (resource in resources.take(12)) {
+            checkAudioRequest()
+            if (credentials != session) throw TrackUnavailable("汽水音乐账号已切换")
+            val variant = "qishui/${resource.url.rawPath}"
+            if (variant in rejected.variants) continue
+            val media = candidates.tryResource {
+                val probed = inspect(resource, duration) ?: return@tryResource null
+                if (probed.quality != null && probed.quality !in order || probed.specification?.hasDecoder() == false) {
+                    return@tryResource null
+                }
+                if (!rejected.accepts(probed)) return@tryResource null
+                val url = prepare(resource, session)
+                if (url.scheme == "file") OfficialAudioProbe.local(url, duration)?.copy(tierCode = variant, fileId = probed.fileId)
+                else probed.copy(url = url)
+            }
+            candidates.offer(media, fallback = resource.playAuth == null &&
+                resource.quality in setOf(null, AudioQuality.Standard))
+            if (candidates.canStop(order.first())) break
+        }
+        if (credentials != session) throw TrackUnavailable("汽水音乐账号已切换")
+        return candidates.result()
+    }
+
+    fun qualityOptions(id: String, duration: Long): List<DetectedQuality> {
+        val account = credentials
+        val media = playbackBatches(id, account).flatten().distinctBy(QishuiStream::url).take(12).mapNotNull {
+            checkAudioRequest()
+            inspect(it, duration)
+        }.toList()
+        if (credentials != account) throw TrackUnavailable("汽水音乐账号已切换")
+        return media.qualityOptions()
+    }
+
+    private fun inspect(resource: QishuiStream, duration: Long): OfficialAudio? =
+        OfficialAudioProbe.remote(resource.url, "https://qishui.douyin.com/", duration, bitrateBps(resource.bitrate))
+            ?.copy(fileId = resource.url.rawPath, tierCode = "qishui/${resource.url.rawPath}")
+
+    private fun playbackBatches(id: String, session: Map<String, String>): Sequence<List<QishuiStream>> = sequence {
+        fun allowed(items: List<QishuiStream>) = items.filter { it.playAuth == null || validToken(session["sessionid"]) }
         for (fromPC in listOf(true, false)) {
+            if (credentials != session || Thread.currentThread().isInterrupted) break
             val body = runCatching { trackInfo(id, fromPC, session) }.getOrNull() ?: continue
             val track = track(body) ?: continue
             val player = body.optJSONObject("track_player") ?: body.optJSONObject("seo_track")?.optJSONObject("track_player")
                 ?: continue
-            prepareCandidates(track, player, session, prepare)?.let { return it }
+            val direct = runCatching { playable(track, player) }.getOrDefault(emptyList())
+            if (direct.isNotEmpty()) yield(allowed(direct))
             val playerLink = mediaURI(player.text("url_player_info")) ?: continue
             val external = runCatching { http(playerLink, browser) }.getOrNull() ?: continue
             val result = external.optJSONObject("Result") ?: external.optJSONObject("result") ?: continue
             val data = result.optJSONObject("Data") ?: result.optJSONObject("data") ?: continue
             val streams = data.opt("PlayInfoList") ?: data.opt("play_info_list")
-            prepareCandidates(track, JSONObject().put("video_model", streams), session, prepare)?.let { return it }
+            yield(allowed(runCatching { playable(track, JSONObject().put("video_model", streams)) }.getOrDefault(emptyList())))
         }
-        throw TrackUnavailable()
-    }
-
-    private fun prepareCandidates(
-        track: JSONObject, player: JSONObject, session: Map<String, String>,
-        prepare: (QishuiStream, Map<String, String>) -> URI,
-    ): URI? {
-        val candidates = runCatching { playable(track, player) }.getOrDefault(emptyList())
-        for (resource in candidates.take(6)) {
-            if (credentials != session || Thread.currentThread().isInterrupted) return null
-            if (resource.playAuth != null && !validToken(session["sessionid"])) continue
-            runCatching { prepare(resource, session) }.getOrNull()?.let { return it }
-        }
-        return null
+        if (credentials != session) throw TrackUnavailable()
     }
 
     private fun playable(track: JSONObject, player: JSONObject): List<QishuiStream> {
@@ -355,8 +413,18 @@ internal object Qishui {
             ?: inheritedAuth
         if (duration > 0 && duration >= full - 1000) {
             val rate = (number(node, "bitrate", "Bitrate", "BitRate") ?: meta?.optDouble("bitrate") ?: 0.0).toLong()
+            val size = number(node, "size", "Size", "FileSize")?.toLong()?.takeIf { it > 0 }
+            val format = node.string("format", "Format", "codec", "Codec")?.lowercase()
+            val name = node.string("quality", "Quality", "definition", "Definition")?.lowercase().orEmpty()
+            val quality = when {
+                format in setOf("flac", "alac", "wav") -> if (node.optInt("sample_rate") > 48_000 || node.optInt("bit_depth") > 16)
+                    AudioQuality.HiRes else AudioQuality.Lossless
+                "highest" in name -> AudioQuality.Extra
+                "higher" in name -> AudioQuality.Higher
+                else -> (bitrateBps(rate) ?: estimatedBitrate(size, duration))?.let(AudioHeader::lossyTier)
+            }
             val url = addresses.firstNotNullOfOrNull { key -> mediaURI(node.text(key)) }
-            if (url != null) result += QishuiStream(url, rate, ownAuth)
+            if (url != null) result += QishuiStream(url, rate, ownAuth, quality, size)
         }
         node.keys().forEach { collectStreams(node.opt(it), duration, ownAuth, full, result, depth + 1) }
     }
@@ -376,20 +444,23 @@ internal object Qishui {
         val id = track?.text("id") ?: return null
         val title = track.text("name") ?: return null
         val album = track.optJSONObject("album")
-        val artists = track.rows("artists").mapNotNull { it.text("name") ?: it.text("simple_display_name")
-            ?: it.optJSONObject("user_info")?.text("nickname") }.joinToString(" / ")
-        return Track("qishui:$id", title, artists, album?.optString("name").orEmpty(),
+        val artists = track.rows("artists").mapNotNull { item ->
+            val name = item.text("name") ?: item.text("simple_display_name")
+                ?: item.optJSONObject("user_info")?.text("nickname") ?: return@mapNotNull null
+            TrackArtist(name, item.text("id")?.toLongOrNull() ?: 0L)
+        }
+        return Track("qishui:$id", title, artists.joinToString(" / ", transform = TrackArtist::name), album?.optString("name").orEmpty(),
             image(album?.opt("url_cover") ?: album?.opt("cover_url") ?: track.opt("url_cover") ?: track.opt("cover_url")),
-            track.optLong("duration", track.optLong("duration_ms")))
+            track.optLong("duration", track.optLong("duration_ms")), albumId = album?.text("id")?.toLongOrNull(), artists = artists)
     }
 
-    private fun image(value: Any?): String? {
+    private fun image(value: Any?, size: Int = 960): String? {
         if (value is String) return value.takeIf { it.startsWith("https://") }
         if (value !is JSONObject) return null
         val path = value.text("uri")
         val template = value.text("template_prefix")
         if (path != null && template != null && !path.contains("://")) {
-            return "https://p3-luna.douyinpic.com/img/$path~$template-resize:960:960.png"
+            return "https://p3-luna.douyinpic.com/img/$path~$template-resize:$size:$size.png"
         }
         val first = value.optJSONArray("urls")?.optString(0)?.takeIf { it.startsWith("https://") }
             ?: value.text("url")?.takeIf { it.startsWith("https://") }
