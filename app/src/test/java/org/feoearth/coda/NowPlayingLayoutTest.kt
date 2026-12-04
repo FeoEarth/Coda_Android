@@ -87,4 +87,32 @@ class NowPlayingLayoutTest {
         assertEquals(shown.calculateTopPadding(), hidden.calculateTopPadding())
         assertTrue(hidden.calculateBottomPadding() > shown.calculateBottomPadding())
     }
+
+    @Test
+    fun narrowAndScaledHeadersMoveFullSizeActionsBelowTheTrack() {
+        val wide = PlayerMetadataPlan(360.dp, 56.dp, 20.dp, 3)
+        val narrow = PlayerMetadataPlan(240.dp, 56.dp, 20.dp, 3)
+        val scaled = PlayerMetadataPlan(360.dp, 100.dp, 36.dp, 3)
+        val lyrics = PlayerMetadataPlan(340.dp, 56.dp, 20.dp, 3, hasArtwork = true)
+
+        assertTrue(!wide.actionsBelow)
+        assertEquals(56.dp, wide.height)
+        assertTrue(narrow.actionsBelow)
+        assertTrue(scaled.actionsBelow)
+        assertTrue(lyrics.actionsBelow)
+        assertEquals(3, narrow.actionsPerRow)
+        assertEquals(108.dp, narrow.height)
+        assertEquals(152.dp, scaled.height)
+        assertEquals(124.dp, lyrics.height)
+    }
+
+    @Test
+    fun shortLandscapeKeepsTheHeaderWhenTheCoverShrinks() {
+        val layout = PhoneLandscapePlayerPlan(680.dp, 260.dp)
+        val preferred = PlayerMetadataPlan(layout.maxMetadataWidth, 56.dp, 17.dp, 3)
+        val metadataWidth = layout.metadataWidth(preferred.preferredWidth)
+        assertTrue(metadataWidth > layout.coverSize)
+        assertTrue(metadataWidth <= layout.leftWidth)
+        assertTrue(!PlayerMetadataPlan(metadataWidth, 56.dp, 17.dp, 3).actionsBelow)
+    }
 }

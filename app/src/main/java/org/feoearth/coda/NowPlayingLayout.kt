@@ -63,6 +63,30 @@ internal class NowPlayingSplitGeometry(
     val panelWidth = (width - halfWidth - horizontalInset).coerceAtLeast(0.dp)
 }
 
+// The native header uses 44-point actions and 8-point gaps. Keep those
+// targets and let the actions move below the text when space runs out.
+internal class PlayerMetadataPlan(
+    val width: Dp, textHeight: Dp, titleEm: Dp, val actionCount: Int, val hasArtwork: Boolean = false,
+) {
+    private val actionsWidth = ActionSize * actionCount + Gap * (actionCount - 1).coerceAtLeast(0)
+    val preferredWidth = if (actionCount == 0) 0.dp else
+        actionsWidth + Gap + titleEm * 6 + (if (hasArtwork) ArtworkSize + ArtworkGap else 0.dp)
+    val actionsBelow = width < preferredWidth
+    val actionsPerRow = ((width + Gap) / (ActionSize + Gap)).toInt().coerceIn(1, actionCount.coerceAtLeast(1))
+    private val actionRows = (actionCount + actionsPerRow - 1) / actionsPerRow
+    val height = if (actionsBelow) {
+        maxOf(textHeight, if (hasArtwork) ArtworkSize else 0.dp) +
+            Gap * actionRows + ActionSize * actionRows
+    } else maxOf(textHeight, if (hasArtwork) ArtworkSize else 0.dp, if (actionCount > 0) ActionSize else 0.dp)
+
+    companion object {
+        val ArtworkSize = 72.dp
+        val ArtworkGap = 12.dp
+        val ActionSize = 44.dp
+        val Gap = 8.dp
+    }
+}
+
 // NowPlayingView.phoneRegularLayout, measured after applying the system insets.
 internal class PhoneLandscapePlayerPlan(private val width: Dp, private val height: Dp, val metadataHeight: Dp = 56.dp) {
     private fun geometry(reserved: Dp) = NowPlayingSplitGeometry(width, height, reserved, HandleWidth, 16.dp, 20.dp)
@@ -75,6 +99,10 @@ internal class PhoneLandscapePlayerPlan(private val width: Dp, private val heigh
     val leftWidth = split.halfWidth
     val trailingInset = split.horizontalInset
     val coverSize = minOf(split.playerWidth, contentHeight - reserved).coerceAtLeast(0.dp)
+    // Prefer the artwork's original width, with room to grow into the
+    // left column when the available height made the square artwork small.
+    val maxMetadataWidth = (leftWidth - 40.dp).coerceAtLeast(0.dp)
+    fun metadataWidth(preferred: Dp) = maxOf(coverSize, minOf(maxMetadataWidth, preferred))
     val panelWidth = split.panelWidth
     val controlsWidth = portraitControlsWidth(panelWidth + 16.dp, tablet = false)
 

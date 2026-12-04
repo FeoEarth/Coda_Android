@@ -1,14 +1,11 @@
 package org.feoearth.coda
 
 import android.animation.ValueAnimator
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.updateTransition
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
@@ -17,10 +14,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -32,22 +30,28 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.lerp
 import kotlin.math.abs
-
-private val playerEntrance = CubicBezierEasing(.16f, 1f, .3f, 1f)
+import kotlin.math.roundToInt
 
 /** Screen-space drag tracking. The gesture surface stays still while its child transforms. */
 internal fun Modifier.playerVerticalDrag(
@@ -57,12 +61,13 @@ internal fun Modifier.playerVerticalDrag(
     onDrag: (Float) -> Unit = {},
     onEnd: (distance: Float, velocity: Float) -> Unit,
     onCancel: () -> Unit = {},
+    coordinateSpace: Any? = null,
 ): Modifier = if (!enabled) this else composed {
     val accepts by rememberUpdatedState(acceptDown)
     val dragBy by rememberUpdatedState(onDrag)
     val release by rememberUpdatedState(onEnd)
     val cancel by rememberUpdatedState(onCancel)
-    pointerInput(direction) {
+    pointerInput(direction, coordinateSpace) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             if (!accepts(down.position)) return@awaitEachGesture
@@ -73,46 +78,50 @@ internal fun Modifier.playerVerticalDrag(
                 eligible = eligible && abs(movement.y) > abs(movement.x) && movement.y * direction > 0
                 if (eligible) change.consume()
             } ?: return@awaitEachGesture
-            tracker.addPosition(down.uptimeMillis, down.position)
-            tracker.addPosition(drag.uptimeMillis, drag.position)
+            tracker.addPointerInputChange(down)
+            tracker.addPointerInputChange(drag)
             var distance = drag.position.y - down.position.y
             dragBy(distance)
-            val released = verticalDrag(drag.id) { change ->
-                distance += change.position.y - change.previousPosition.y
-                tracker.addPosition(change.uptimeMillis, change.position)
-                change.consume()
-                dragBy(distance)
+            var completed = false
+            try {
+                val released = verticalDrag(drag.id) { change ->
+                    distance += change.position.y - change.previousPosition.y
+                    tracker.addPointerInputChange(change)
+                    change.consume()
+                    dragBy(distance)
+                }
+                if (released) {
+                    // A brief pause before lifting cancels the fling prediction.
+                    val up = currentEvent.changes.firstOrNull { it.id == drag.id }
+                    if (up != null) tracker.addPointerInputChange(up)
+                    completed = true
+                    release(distance, tracker.calculateVelocity().y)
+                }
+            } finally {
+                if (!completed) cancel()
             }
-            if (released) {
-                // A brief pause before lifting cancels the fling prediction.
-                val up = currentEvent.changes.firstOrNull { it.id == drag.id }
-                if (up != null) tracker.addPosition(up.uptimeMillis, up.position)
-                release(distance, tracker.calculateVelocity().y)
-            } else cancel()
         }
     }
 }
 
 @Composable
 internal fun PlayerPresentation(
-    model: CodaModel, expanded: Boolean, source: Rect?, onNeteaseLogin: () -> Unit,
-    openCollection: (CatalogEntry) -> Unit, close: () -> Unit,
+    model: CodaModel, expanded: Boolean, dock: PlayerDockAnchor?, motion: PlayerZoomMotion,
+    onNeteaseLogin: () -> Unit, openCollection: (CatalogEntry) -> Unit, reopen: () -> Unit, close: () -> Unit,
 ) {
-    val transition = updateTransition(expanded, label = "Player presentation")
-    val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
-    val progress by transition.animateFloat(transitionSpec = {
-        when {
-            reducedMotion -> tween(160)
-            targetState -> tween(520, easing = playerEntrance)
-            else -> tween(310, easing = FastOutSlowInEasing)
-        }
-    }, label = "Player progress") { if (it) 1f else 0f }
-    if (!transition.currentState && !transition.targetState) return
+    val density = LocalDensity.current
+    val window = LocalWindowInfo.current.containerSize
+    val source = dock?.takeIf { it.isIn(window) }
+    val reduced = rememberPlayerReduceMotion()
+    val collapsed = PlayerZoomGeometry.collapsed(source?.bounds, window, with(density) { source?.cornerRadius?.toPx() })
+    val epoch = motion.epoch
+    // Opacity has its own clock: a changing dock retargets the spring without restarting the fade.
+    LaunchedEffect(expanded, if (reduced) epoch else 0, reduced) { motion.animateOpacity(expanded, reduced, epoch) }
+    LaunchedEffect(expanded, collapsed, epoch, reduced) { motion.animateGeometry(expanded, collapsed, reduced, epoch) }
+    if (!expanded && !motion.visible) return
 
     val dismiss by rememberUpdatedState(close)
-    val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
-    val window = LocalWindowInfo.current.containerSize
     val safe = WindowInsets.safeDrawing
     val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
     val layout = with(density) {
@@ -122,79 +131,104 @@ internal fun PlayerPresentation(
         )
     }
     val landscape = layout == NowPlayingLayout.Landscape
-    val handleBottom = safe.getTop(density) + with(density) {
-        (if (landscape) PhoneLandscapePlayerPlan.ContentTop else 34.dp).toPx()
-    }
+    val handleBottom = safe.getTop(density) + with(density) { 52.dp.toPx() }
     val handleCenter = (window.width + safe.getLeft(density, direction) - safe.getRight(density, direction)) / 2f
-    val handleHalfWidth = with(density) { PhoneLandscapePlayerPlan.HandleTouchWidth.toPx() / 2 }
-    val dismissDistance = with(density) { 110.dp.toPx() }
-    val predictionDistance = with(density) { 190.dp.toPx() }
-    var dragDistance by remember { mutableFloatStateOf(0f) }
-    var dragging by remember { mutableStateOf(false) }
-    LaunchedEffect(expanded) {
-        if (expanded) {
-            dragging = false
-            dragDistance = 0f
-        }
-    }
-    val pull by animateFloatAsState(dragDistance, if (dragging) snap() else spring(.86f, 273f),
-        label = "Player drag")
+    val handleHalfWidth = with(density) { PhoneLandscapePlayerPlan.HandleTouchWidth.toPx() / 2f }
+    val height = window.height.toFloat().coerceAtLeast(1f)
+    val width = window.width.toFloat()
     val mask = remember { Path() }
 
-    Box(Modifier.fillMaxSize().semantics { paneTitle = "正在播放" }
-        .playerVerticalDrag(true, acceptDown = {
-            expanded && it.y <= handleBottom && (!landscape || abs(it.x - handleCenter) <= handleHalfWidth)
+    Box(Modifier.fillMaxSize().then(if (expanded) Modifier.semantics { paneTitle = "正在播放" }
+        else Modifier.clearAndSetSemantics {}).playerVerticalDrag(expanded, acceptDown = {
+            val pose = if (reduced) PlayerZoomPose() else motion.geometry.pose
+            val scale = pose.scale.coerceAtLeast(.01f)
+            val x = (it.x - width / 2 - pose.x * width) / scale + width / 2
+            val y = (it.y - height / 2 - pose.y.coerceAtLeast(0f) * height) / scale + height / 2
+            val maskTop = (1f - pose.maskHeight.coerceIn(0f, 1f)) * height / 2
+            y in maskTop..handleBottom && (!landscape || abs(x - handleCenter) <= handleHalfWidth)
         }, direction = 1,
-            onDrag = {
-                dragging = true
-                dragDistance = it.coerceAtLeast(0f)
-            },
+            onDrag = { motion.drag(it, height, density.density, reduced) },
             onEnd = { distance, velocity ->
-                if (distance > 0 && (distance > dismissDistance || distance + velocity * .25f > predictionDistance)) {
-                    dismiss()
-                } else {
-                    dragging = false
-                    dragDistance = 0f
-                }
+                val dismissing = shouldDismissPlayer(distance, velocity, density.density)
+                motion.release(distance, velocity, height, density.density, dismissing, collapsed)
+                if (dismissing) dismiss()
             },
-            onCancel = { dragging = false; dragDistance = 0f }
+            onCancel = { motion.release(0f, 0f, height, density.density, false, collapsed) },
+            coordinateSpace = window,
         )) {
         Box(Modifier.fillMaxSize().graphicsLayer {
-            val fraction = progress.coerceIn(0f, 1f)
-            if (reducedMotion) {
-                alpha = fraction * (1f - (pull / size.height.coerceAtLeast(1f)).coerceIn(0f, 1f))
-            } else {
-                val anchorScale = source?.let { (it.width / size.width.coerceAtLeast(1f)).coerceIn(.05f, 1f) } ?: 1f
-                val dragScale = 1f - .14f * (pull / size.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                val scale = lerp(anchorScale, dragScale, fraction)
+            alpha = motion.opacity
+            if (!reduced) {
+                val pose = motion.geometry.pose
+                val scale = pose.scale.coerceAtLeast(.01f)
                 scaleX = scale
                 scaleY = scale
-                translationX = lerp(source?.let { it.center.x - size.width / 2 } ?: 0f, 0f, fraction)
-                translationY = lerp(source?.let { it.center.y - size.height / 2 } ?: size.height, pull, fraction)
-                alpha = if (source == null) 1f else ((fraction - .04f) / .42f).coerceIn(0f, 1f)
+                translationX = pose.x * size.width
+                // A returning spring can overshoot upwards. Keep the bottom
+                // edge covered while the last few millimeters settle.
+                translationY = pose.y.coerceAtLeast(0f) * size.height
             }
         }.drawWithCache {
-            val anchor = source
-            val anchorScale = anchor?.let { (it.width / size.width.coerceAtLeast(1f)).coerceIn(.05f, 1f) } ?: 1f
             onDrawWithContent {
-                val fraction = progress.coerceIn(0f, 1f)
-                if (reducedMotion || (fraction == 1f && pull <= 0f)) {
+                val geometry = motion.geometry
+                if (reduced || (geometry.pose.maskHeight >= 1f && geometry.radius <= 0f)) {
                     drawContent()
                 } else {
-                    val maskHeight = lerp(anchor?.let { (it.height / anchorScale).coerceAtMost(size.height) } ?: size.height,
-                        size.height, fraction)
-                    val inset = (size.height - maskHeight) / 2
-                    val anchorRadius = anchor?.let { it.height / (2 * anchorScale) } ?: 0f
-                    val dragRadius = 36.dp.toPx() * (pull / 40.dp.toPx()).coerceIn(0f, 1f)
-                    val radius = lerp(anchorRadius, dragRadius, fraction).coerceIn(0f, maskHeight / 2)
+                    val heightToDraw = size.height * geometry.pose.maskHeight.coerceIn(0f, 1f)
+                    val inset = (size.height - heightToDraw) / 2
+                    val radius = geometry.radius.coerceIn(0f, heightToDraw / 2)
                     mask.rewind()
-                    mask.addRoundRect(RoundRect(Rect(0f, inset, size.width, size.height - inset), CornerRadius(radius)))
+                    if (source?.cornerRadius != null) {
+                        val outline = ContinuousArtworkShape(radius.toDp(), usesFullRadius = true)
+                            .createOutline(Size(size.width, heightToDraw), layoutDirection, this)
+                        mask.addPath(outline.path, Offset(0f, inset))
+                    } else {
+                        mask.addRoundRect(RoundRect(Rect(0f, inset, size.width, size.height - inset),
+                            CornerRadius(radius)))
+                    }
                     clipPath(mask) { this@onDrawWithContent.drawContent() }
                 }
             }
         }) {
-            val moving = transition.isRunning || transition.currentState != transition.targetState || dragging
-            PlayerScreen(model, expanded, moving, dismiss, onNeteaseLogin, openCollection)
+            // Keep the same lyric viewport and playback clock until the cover
+            // is fully transparent, even when a close is immediately reversed.
+            PlayerScreen(model, expanded, motion.moving || !expanded, dismiss, onNeteaseLogin, openCollection)
+        }
+        if (!expanded) {
+            Box(Modifier.matchParentSize().pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                }
+            })
         }
     }
+    if (!expanded && source != null && model.current != null) {
+        // While the outgoing surface still covers the dock, let a tap on the
+        // dock's track summary reverse it. This target vanishes with the fade.
+        val bounds = source.bounds
+        Box(Modifier.layout { measurable, constraints ->
+            val width = (bounds.width / 2f).roundToInt()
+            val left = if (layoutDirection == LayoutDirection.Ltr) bounds.left.roundToInt() else bounds.right.roundToInt() - width
+            val top = bounds.top.roundToInt()
+            val placeable = measurable.measure(Constraints.fixed(width, bounds.height.roundToInt()))
+            layout(constraints.maxWidth, constraints.maxHeight) { placeable.place(left, top) }
+        }.openPlayerOnSwipe(true, reopen).clickable(remember { MutableInteractionSource() }, indication = null, role = Role.Button,
+            onClickLabel = "打开正在播放", onClick = reopen))
+    }
+}
+
+@Composable
+private fun rememberPlayerReduceMotion(): Boolean {
+    val resolver = LocalContext.current.contentResolver
+    var reduced by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
+    DisposableEffect(resolver) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reduced = !ValueAnimator.areAnimatorsEnabled()
+            }
+        }
+        resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+    return reduced
 }

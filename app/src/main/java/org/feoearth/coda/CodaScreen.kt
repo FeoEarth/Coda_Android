@@ -101,8 +101,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         }
         savedCollectionKeys = ArrayList(collectionKeys)
     }
-    var playerSource by remember { mutableStateOf<Rect?>(null) }
+    var playerSource by remember { mutableStateOf<PlayerDockAnchor?>(null) }
     val mainPresentationsEnabled = model.onboarding.nextStep == null
+    val playerMotion = remember { PlayerZoomMotion(expanded && mainPresentationsEnabled) }
+    val dockOpacity = remember(playerMotion) { { 1f - playerMotion.opacity } }
     // Haze uses platform RenderEffect on API 31+. Its older blur waits on the first draw.
     val dockHaze = rememberHazeState()
     val view = LocalView.current
@@ -318,10 +320,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             bottomBar = {
                 if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
                     if (tablet != null) {
-                        TabletPlayerDock(model, dockHaze, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it })
+                        TabletPlayerDock(model, dockHaze, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
                     } else {
                         PhoneDock(model, dockHaze, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
-                            openPlayer = openPlayer, onPlayerBounds = { playerSource = it })
+                            openPlayer = openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
                     }
                 }
             },
@@ -425,7 +427,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 }
             }
         }
-        PlayerPresentation(model, expanded && mainPresentationsEnabled, if (keyboardVisible) null else playerSource,
+        PlayerPresentation(model, expanded && mainPresentationsEnabled,
+            if (keyboardVisible || (showSettings && !sidebar)) null else playerSource, playerMotion, reopen = openPlayer,
             onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
                 expanded = false
                 openCollection(entry)

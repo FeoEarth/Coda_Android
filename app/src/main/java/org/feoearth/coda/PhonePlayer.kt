@@ -38,6 +38,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -60,13 +61,13 @@ import kotlin.math.abs
 internal fun PhoneDock(
     model: CodaModel, haze: HazeState, insets: WindowInsets, selected: PhoneTab,
     onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
-    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit,
+    openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
 ) {
     val track = model.current
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds)) {
+            FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds).graphicsLayer { alpha = dockOpacity() }) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
                     .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -82,15 +83,18 @@ internal fun PhoneDock(
 @Composable
 internal fun TabletPlayerDock(
     model: CodaModel, haze: HazeState, insets: WindowInsets, layout: TabletBrowseLayout,
-    openPlayer: () -> Unit, onPlayerBounds: (Rect) -> Unit,
+    openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
 ) {
     val track = model.current
     val tint = MaterialTheme.colorScheme.onSurface
     val favorite = track != null && model.favorites.any { it.id == track.id }
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets)
         .padding(start = layout.detailStart + TabletDockInset, end = TabletDockInset, bottom = 10.dp)) {
-        FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds), shape = RoundedCornerShape(26.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).openPlayerOnSwipe(track != null, openPlayer)
+        val dockRadius = 26.dp
+        val shape = ContinuousArtworkShape(dockRadius, usesFullRadius = true)
+        FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds, dockRadius)
+            .graphicsLayer { alpha = dockOpacity() }, shape = shape) {
+            Row(Modifier.fillMaxWidth().height(64.dp).clip(shape).openPlayerOnSwipe(track != null, openPlayer)
                 .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 val summaryWidth = if (layout.showsDockProgress) Modifier.width(180.dp) else Modifier.weight(1f)
                 DockTrackSummary(track, model.playingPreview, openPlayer, summaryWidth)
@@ -150,11 +154,14 @@ private fun DockTransport(model: CodaModel, enabled: Boolean, buttonSize: Dp = 4
     DockControl(PlayerIcons.Next, "下一首", enabled, buttonSize, model::next)
 }
 
-private fun Modifier.reportPlayerBounds(report: (Rect) -> Unit): Modifier =
-    onGloballyPositioned { report(Rect(it.positionInRoot(), it.size.toSize())) }
+@Composable
+private fun Modifier.reportPlayerBounds(report: (PlayerDockAnchor) -> Unit, cornerRadius: Dp? = null): Modifier {
+    val window = LocalWindowInfo.current
+    return onGloballyPositioned { report(PlayerDockAnchor(Rect(it.positionInRoot(), it.size.toSize()), cornerRadius, window.containerSize)) }
+}
 
 @Composable
-private fun Modifier.openPlayerOnSwipe(enabled: Boolean, openPlayer: () -> Unit): Modifier {
+internal fun Modifier.openPlayerOnSwipe(enabled: Boolean, openPlayer: () -> Unit): Modifier {
     val density = LocalDensity.current
     val travel = with(density) { 28.dp.toPx() }
     val prediction = with(density) { 72.dp.toPx() }
