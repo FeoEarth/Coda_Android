@@ -52,7 +52,7 @@ internal class LyricPlaybackTimeline(private val lines: List<LyricLine>) {
         val leaving = mutableListOf<Int>()
     }
 
-    val advance = if (lines.any { it.syllables.isNotEmpty() }) 0.0 else .2
+    val advance = if (lines.any { !it.isInterlude && it.hasPlayableWordTiming }) 0.0 else .2
     private val starts = DoubleArray(lines.size) { lines[it].time / 1000.0 }
     private val ends = lines.mapIndexed { index, line ->
         line.duration?.takeIf { it > 0 }?.let { (line.time.toDouble() + it) / 1000.0 }
@@ -95,7 +95,7 @@ internal class LyricPlaybackTimeline(private val lines: List<LyricLine>) {
     fun timedWordGap(previous: Int, target: Int): Double? {
         val end = ends.getOrNull(previous) ?: return null
         if (ends.getOrNull(target) == null ||
-            lines[previous].syllables.isEmpty() || lines[target].syllables.isEmpty()) return null
+            !lines[previous].hasPlayableWordTiming || !lines[target].hasPlayableWordTiming || lines[previous].isInterlude || lines[target].isInterlude) return null
         return starts[target] - end
     }
 }

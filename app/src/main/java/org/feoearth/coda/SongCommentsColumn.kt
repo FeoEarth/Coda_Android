@@ -4,7 +4,6 @@ package org.feoearth.coda
 
 import android.os.Build
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -28,22 +27,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -60,11 +61,13 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import java.text.DateFormat
 import java.text.NumberFormat
 import java.util.Date
+import kotlin.math.roundToInt
 
 private val CommentTitle = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
 private val CommentBody = TextStyle(fontSize = 17.sp, lineHeight = 22.sp)
@@ -83,6 +86,7 @@ internal fun SongCommentsColumn(model: CodaModel, track: Track?, onLogin: () -> 
     key(store) { SongCommentsContent(store, provider, onLogin, active) }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SongCommentsContent(store: SongCommentsStore, provider: MusicProvider, onLogin: () -> Unit, active: Boolean) {
     val netease = provider == MusicProvider.Netease
@@ -96,24 +100,25 @@ private fun SongCommentsContent(store: SongCommentsStore, provider: MusicProvide
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val editor = remember { FocusRequester() }
+    val postToast = rememberCodaToast()
     val list = rememberLazyListState()
     var editorFocused by remember { mutableStateOf(false) }
     var replyFocusPending by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<SongComment?>(null) }
     var lastSent by remember { mutableIntStateOf(store.sent) }
-    var columnBottom by remember { mutableFloatStateOf(0f) }
-    var columnHeight by remember { mutableIntStateOf(0) }
-    val ime = WindowInsets.ime.getBottom(density)
-    val navigation = WindowInsets.navigationBars.getBottom(density)
-    val keyboardPadding = with(density) {
-        val overlap = columnBottom - (windowHeight - ime)
-        if (active && ime > navigation && windowHeight > 0 && overlap > 0) {
-            (overlap + 12.dp.toPx()).coerceAtMost(columnHeight.toFloat()).toDp()
-        } else 0.dp
+    var columnBottom by remember { mutableIntStateOf(0) }
+    val ime = WindowInsets.ime
+    val imeStart = WindowInsets.imeAnimationSource
+    val navigation = WindowInsets.navigationBars
+    val dockedKeyboard by remember(ime, imeStart, navigation, density) {
+        derivedStateOf {
+            maxOf(ime.getBottom(density), imeStart.getBottom(density)) > navigation.getBottom(density)
+        }
     }
+    val draggingKeyboard = active && editorFocused && dockedKeyboard && Build.VERSION.SDK_INT >= 30
     val menuOpen = codaMenuIsOpen()
 
-    BackHandler(active && editorFocused && ime > navigation) {
+    BackHandler(active && editorFocused && dockedKeyboard) {
         keyboard?.hide()
         focus.clearFocus()
     }
@@ -128,7 +133,11 @@ private fun SongCommentsContent(store: SongCommentsStore, provider: MusicProvide
             deleting = null
         }
     }
-    LaunchedEffect(store.sort) { list.scrollToItem(0) }
+    LaunchedEffect(store, list, active) {
+        if (!active) return@LaunchedEffect
+        snapshotFlow { store.hasPendingRefresh && !list.isScrollInProgress && !list.canScrollBackward }
+            .collect { ready -> if (ready && store.applyRefresh()) list.requestScrollToItem(0) }
+    }
     LaunchedEffect(replyFocusPending, menuOpen, active) {
         if (replyFocusPending && active && !menuOpen) {
             editor.requestFocus()
@@ -142,13 +151,13 @@ private fun SongCommentsContent(store: SongCommentsStore, provider: MusicProvide
             if (active) {
                 focus.clearFocus()
                 keyboard?.hide()
-                list.scrollToItem(0)
-                Toast.makeText(context, "评论已发送", Toast.LENGTH_SHORT).show()
+                list.requestScrollToItem(0)
+                postToast("评论已发送")
             }
         }
     }
-    if (Build.VERSION.SDK_INT < 30) LaunchedEffect(list, active, editorFocused) {
-        if (active && editorFocused) list.interactionSource.interactions.collect { interaction ->
+    if (Build.VERSION.SDK_INT < 30) LaunchedEffect(list, active, editorFocused, dockedKeyboard) {
+        if (active && editorFocused && dockedKeyboard) list.interactionSource.interactions.collect { interaction ->
             if (interaction is DragInteraction.Start) keyboard?.hide()
         }
     }
@@ -182,43 +191,56 @@ private fun SongCommentsContent(store: SongCommentsStore, provider: MusicProvide
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
-        columnHeight = coordinates.size.height
-        columnBottom = coordinates.positionInWindow().y + columnHeight
-    }.padding(bottom = keyboardPadding)) {
-        val compactForKeyboard = keyboardPadding > 0.dp && maxHeight < 156.dp
-        val showHeader = !compactForKeyboard || maxHeight >= 110.dp
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (compactForKeyboard) 8.dp else 16.dp)) {
-            if (showHeader) {
-                CommentsHeader(store, sortable = provider != MusicProvider.Kugou, active = active)
+    // Measure the full panel separately from the content that moves above the IME.
+    Box(Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
+        columnBottom = coordinates.localToWindow(Offset(0f, coordinates.size.height.toFloat())).y.roundToInt()
+    }) {
+        BoxWithConstraints(Modifier.fillMaxSize().layout { measurable, constraints ->
+            val bottom = ime.getBottom(this)
+            val overlap = columnBottom - (windowHeight - bottom)
+            val padding = if (active && bottom > navigation.getBottom(this) && windowHeight > 0 && overlap > 0) {
+                (overlap + 12.dp.roundToPx()).coerceAtMost(constraints.maxHeight)
+            } else 0
+            val content = measurable.measure(constraints.offset(vertical = -padding))
+            layout(content.width, content.height + padding) { content.placeRelative(0, 0) }
+        }) {
+            val compactComposer = dockedKeyboard && maxHeight < 100.dp
+            // Size the composer first. The header and list share the space above it.
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.weight(1f).fillMaxWidth().clipToBounds(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    CommentsHeader(store, sortable = provider != MusicProvider.Kugou, active = active) { option ->
+                        if (store.select(option)) list.requestScrollToItem(0)
+                    }
+                    CommentsList(store, list, Modifier.weight(1f).fillMaxWidth(), netease, active,
+                        refreshEnabled = !dockedKeyboard, draggingKeyboard = draggingKeyboard, onLogin, reply) { deleting = it }
+                }
+                if (netease) CommentComposer(store, editor, { editorFocused = it }, compactComposer, active, onLogin)
             }
-            CommentsList(store, list, Modifier.weight(1f).fillMaxWidth(), netease, active, onLogin, reply) { deleting = it }
-            if (netease) CommentComposer(store, editor, { editorFocused = it }, compactForKeyboard, active, onLogin)
         }
     }
 }
 
 @Composable
-private fun CommentsHeader(store: SongCommentsStore, sortable: Boolean, active: Boolean) {
+private fun CommentsHeader(store: SongCommentsStore, sortable: Boolean, active: Boolean, onSort: (SongCommentSort) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val titleWidth = with(LocalDensity.current) { (22.sp * 4).toDp() }
         val sortWidth = (maxWidth - titleWidth - 16.dp).coerceIn(0.dp, 164.dp)
         if (sortable && sortWidth < 88.dp) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("歌曲评论", style = CommentTitle, color = Color.White)
-                CommentOrder(store, Modifier.widthIn(max = 164.dp).fillMaxWidth(), active)
+                CommentOrder(store, Modifier.widthIn(max = 164.dp).fillMaxWidth(), active, onSort)
             }
         } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("歌曲评论", Modifier.weight(1f), style = CommentTitle, color = Color.White,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (sortable) CommentOrder(store, Modifier.width(sortWidth), active)
+            if (sortable) CommentOrder(store, Modifier.width(sortWidth), active, onSort)
         }
     }
 }
 
 @Composable
-private fun CommentOrder(store: SongCommentsStore, modifier: Modifier, active: Boolean) {
+private fun CommentOrder(store: SongCommentsStore, modifier: Modifier, active: Boolean, onSort: (SongCommentSort) -> Unit) {
     BoxWithConstraints(modifier.height(32.dp).clip(RoundedCornerShape(8.dp))
         .background(Color.White.copy(alpha = .12f)).padding(2.dp)
         .selectableGroup().semantics { contentDescription = "评论排序" }) {
@@ -231,7 +253,7 @@ private fun CommentOrder(store: SongCommentsStore, modifier: Modifier, active: B
             SongCommentSort.entries.forEach { option ->
                 val selected = store.sort == option
                 Box(Modifier.weight(1f).fillMaxHeight().selectable(selected, active && !store.isSubmitting, role = Role.Tab) {
-                    store.select(option)
+                    onSort(option)
                 }, contentAlignment = Alignment.Center) {
                     Text(option.title, maxLines = 1, style = CommentCaption.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
                         color = Color.White.copy(alpha = if (store.isSubmitting) .50f else if (selected) 1f else .78f))
@@ -245,18 +267,17 @@ private fun CommentOrder(store: SongCommentsStore, modifier: Modifier, active: B
 @Composable
 private fun CommentsList(
     store: SongCommentsStore, list: LazyListState, modifier: Modifier, netease: Boolean, active: Boolean,
+    refreshEnabled: Boolean, draggingKeyboard: Boolean,
     onLogin: () -> Unit, onReply: (SongComment) -> Unit, onDelete: (SongComment) -> Unit,
 ) {
     val refresh = rememberPullToRefreshState()
     val locale = LocalConfiguration.current.locales[0]
     val dateFormat = remember(locale) { DateFormat.getDateInstance(DateFormat.MEDIUM, locale) }
     val numbers = remember(locale) { NumberFormat.getIntegerInstance(locale) }
-    PullToRefreshBox(isRefreshing = store.isRefreshing, onRefresh = { if (active) store.reload(pull = true) },
-        modifier = modifier, state = refresh, indicator = {
-            PullToRefreshDefaults.Indicator(state = refresh, isRefreshing = store.isRefreshing,
-                modifier = Modifier.align(Alignment.TopCenter), color = Color.White, containerColor = Color(0xFF29292D))
-        }) {
-        LazyColumn(Modifier.fillMaxSize().imeNestedScroll(), state = list,
+    Box(modifier.pullToRefresh(isRefreshing = store.isRefreshing, state = refresh, enabled = active && refreshEnabled,
+        onRefresh = { store.reload(pull = true) })) {
+        val keyboardScroll = if (draggingKeyboard) Modifier.imeNestedScroll() else Modifier
+        LazyColumn(Modifier.fillMaxSize().then(keyboardScroll), state = list, userScrollEnabled = active, overscrollEffect = null,
             contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             if (store.comments.isEmpty()) item(key = "comments-status") {
                 Column(Modifier.fillMaxWidth().heightIn(min = 140.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -285,7 +306,7 @@ private fun CommentsList(
                     }
                 }
             }
-            items(store.comments, key = { "comment:${it.id}" }) { comment ->
+            items(store.comments, key = { "comment:${it.id}" }, contentType = { "comment" }) { comment ->
                 val busy = comment.id in store.busyCommentIDs
                 val like = { if (store.canWrite) store.toggleLike(comment) else onLogin() }
                 CommentRow(comment, dateFormat, numbers, netease && active, store.canDelete(comment), busy,
@@ -304,6 +325,8 @@ private fun CommentsList(
                 }
             }
         }
+        PullToRefreshDefaults.Indicator(state = refresh, isRefreshing = store.isRefreshing,
+            modifier = Modifier.align(Alignment.TopCenter), color = Color.White, containerColor = Color(0xFF29292D))
     }
 }
 

@@ -53,11 +53,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
@@ -90,6 +89,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     }
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
+    val toastScope = rememberCoroutineScope()
     val pageStates = rememberSaveableStateHolder()
     val detailSchemes = remember { mutableStateMapOf<String, Boolean>() }
     var savedCollectionKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
@@ -105,8 +105,6 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val mainPresentationsEnabled = model.onboarding.nextStep == null
     val playerMotion = remember { PlayerZoomMotion(expanded && mainPresentationsEnabled) }
     val dockOpacity = remember(playerMotion) { { 1f - playerMotion.opacity } }
-    // Haze uses platform RenderEffect on API 31+. Its older blur waits on the first draw.
-    val dockHaze = rememberHazeState()
     val view = LocalView.current
     val activity = androidx.activity.compose.LocalActivity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -214,6 +212,12 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     }
     LaunchedEffect(model.cloudLibraryStatus) { model.cloudLibraryStatus?.let { snackbar.showSnackbar(it) } }
     LaunchedEffect(model.playbackError) { model.playbackError?.let { snackbar.showSnackbar(it) } }
+    LaunchedEffect(model.playbackNotice) {
+        model.playbackNotice?.let {
+            toastScope.launch { snackbar.showSnackbar(it) }
+            model.dismissPlaybackNotice()
+        }
+    }
     LaunchedEffect(mainPresentationsEnabled) {
         if (mainPresentationsEnabled) model.checkForUpdatesAtStartup()
     }
@@ -303,143 +307,155 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 qqSong = QQSongDestination(mid, track.providerSongID?.toLongOrNull(), origin)))
         }
     }
-    CompositionLocalProvider(LocalOpenQQSong provides openQQSong) {
-    CodaMenuHost(Modifier.fillMaxSize()) {
-        val layoutDirection = LocalLayoutDirection.current
-        val safeInsets = dockInsets.asPaddingValues()
-        val safeWidth = maxWidth - safeInsets.calculateLeftPadding(layoutDirection) - safeInsets.calculateRightPadding(layoutDirection)
-        val tablet = TabletBrowseLayout.forWindow(safeWidth, maxHeight)
-        val sidebar = tablet != null
-        val inlineSettings = sidebar && showSettings && mainPresentationsEnabled
-        val openPlayer = { if (model.current != null) expanded = true }
-        Scaffold(
-            modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
-            containerColor = dockColors.background,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbar) },
-            bottomBar = {
-                if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
-                    if (tablet != null) {
-                        TabletPlayerDock(model, dockHaze, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
-                    } else {
-                        PhoneDock(model, dockHaze, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
-                            openPlayer = openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
-                    }
-                }
-            },
-        ) { padding ->
-            val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
-            val dockBackdrop = if (!keyboardVisible && dockHaze.blurEnabled && !expanded && !playerMotion.visible) {
-                Modifier.hazeSource(dockHaze)
-            } else Modifier
-            // The dock's measured height includes the system inset. Reserve it once in the content area.
-            val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
-                .coerceAtLeast(0.dp)
-            Row(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).then(dockBackdrop)) {
-                if (tablet != null) {
-                    TabletNavigation(model, route, settingsSelected = inlineSettings,
-                        onDestination = { destination, key ->
-                            focus.clearFocus()
-                            showSettings = false
-                            focusSidebarSearch = destination.tab == PhoneTab.Explore
-                            navigation = navigation.openSidebar(destination, key)
-                        },
-                        onProvider = { source -> closeSettings(); selectProvider(source) },
-                        onAccount = openAccount, onSettings = openSettings, onDeleted = { navigation = navigation.remove(it) },
-                        modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
-                            .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
-                }
-                val settings: (@Composable () -> Unit)? = if (inlineSettings) {
-                    {
-                        AppSettings(model, wide = true, selectProvider, manageAccount = { accountProvider = it },
-                            openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
-                    }
-                } else null
-                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
-                    val destination = navigation.destination(mountedTab)
-                    val selected = mountedTab == tab && !inlineSettings
-                    val routeTransition = updateTransition(destination, label = "Page navigation")
-                    if (selected) {
-                        val outgoing = routeTransition.currentState
-                        val keepCollections = remember(navigation.destinations, outgoing) {
-                            navigation.destinations.values.flatMap { it.collections }.toSet() + outgoing.collections
-                        }
-                        LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
-                    }
-                    routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
-                        if (!selected) {
-                            EnterTransition.None togetherWith ExitTransition.None
-                        } else if (targetState.depth > initialState.depth) {
-                            slideInHorizontally(tween(285)) { it * direction } togetherWith
-                                slideOutHorizontally(tween(285)) { -it * direction / 4 }
-                        } else {
-                            (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
-                                slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
-                        }
-                    }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
-                        val entry = destination.collection
-                        val current = selected && destination == route
-                        val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
-                        if (entry != null) {
-                            val section = destination.visibleArtistSection
-                            val origin = when {
-                                section != null -> entry.title
-                                destination.artistSection != null && destination.ancestors?.lastOrNull()
-                                    ?.matches(destination.artistSection.artist) == true -> destination.artistSection.section.title
-                                else -> destination.ancestors?.lastOrNull()?.title ?: destination.pageTitle ?: destination.tab.title
+    val glass = LocalGlassController.current
+    LaunchedEffect(route, expanded, keyboardVisible, showSettings, mainPresentationsEnabled) { glass?.pauseAssessment() }
+    CompositionLocalProvider(LocalOpenQQSong provides openQQSong, LocalCodaToasts provides snackbar) {
+        CodaMenuHost(Modifier.fillMaxSize(), captureContents = false) {
+            val layoutDirection = LocalLayoutDirection.current
+            val safeInsets = dockInsets.asPaddingValues()
+            val safeWidth = maxWidth - safeInsets.calculateLeftPadding(layoutDirection) - safeInsets.calculateRightPadding(layoutDirection)
+            val tablet = TabletBrowseLayout.forWindow(safeWidth, maxHeight)
+            val sidebar = tablet != null
+            val inlineSettings = sidebar && showSettings && mainPresentationsEnabled
+            val openPlayer = { if (model.current != null) expanded = true }
+            // Resume the live backdrop only after the mini player has taken over.
+            val chromeVisible = mainPresentationsEnabled && !expanded && !playerMotion.visible && (!showSettings || sidebar)
+            val capture = chromeVisible && (!keyboardVisible || sidebar || codaMenuIsOpen() || snackbar.currentSnackbarData != null)
+            CompositionLocalProvider(LocalGlassVisible provides chromeVisible) {
+                Scaffold(
+                    modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
+                    containerColor = dockColors.background,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    bottomBar = {
+                        if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
+                            if (tablet != null) {
+                                TabletPlayerDock(model, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
+                            } else {
+                                PhoneDock(model, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
+                                    openPlayer = openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
                             }
-                            val stateKey = requireNotNull(destination.collectionStateKey)
-                            pageStates.SaveableStateProvider(stateKey) {
-                                CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
-                                    onColorScheme = { detailSchemes[stateKey] = it }, current = current,
-                                    onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
-                                    openRelated = { related ->
-                                        focus.clearFocus()
-                                        navigation = navigation.replace(destination.openRelated(related))
-                                    }, openSection = {
-                                        focus.clearFocus()
-                                        navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
-                                    }, showBack = !sidebar || !destination.isSidebarRoot)
-                            }
-                        } else if (destination.qqSong != null) {
-                            QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
-                                semanticVisibility.fillMaxSize().statusBarsPadding(), back,
-                                open = { related -> navigation = navigation.replace(destination.openRelated(related)) })
-                        } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
-                            .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-                            PhonePages(model, pageStates, destination, query, searchTab, bottom, sidebar, searchKeywords,
-                                onPage = {
-                                    focus.clearFocus()
-                                    navigation = navigation.replace(destination.copy(page = it, exploreCategory = null))
-                                }, onExploreCategory = {
-                                    focus.clearFocus()
-                                    navigation = navigation.replace(destination.copy(page = PhonePage.ExploreCategory, exploreCategory = it))
-                                }, onCollection = openCollection, onBack = back,
-                                onQuery = { query = it }, onSearchTab = { searchTab = it }, onSubmit = { keyword ->
-                                    focus.clearFocus()
-                                    query = keyword
-                                    if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
-                                        model.search(keyword, searchTab, provider)
+                        }
+                    },
+                ) { padding ->
+                    val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
+                    // The dock's measured height includes the system inset. Reserve it once in the content area.
+                    val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
+                        .coerceAtLeast(0.dp)
+                    Box(Modifier.fillMaxSize().windowInsetsPadding(dockInsets)) {
+                        Row(Modifier.fillMaxSize().glassSource(capture).background(dockColors.background)) {
+                            if (tablet != null) Spacer(Modifier.width(tablet.detailStart))
+                            val settings: (@Composable () -> Unit)? = if (inlineSettings) {
+                                {
+                                    AppSettings(model, wide = true, selectProvider, manageAccount = { accountProvider = it },
+                                        openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
+                                }
+                            } else null
+                            RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
+                                val destination = navigation.destination(mountedTab)
+                                val selected = mountedTab == tab && !inlineSettings
+                                val routeTransition = updateTransition(destination, label = "Page navigation")
+                                if (selected) {
+                                    val outgoing = routeTransition.currentState
+                                    val keepCollections = remember(navigation.destinations, outgoing) {
+                                        navigation.destinations.values.flatMap { it.collections }.toSet() + outgoing.collections
                                     }
-                                }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
-                                onSignOut = resetNavigation,
-                                searchFocus = if (current && focusSidebarSearch) ({ focusSidebarSearch = false }) else null)
+                                    LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
+                                }
+                                routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
+                                    if (!selected) {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    } else if (targetState.depth > initialState.depth) {
+                                        slideInHorizontally(tween(285)) { it * direction } togetherWith
+                                            slideOutHorizontally(tween(285)) { -it * direction / 4 }
+                                    } else {
+                                        (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
+                                            slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
+                                    }
+                                }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
+                                    val entry = destination.collection
+                                    val current = selected && destination == route
+                                    val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
+                                    if (entry != null) {
+                                        val section = destination.visibleArtistSection
+                                        val origin = when {
+                                            section != null -> entry.title
+                                            destination.artistSection != null && destination.ancestors?.lastOrNull()
+                                                ?.matches(destination.artistSection.artist) == true -> destination.artistSection.section.title
+                                            else -> destination.ancestors?.lastOrNull()?.title ?: destination.pageTitle ?: destination.tab.title
+                                        }
+                                        val stateKey = requireNotNull(destination.collectionStateKey)
+                                        pageStates.SaveableStateProvider(stateKey) {
+                                            CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
+                                                onColorScheme = { detailSchemes[stateKey] = it }, current = current,
+                                                onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
+                                                openRelated = { related ->
+                                                    focus.clearFocus()
+                                                    navigation = navigation.replace(destination.openRelated(related))
+                                                }, openSection = {
+                                                    focus.clearFocus()
+                                                    navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
+                                                }, showBack = !sidebar || !destination.isSidebarRoot)
+                                        }
+                                    } else if (destination.qqSong != null) {
+                                        QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
+                                            semanticVisibility.fillMaxSize().statusBarsPadding(), back,
+                                            open = { related -> navigation = navigation.replace(destination.openRelated(related)) })
+                                    } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                                        .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+                                        PhonePages(model, pageStates, destination, query, searchTab, bottom, sidebar, searchKeywords,
+                                            onPage = {
+                                                focus.clearFocus()
+                                                navigation = navigation.replace(destination.copy(page = it, exploreCategory = null))
+                                            }, onExploreCategory = {
+                                                focus.clearFocus()
+                                                navigation = navigation.replace(destination.copy(page = PhonePage.ExploreCategory, exploreCategory = it))
+                                            }, onCollection = openCollection, onBack = back,
+                                            onQuery = { query = it }, onSearchTab = { searchTab = it }, onSubmit = { keyword ->
+                                                focus.clearFocus()
+                                                query = keyword
+                                                if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
+                                                    model.search(keyword, searchTab, provider)
+                                                }
+                                            }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
+                                            onSignOut = resetNavigation,
+                                            searchFocus = if (current && focusSidebarSearch) ({ focusSidebarSearch = false }) else null)
+                                    }
+                                }
+                            }
+                        }
+                        if (tablet != null) {
+                            TabletNavigation(model, route, settingsSelected = inlineSettings,
+                                onDestination = { destination, key ->
+                                    focus.clearFocus()
+                                    showSettings = false
+                                    focusSidebarSearch = destination.tab == PhoneTab.Explore
+                                    navigation = navigation.openSidebar(destination, key)
+                                },
+                                onProvider = { source -> closeSettings(); selectProvider(source) },
+                                onAccount = openAccount, onSettings = openSettings, onDeleted = { navigation = navigation.remove(it) },
+                                modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
+                                    .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
                         }
                     }
                 }
             }
+            PlayerPresentation(model, expanded && mainPresentationsEnabled,
+                if (keyboardVisible || (showSettings && !sidebar)) null else playerSource, playerMotion, reopen = openPlayer,
+                onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
+                    expanded = false
+                    openCollection(entry)
+                }) { expanded = false }
+            if (mainPresentationsEnabled) {
+                MaterialTheme(colorScheme = if (expanded) CodaNight else dockColors) {
+                    GlassToastHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                        .windowInsetsPadding(dockInsets.only(WindowInsetsSides.Horizontal)).padding(top = 8.dp))
+                }
+            }
+            if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
+                model, wide = false, selectProvider, manageAccount = { accountProvider = it },
+                openDownloads = openSettingsDownloads, dismiss = closeSettings,
+            )
         }
-        PlayerPresentation(model, expanded && mainPresentationsEnabled,
-            if (keyboardVisible || (showSettings && !sidebar)) null else playerSource, playerMotion, reopen = openPlayer,
-            onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
-                expanded = false
-                openCollection(entry)
-            }) { expanded = false }
-        if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
-            model, wide = false, selectProvider, manageAccount = { accountProvider = it },
-            openDownloads = openSettingsDownloads, dismiss = closeSettings,
-        )
-    }
     }
     accountProvider?.takeIf { mainPresentationsEnabled }?.let { account ->
         AccountDialog(model, account, openCollection = {
@@ -456,6 +472,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 private fun RetainedPhoneTabs(
     selected: PhoneTab, modifier: Modifier, settings: (@Composable () -> Unit)?, content: @Composable (PhoneTab) -> Unit,
 ) {
+    val glassVisible = LocalGlassVisible.current
     val visited = remember { mutableSetOf<PhoneTab>() }
     val tabs = remember(selected) { (visited + selected).toList() }
     SideEffect { visited.add(selected) }
@@ -465,7 +482,8 @@ private fun RetainedPhoneTabs(
         content = {
             tabs.forEach { tab ->
                 key(tab) {
-                    CompositionLocalProvider(LocalPhoneTabVisible provides (tab == selected && settings == null)) {
+                    val visible = tab == selected && settings == null
+                    CompositionLocalProvider(LocalPhoneTabVisible provides visible, LocalGlassVisible provides (visible && glassVisible)) {
                         Box(Modifier.fillMaxSize()) { content(tab) }
                     }
                 }
@@ -544,25 +562,23 @@ private fun AccountDialog(
 internal fun CreateCloudPlaylistDialog(model: CodaModel, provider: MusicProvider = model.selectedProvider, dismiss: () -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     var isPrivate by rememberSaveable { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("新建歌单") },
-        text = {
-            Column {
-                OutlinedTextField(value = name, onValueChange = { if (it.length <= if (provider == MusicProvider.QQ) 20 else 100) name = it },
-                    label = { Text("歌单名称") }, singleLine = true)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
-                    Text("设为私密歌单")
-                }
-            }
-        },
-        confirmButton = {
+    GlassPlaylistWindow("新建歌单", dismiss, actions = {
+        CompatibleGlassSurface(interactive = true) {
             TextButton(onClick = { model.createCloudPlaylist(name, isPrivate, provider); dismiss() },
                 enabled = name.isNotBlank() && !model.cloudLibraryUpdating) { Text("创建") }
-        },
-        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
-    )
+        }
+    }) {
+        val fieldShape = ContinuousGlassShape(12.dp)
+        CompatibleGlassSurface(shape = fieldShape, role = GlassRole.Search, interactive = true) {
+            OutlinedTextField(name, { if (it.length <= if (provider == MusicProvider.QQ) 20 else 100) name = it },
+                Modifier.fillMaxWidth(), label = { Text("歌单名称") }, singleLine = true, shape = fieldShape,
+                colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
+            Text("设为私密歌单")
+        }
+    }
 }
 
 @Composable
@@ -620,26 +636,36 @@ internal fun TrackRow(
     val tabVisible = LocalPhoneTabVisible.current
     var actions by remember(track.id) { mutableStateOf(false) }
     var choosePlaylist by remember(track.id) { mutableStateOf(false) }
+    var creatingPlaylist by remember(track.id) { mutableStateOf(false) }
     var related by remember(track.id) { mutableStateOf(false) }
     if (tabVisible && related) SimilarSongsDialog(track, model) { related = false }
     if (tabVisible && choosePlaylist) {
         val available = trackProvider?.let(model::accountPlaylists).orEmpty().filter { it.owned && !it.likedList }
-        AlertDialog(
-            onDismissRequest = { choosePlaylist = false },
-            title = { Text("添加到歌单") },
-            text = {
-                if (available.isEmpty()) Text("暂无可编辑歌单")
-                else LazyColumn(Modifier.heightIn(max = 290.dp)) {
-                    itemsIndexed(available, key = { _, item -> item.id }) { _, item ->
-                        Text(item.title, Modifier.fillMaxWidth().clickable {
-                            choosePlaylist = false
-                            model.changeCloudPlaylist(item, track, add = true)
-                        }.padding(vertical = 12.dp))
-                    }
+        var filter by rememberSaveable(track.id) { mutableStateOf("") }
+        val results = remember(available, filter) { available.filter { it.title.contains(filter.trim(), ignoreCase = true) } }
+        GlassPlaylistWindow("添加到歌单", dismiss = { choosePlaylist = false }) {
+            val searchFocus = LocalFocusManager.current
+            SearchField(filter, { filter = it }, "搜索歌单", { searchFocus.clearFocus() }, capsule = true, glass = true)
+            if (trackProvider != null) CompatibleGlassSurface(shape = ContinuousGlassShape(10.dp), interactive = true) {
+                TextButton(enabled = !model.cloudLibraryUpdating, onClick = { creatingPlaylist = true }) {
+                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("新建歌单")
                 }
-            },
-            confirmButton = { TextButton(onClick = { choosePlaylist = false }) { Text("关闭") } },
-        )
+            }
+            if (results.isEmpty()) Text(if (available.isEmpty()) "暂无可编辑歌单" else "没有找到匹配的歌单")
+            else LazyColumn(Modifier.heightIn(max = 290.dp)) {
+                itemsIndexed(results, key = { _, item -> item.id }) { _, item ->
+                    Text(item.title, Modifier.fillMaxWidth().clickable {
+                        choosePlaylist = false
+                        model.changeCloudPlaylist(item, track, add = true)
+                    }.padding(vertical = 12.dp))
+                }
+            }
+        }
+        if (creatingPlaylist && trackProvider != null) {
+            CreateCloudPlaylistDialog(model, trackProvider) { creatingPlaylist = false }
+        }
     }
     val colors = MaterialTheme.colorScheme
     val rowStyle = if (homeStyle) {

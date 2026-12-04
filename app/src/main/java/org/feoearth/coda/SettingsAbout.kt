@@ -1,6 +1,5 @@
 package org.feoearth.coda
 
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -90,6 +89,9 @@ internal fun SettingsLicenses() {
             SettingsDivider(withIcon = true)
             SettingsLink("Haze", "$androidRepository/blob/HEAD/ThirdPartyNotices/Haze.md", SettingsIcons.Code)
             SettingsDivider(withIcon = true)
+            SettingsLink("AndroidLiquidGlass (Backdrop)", "https://github.com/Kyant0/AndroidLiquidGlass/tree/1.0.1", SettingsIcons.Code)
+            SettingsLink("OpenCC", "https://github.com/BYVoid/OpenCC/tree/ver.1.1.9", SettingsIcons.Code)
+            SettingsDivider(withIcon = true)
             SettingsLink("Lucide", "$androidRepository/blob/HEAD/ThirdPartyNotices/Lucide.md", SettingsIcons.Code)
         }
     }
@@ -97,13 +99,13 @@ internal fun SettingsLicenses() {
 
 @Composable
 private fun SettingsLink(title: String, url: String, icon: ImageVector, detail: String? = null) {
-    val context = LocalContext.current
+    val notify = rememberCodaToast()
     val uriHandler = LocalUriHandler.current
     SettingsLine(title, detail, icon, kind = SettingsRowKind.Link, action = {
         try {
             uriHandler.openUri(url)
         } catch (_: IllegalArgumentException) {
-            Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
+            notify("无法打开链接")
         }
     })
 }

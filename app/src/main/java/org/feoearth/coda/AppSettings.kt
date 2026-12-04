@@ -105,9 +105,7 @@ internal fun AppSettings(
     CompositionLocalProvider(LocalSettingsCardColor provides cardColor) {
         if (wide) {
             BackHandler(enabled = page != SettingsPage.Overview && backEnabled, onBack = navigateBack)
-            CodaMenuHost(Modifier.fillMaxSize().background(background)) {
-                Box(Modifier.fillMaxSize().statusBarsPadding().imePadding()) { content() }
-            }
+            Box(Modifier.fillMaxSize().background(background).statusBarsPadding().imePadding()) { content() }
         } else {
             SettingsSheet(background, page == SettingsPage.Overview, close, content)
         }
@@ -122,6 +120,7 @@ private fun SettingsSheet(
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(
         dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
     )) {
+        GlassDialogMetrics()
         BoxWithConstraints(Modifier.fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
             val height = maxHeight * .97f
@@ -157,9 +156,13 @@ private fun SettingsSheet(
                     shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp), color = background,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
-                    CodaMenuHost(Modifier.fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) {
-                        content()
+                    val messages = remember { SnackbarHostState() }
+                    CodaMenuHost(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+                        captureContents = false) {
+                        CompositionLocalProvider(LocalCodaToasts provides messages) {
+                            Box(Modifier.fillMaxSize().glassSource(codaMenuIsOpen() || messages.currentSnackbarData != null)) { content() }
+                            GlassToastHost(messages, Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
+                        }
                     }
                 }
             }
@@ -174,8 +177,8 @@ private fun SettingsToolbar(page: SettingsPage, wide: Boolean, back: () -> Unit,
     if (wide) {
         Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            if (page != SettingsPage.Overview) IconButton(onClick = back) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary)
+            if (page != SettingsPage.Overview) CompatibleGlassSurface(interactive = true) {
+                IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary) }
             }
             Text(page.title, title, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
         }
@@ -183,14 +186,16 @@ private fun SettingsToolbar(page: SettingsPage, wide: Boolean, back: () -> Unit,
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(66.dp)) {
-                if (page != SettingsPage.Overview) IconButton(onClick = back) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary)
+                if (page != SettingsPage.Overview) CompatibleGlassSurface(interactive = true) {
+                    IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置", tint = colors.primary) }
                 }
             }
             Text(page.title, title.weight(1f), fontSize = 17.sp, lineHeight = 23.sp,
                 fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            TextButton(onClick = dismiss, modifier = Modifier.width(66.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
-                Text("完成", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            CompatibleGlassSurface(interactive = true) {
+                TextButton(onClick = dismiss, modifier = Modifier.width(66.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text("完成", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
@@ -222,10 +227,33 @@ private fun LazyListScope.settingsOverview(
         }
     }
     item(key = "storage") { StorageSettingsSection(openDownloads) }
+    item(key = "appearance") { GlassAppearanceSettings() }
     if (model.selectedProvider == MusicProvider.Netease || model.handoffConnected) {
         item(key = "sync") { HandoffSettingsSection(model, chooseSyncFolder, openSync) }
     }
     item(key = "about") { AboutSettingsSection(model, openLicenses, openDisclaimer) }
+}
+
+@Composable
+private fun GlassAppearanceSettings() {
+    val controller = LocalGlassController.current ?: return
+    val runtime = controller.runtime
+    var choosing by remember { mutableStateOf(false) }
+    SettingsSection("外观") {
+        Box {
+            SettingsLine("Liquid Glass", runtime.mode.title, action = { choosing = true })
+            CodaMenu(choosing, { choosing = false }, "Liquid Glass", width = 206.dp) {
+                for (mode in GlassMode.entries) CodaMenuItem(mode.title, selected = runtime.mode == mode) {
+                    choosing = false
+                    controller.setMode(mode)
+                }
+            }
+        }
+        SettingsDivider()
+        SettingsLine(runtime.tier.title, subtitle = runtime.reason)
+        SettingsDivider()
+        SettingsToggle("减少透明度", runtime.reduceTransparency, controller::setReduceTransparency)
+    }
 }
 
 @Composable
@@ -362,6 +390,10 @@ internal fun rememberSleepTimerRemaining(deadline: Long): Long {
 
 @Composable
 private fun PlaybackSettingsSection(model: CodaModel) {
+    val report = rememberCodaToast()
+    val pickLyricFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        model.lyricFiles.authorize(uri, report)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
         SettingsSection("播放") {
             var qualityMenu by remember { mutableStateOf(false) }
@@ -400,6 +432,11 @@ private fun PlaybackSettingsSection(model: CodaModel) {
             SettingsToggle("显示歌词翻译", model.showTranslation, model::changeLyricTranslation)
             SettingsDivider()
             SettingsToggle("显示罗马音", model.showRomanization, model::changeLyricRomanization)
+            SettingsDivider()
+            SettingsToggle("为本地音乐自动联网匹配歌词", model.lyricsStore.localNetwork, model.lyricsStore::changeLocalNetwork)
+            SettingsDivider()
+            SettingsLine("同名歌词文件目录", if (model.lyricsStore.folder == null) "授权音频所在目录" else "已授权",
+                kind = SettingsRowKind.Page, action = { pickLyricFolder.launch(null) })
         }
     }
 }

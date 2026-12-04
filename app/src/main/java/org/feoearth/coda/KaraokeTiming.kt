@@ -18,6 +18,7 @@ internal data class KaraokeGlyphPhase(val reveal: Float, val lift: Float, val em
 internal class KaraokeGlyphTiming(
     val start: Int, val end: Int, val startsAt: Double, val endsAt: Double,
     val whitespace: Boolean, toneStart: Double, toneEnd: Double, toneIndex: Int, toneCount: Int,
+    private val wordTimed: Boolean = true,
 ) {
     private val duration = endsAt - startsAt
     private val toneDuration = toneEnd - toneStart
@@ -27,9 +28,10 @@ internal class KaraokeGlyphTiming(
     private val emphasisStart = toneStart + if (toneCount > 1) toneDuration * .55 * toneIndex / (toneCount - 1) else 0.0
     private val emphasisDuration = maxOf(toneDuration, 1.0)
     val beginsAt = if (isLong) minOf(startsAt, emphasisStart) else startsAt
-    val settledAt = if (isLong) maxOf(endsAt + .55, emphasisStart + emphasisDuration) else endsAt + .55
+    val settledAt = if (!wordTimed) startsAt else if (isLong) maxOf(endsAt + .55, emphasisStart + emphasisDuration) else endsAt + .55
 
     fun phase(time: Double, reduced: Boolean): KaraokeGlyphPhase {
+        if (!wordTimed) return if (time >= startsAt) KaraokeGlyphPhase.Sharp else KaraokeGlyphPhase.Unstarted
         if (time < startsAt && (!isLong || time < emphasisStart || reduced)) return KaraokeGlyphPhase.Unstarted
         if (whitespace) return if (time >= startsAt) KaraokeGlyphPhase.Sharp else KaraokeGlyphPhase.Unstarted
         if (time >= settledAt) return if (reduced) KaraokeGlyphPhase.Sharp else KaraokeGlyphPhase.Settled
@@ -66,14 +68,14 @@ internal object KaraokeTiming {
 
     private data class CharacterTiming(
         val text: String, val offset: Int, val start: Double, val end: Double,
-        val syllableStart: Double, val syllableEnd: Double, val index: Int, val count: Int,
+        val syllableStart: Double, val syllableEnd: Double, val index: Int, val count: Int, val wordTimed: Boolean,
     ) {
         val whitespace: Boolean get() = text.all(Char::isWhitespace)
         val latin: Boolean get() = text.all { it in 'a'..'z' || it in 'A'..'Z' }
     }
 
     fun glyphs(line: LyricLine): List<KaraokeGlyphTiming> {
-        if (line.syllables.isEmpty()) return emptyList()
+        if (!line.hasPlayableWordTiming) return emptyList()
         val source = line.syllables.joinToString("") { it.text }
         val leading = when {
             source == line.text -> 0
@@ -83,13 +85,13 @@ internal object KaraokeTiming {
         var offset = 0
         val characters = line.syllables.flatMap { syllable ->
             val clusters = grapheme.findAll(syllable.text).toList()
-            val startTime = syllable.time / 1000.0
-            val duration = syllable.duration.coerceAtLeast(0) / 1000.0
+            val startTime = (if (syllable.wordTimed) syllable.time else line.time) / 1000.0
+            val duration = if (syllable.wordTimed) syllable.duration.coerceAtLeast(0) / 1000.0 else 0.0
             val endTime = startTime + duration
             clusters.mapIndexed { index, cluster ->
                 val start = startTime + duration * index / clusters.size
                 val end = if (index == clusters.lastIndex) endTime else startTime + duration * (index + 1) / clusters.size
-                CharacterTiming(cluster.value, offset, start, end, startTime, endTime, index, clusters.size)
+                CharacterTiming(cluster.value, offset, start, end, startTime, endTime, index, clusters.size, syllable.wordTimed)
                     .also { offset += cluster.value.length }
             }
         }
@@ -116,7 +118,7 @@ internal object KaraokeTiming {
                 val firstCharacter = nextCharacter
                 while (nextCharacter < characters.size && characters[nextCharacter].offset < to) nextCharacter++
                 val glyphs = characters.subList(firstCharacter, nextCharacter)
-                val isLatinWord = glyphs.size > 1 && glyphs.all { it.latin }
+                val isLatinWord = glyphs.size > 1 && glyphs.all { it.latin && it.wordTimed }
                 val first = glyphs.minOfOrNull { it.start } ?: continue
                 val last = glyphs.maxOf { it.end }
                 glyphs.forEachIndexed { index, character ->
@@ -126,9 +128,9 @@ internal object KaraokeTiming {
                     result += KaraokeGlyphTiming(
                         textStart, textEnd, character.start, character.end, false,
                         if (isLatinWord) first else character.syllableStart,
-                        if (isLatinWord) last else character.syllableEnd,
+                        if (line.isInterlude) character.syllableStart else if (isLatinWord) last else character.syllableEnd,
                         if (isLatinWord) index else character.index,
-                        if (isLatinWord) glyphs.size else character.count,
+                        if (isLatinWord) glyphs.size else character.count, character.wordTimed,
                     )
                 }
             }

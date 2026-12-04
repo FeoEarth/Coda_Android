@@ -5,7 +5,7 @@ Coda 的原生 Android 移植，基于 [Wow-CaiCai/Coda v0.1.4](https://github.c
 ## 当前实现
 
 - 首次使用时先确认免责声明，再选择音乐平台账号登录或稍后继续。声明版本及引导进度保存在本机，可在设置的「关于」中重新查看声明。
-- 手机界面沿用上游的「推荐」「探索」「我的」三个入口。迷你播放器和导航栏悬浮在页面上。Android 12 起使用 Haze 模糊下方内容，较早版本使用半透明材质。点按迷你播放器可展开封面、歌词、音量与待播队列。
+- 手机界面沿用上游的「推荐」「探索」「我的」三个入口。迷你播放器和导航栏使用统一的 Liquid Glass 材质。Android 13 起支持 Backdrop 折射和色散，Android 12／12L 支持 Backdrop 模糊，Android 8–11 使用 Haze 兼容渲染。可在「设置 → 外观」选择模式并查看实际生效等级。点按迷你播放器可展开封面、歌词、音量与待播队列。
 - 网易云音乐支持歌曲、歌手、专辑、歌单搜索，排行榜与推荐，扫码、个人歌单和喜欢列表操作。
 - QQ 音乐和酷狗音乐支持歌曲搜索、排行榜、逐行歌词、平台取流和扫码登录流程。两者的公开歌曲榜单都可免登录浏览，每榜最多展示前 100 首。波点音乐另有专辑、歌手、歌单搜索、排行榜和逐字歌词。
 - 汽水音乐支持公开榜单、歌词、Coda 登录数据导入与个人歌单，播放取决于第一方接口返回的完整音频权限。
@@ -20,7 +20,7 @@ Coda 的原生 Android 移植，基于 [Wow-CaiCai/Coda v0.1.4](https://github.c
 
 ## 构建
 
-需要 JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0。
+需要 JDK 21、Android SDK Platform 36 和 Build Tools 35.0.0。Gradle Wrapper 使用 8.13。
 
 ```sh
 ./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug

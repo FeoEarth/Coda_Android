@@ -32,13 +32,18 @@ data class Track(
     val qualityHashes: Map<String, String> = emptyMap(),
     val artists: List<TrackArtist> = emptyList(),
     val albumMid: String? = null,
+    val aliases: List<String> = emptyList(),
+    val isrc: String? = null,
+    val localFilename: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
         .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken).put("providerSongID", providerSongID)
         .put("albumId", albumId).put("fee", fee).put("albumMid", albumMid).apply {
+            if (aliases.isNotEmpty()) put("aliases", JSONArray(aliases))
+            put("isrc", isrc).put("localFilename", localFilename)
             if (qualityHashes.isNotEmpty()) put("qualityHashes", JSONObject(qualityHashes))
             if (artists.isNotEmpty()) put("artistLinks", JSONArray(artists.map {
-                JSONObject().put("name", it.name).put("id", it.id).put("mid", it.mid)
+                JSONObject().put("name", it.name).put("id", it.id).put("mid", it.mid).put("aliases", JSONArray(it.aliases))
             }))
         }
 
@@ -53,9 +58,10 @@ data class Track(
                 hashes.keys().asSequence().mapNotNull { key -> hashes.stringOrNull(key)?.let { key to it } }.toMap()
             }.orEmpty(),
             json.optJSONArray("artistLinks").objects().mapNotNull { item ->
-                item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id"), item.stringOrNull("mid")) }
+                item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id"), item.stringOrNull("mid"), item.optJSONArray("aliases").lyricNames()) }
             },
-            json.stringOrNull("albumMid"),
+            json.stringOrNull("albumMid"), json.optJSONArray("aliases").lyricNames(),
+            json.stringOrNull("isrc"), json.stringOrNull("localFilename"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -74,14 +80,23 @@ data class Track(
                 albumId = album?.optLong("id")?.takeIf { it > 0 },
                 fee = song.optInt("fee"),
                 artists = artists.objects().mapNotNull { item ->
-                    item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id")) }
+                    item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id"), aliases = item.lyricAliases()) }
                 },
+                aliases = song.lyricAliases(),
+                isrc = song.stringOrNull("isrc") ?: song.stringOrNull("ISRC"),
             )
         }
     }
 }
 
-data class TrackArtist(val name: String, val id: Long = 0, val mid: String? = null)
+data class TrackArtist(val name: String, val id: Long = 0, val mid: String? = null, val aliases: List<String> = emptyList())
+
+internal fun JSONArray?.lyricNames(): List<String> =
+    if (this == null) emptyList() else (0 until minOf(length(), 30)).mapNotNull { optString(it).takeIf(String::isNotBlank) }
+
+internal fun JSONObject.lyricAliases() = (listOf("alia", "alias", "transNames", "tns").flatMap {
+    optJSONArray(it).lyricNames()
+} + listOfNotNull(stringOrNull("transName"), stringOrNull("trans"))).distinct()
 
 internal val Track.libraryProvider: MusicProvider?
     get() = when {
@@ -139,6 +154,9 @@ internal data class TrackLyrics(
     val timed: String,
     val romanization: String,
     val instrumental: Boolean = false,
+    val additionalTiming: List<String> = emptyList(),
+    val timedTranslation: String = "",
+    val timedRomanization: String = "",
 )
 
 enum class MusicProvider(val label: String, val hasCollections: Boolean, val hasCharts: Boolean) {
@@ -782,20 +800,13 @@ internal object Netease {
         return DownloadResource(url, bytes, md5)
     }
 
-    fun lyrics(id: Long): TrackLyrics {
-        val primary = runCatching { request("/song/lyric/v1", JSONObject().put("id", id).put("cp", false)
-            .put("lv", 0).put("tv", 0).put("rv", 0).put("kv", 0).put("yv", 0).put("ytv", 0).put("yrv", 0),
-            profile = IOS + ("osver" to "18.0")) }.getOrNull()
-        val response = primary?.takeIf { it.optBoolean("pureMusic") || !it.optJSONObject("lrc")?.string("lyric").isNullOrBlank() ||
-            !it.optJSONObject("yrc")?.string("lyric").isNullOrBlank() } ?: request("/song/lyric", JSONObject().put("id", id)
-            .put("lv", -1).put("tv", -1).put("rv", -1).put("kv", -1).put("_nmclfl", 1), profile = IOS + ("osver" to "18.0"))
-        return TrackLyrics(
-            response.optJSONObject("lrc")?.optString("lyric").orEmpty(),
-            response.optJSONObject("tlyric")?.optString("lyric").orEmpty(),
-            response.optJSONObject("yrc")?.optString("lyric").orEmpty(),
-            response.optJSONObject("romalrc")?.optString("lyric").orEmpty(),
-            instrumental = response.optBoolean("pureMusic"),
-        )
+    fun artistLyricAliases(id: Long): List<String> =
+        request("/v1/artist/$id", JSONObject()).optJSONObject("artist")
+            ?.lyricAliases().orEmpty()
+
+    fun lyrics(id: Long): TrackLyrics = NeteaseLyrics.load(id) { path, payload ->
+        request(path, payload, profile = IOS + ("osver" to "18.0"),
+            agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148")
     }
 
     fun qualityOptions(id: Long, output: AudioOutputCapabilities, duration: Long): List<DetectedQuality> {
@@ -852,6 +863,7 @@ internal object Netease {
         cookies: Map<String, String> = session,
         codes: IntRange = 200..200,
         profile: Map<String, String> = DESKTOP,
+        agent: String = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)",
         onHeaders: ((Map<String?, List<String>>) -> Unit)? = null,
     ): JSONObject {
         payload.put("e_r", false)
@@ -868,7 +880,7 @@ internal object Netease {
             connection.readTimeout = 10_000
             connection.instanceFollowRedirects = false
             connection.doOutput = true
-            connection.setRequestProperty("User-Agent", "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)")
+            connection.setRequestProperty("User-Agent", agent)
             connection.setRequestProperty("Referer", "https://music.163.com/")
             connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             if (headers.isNotEmpty()) {

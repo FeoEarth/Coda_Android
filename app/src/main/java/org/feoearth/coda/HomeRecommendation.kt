@@ -593,7 +593,8 @@ private fun HomeCoverShelf(
                 for (index in column * 2 until minOf(column * 2 + 2, entries.size)) {
                     val entry = entries[index]
                     CatalogCoverCard(entry, Modifier.fillMaxWidth(), open,
-                        subtitle = entry.subtitle.takeIf { showSubtitle }, homeStyle = true)
+                        subtitle = entry.subtitle.takeIf { showSubtitle }, homeStyle = true,
+                        reserveTitleSpace = true, reserveSubtitleSpace = showSubtitle)
                 }
             }
         }

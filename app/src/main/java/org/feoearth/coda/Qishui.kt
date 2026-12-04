@@ -290,19 +290,20 @@ internal object Qishui {
     }
 
     internal fun adaptLyrics(content: String, translation: String): TrackLyrics {
-        val krcHeader = Regex("""^\[(\d+),(\d+)](.*)$""")
-        val wordTag = Regex("""<(\d+),(\d+),\d+>""")
-        val timed = content.lineSequence().mapNotNull { line ->
-            val header = krcHeader.matchEntire(line.trim()) ?: return@mapNotNull null
-            val first = header.groupValues[1].toLongOrNull() ?: return@mapNotNull null
-            val text = wordTag.replace(header.groupValues[3]) { word ->
-                val offset = word.groupValues[1].toLongOrNull() ?: 0L
-                "(${first + offset},${word.groupValues[2]},0)"
-            }
-            "[${header.groupValues[1]},${header.groupValues[2]}]$text"
-        }.joinToString("\n")
-        return TrackLyrics(if (timed.isEmpty()) content else "", translation, timed, "")
+        val krc = KugouLyrics.parse(content)
+        return krc.copy(
+            original = listOf(content, krc.original).filter(String::isNotBlank).joinToString("\n"),
+            translation = translation.ifBlank { krc.translation },
+        )
     }
+
+    // Public song entities from the existing search suggestions. Fetch track
+    // details when the suggestion only supplies an ID and display name.
+    internal fun lyricSearch(keyword: String): List<Track> = searchKeywords(keyword)
+        .mapNotNull(SearchKeyword::track).distinctBy(Track::id).take(4).map { hit ->
+            if (hit.artist.isNotBlank() && hit.duration > 0) hit
+            else runCatching { song(track(trackInfo(hit.id.substringAfter(':'), true))) }.getOrNull() ?: hit
+        }
 
     fun stream(id: String): URI = resolveStream(id) { resource, _ ->
         if (resource.playAuth == null) resource.url else throw TrackUnavailable()
@@ -451,7 +452,8 @@ internal object Qishui {
         }
         return Track("qishui:$id", title, artists.joinToString(" / ", transform = TrackArtist::name), album?.optString("name").orEmpty(),
             image(album?.opt("url_cover") ?: album?.opt("cover_url") ?: track.opt("url_cover") ?: track.opt("cover_url")),
-            track.optLong("duration", track.optLong("duration_ms")), albumId = album?.text("id")?.toLongOrNull(), artists = artists)
+            track.optLong("duration", track.optLong("duration_ms")), albumId = album?.text("id")?.toLongOrNull(), artists = artists,
+            isrc = track.text("isrc"))
     }
 
     private fun image(value: Any?, size: Int = 960): String? {

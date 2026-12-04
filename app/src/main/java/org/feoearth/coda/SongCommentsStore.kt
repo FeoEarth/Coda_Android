@@ -35,10 +35,12 @@ internal class SongCommentsStore(
     private val deletedComments = mutableSetOf<String>()
     private var likesDuringLoad: MutableMap<String, Boolean>? = null
     private var cursor by mutableStateOf<String?>(null)
+    private var pendingRefresh by mutableStateOf<CommentsPage?>(null)
 
     val trackId = track.id
     val canWrite = neteaseId != null && session.accountId != null && session.cookies.isNotEmpty()
     val hasMore get() = cursor != null
+    val hasPendingRefresh get() = pendingRefresh != null
     var sort by mutableStateOf(initialSort)
         private set
     var comments by mutableStateOf<List<SongComment>>(emptyList())
@@ -71,20 +73,22 @@ internal class SongCommentsStore(
     fun close() = scope.cancel()
 
     fun open() {
-        if (!isLoading) reload()
+        if (!isLoading && !hasPendingRefresh) reload()
     }
 
-    fun select(option: SongCommentSort) {
-        if (!isCurrent() || sort == option || isSubmitting) return
+    fun select(option: SongCommentSort): Boolean {
+        if (!isCurrent() || sort == option || isSubmitting) return false
         sort = option
         clearList()
         reload()
+        return true
     }
 
     fun reload(pull: Boolean = false) {
         if (!isCurrent() || !scope.isActive) return
-        loadJob?.cancel()
         generation += 1
+        loadJob?.cancel()
+        pendingRefresh = null
         errorMessage = null
         refreshError = null
         loadMoreError = null
@@ -92,6 +96,21 @@ internal class SongCommentsStore(
         isLoading = true
         isRefreshing = pull || comments.isNotEmpty()
         loadPage(null)
+    }
+
+    fun applyRefresh(): Boolean {
+        val page = pendingRefresh ?: return false
+        if (!isCurrent()) return false
+        if (isLoadingMore) {
+            generation += 1
+            loadJob?.cancel()
+            likesDuringLoad = null
+            isLoadingMore = false
+        }
+        pendingRefresh = null
+        loadMoreError = null
+        replaceFirstPage(page)
+        return true
     }
 
     fun loadMore() {
@@ -111,12 +130,19 @@ internal class SongCommentsStore(
             try {
                 val page = runInterruptible(Dispatchers.IO) { SongComments.read(track, requestedSort, offset, session.cookies) }
                 if (generation != request || !isCurrent()) return@launch
-                if (offset == null) clearList() else usedCursors += offset
-                val seen = comments.mapTo(mutableSetOf(), SongComment::id)
+                val seen = mutableSetOf<String>()
+                if (offset != null) comments.mapTo(seen, SongComment::id)
                 val incoming = page.rows.asSequence().filter { it.id !in deletedComments && seen.add(it.id) }
                     .map { row -> likes[row.id]?.let { row.withLike(it) } ?: row }.toList()
-                comments = comments + incoming
-                cursor = page.next?.takeIf { incoming.isNotEmpty() && it !in usedCursors && it != offset }
+                if (offset == null) {
+                    val firstPage = page.copy(rows = incoming)
+                    // Keep the currently paginated snapshot while the reader is away from the top.
+                    if (comments.isNotEmpty()) pendingRefresh = firstPage else replaceFirstPage(firstPage)
+                } else {
+                    usedCursors += offset
+                    comments = comments + incoming
+                    cursor = page.next?.takeIf { incoming.isNotEmpty() && it !in usedCursors }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -138,6 +164,12 @@ internal class SongCommentsStore(
         }
     }
 
+    private fun replaceFirstPage(page: CommentsPage) {
+        usedCursors.clear()
+        comments = page.rows
+        cursor = page.next?.takeIf { page.rows.isNotEmpty() }
+    }
+
     private fun clearList() {
         comments = emptyList()
         cursor = null
@@ -149,7 +181,9 @@ internal class SongCommentsStore(
         val liked = !(comments.firstOrNull { it.id == comment.id } ?: comment).liked
         write(comment.id, { trackId -> Netease.changeCommentLike(trackId, id, liked, session.cookies) }) {
             likesDuringLoad?.set(comment.id, liked)
-            comments = comments.map { if (it.id == comment.id) it.withLike(liked) else it }
+            fun updateLike(row: SongComment) = if (row.id == comment.id) row.withLike(liked) else row
+            comments = comments.map(::updateLike)
+            pendingRefresh = pendingRefresh?.let { it.copy(rows = it.rows.map(::updateLike)) }
         }
     }
 

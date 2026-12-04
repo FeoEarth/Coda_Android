@@ -15,7 +15,7 @@ internal object QQMusicQrc {
     private const val MAX_LYRIC_BYTES = 2 * 1024 * 1024
     private val xml = Regex("""<Lyric_1\s+LyricType="([01])"\s+LyricContent="(.*?)"\s*/>""", RegexOption.DOT_MATCHES_ALL)
     private val linePattern = Regex("""^\[(\d+),(\d+)](.*)$""")
-    private val wordPattern = Regex("""([^()]*)\((\d+),(\d+)\)""")
+    private val wordPattern = Regex("""\(([+-]?\d*),([+-]?\d*)\)""")
 
     fun parse(payload: JSONObject, encoded: Boolean, originalLrc: String? = null): TrackLyrics {
         val source = field(payload.optString("lyric"), encoded)
@@ -26,28 +26,53 @@ internal object QQMusicQrc {
         }
         val translation = field(payload.optString("trans"), encoded).orEmpty().lineSequence()
             .filterNot { it.replace(Regex("""\[[^\]]*]"""), "").trim() == "//" }.joinToString("\n")
-        val rows = source.lineSequence().mapNotNull { linePattern.matchEntire(it.trimEnd()) }.toList()
-        if (rows.isEmpty()) return TrackLyrics(source, translation, "", "")
-        var hasWords = false
-        val timed = rows.joinToString("\n") { row ->
-            val (time, length, content) = row.destructured
-            val words = wordPattern.findAll(content).filter { it.groupValues[1].isNotEmpty() }.toList()
-            if (words.isEmpty()) row.value else {
-                hasWords = true
-                "[$time,$length]" + words.joinToString("") { word ->
-                    val (text, start, duration) = word.destructured
-                    "($start,$duration,0)$text"
-                }
-            }
-        }
-        if (!hasWords) throw IOException("QQ 音乐逐字歌词缺少字词时间")
-        val generated = rows.mapNotNull { row ->
-            val time = row.groupValues[1].toLongOrNull() ?: return@mapNotNull null
-            val stamp = "[%02d:%02d.%03d]".format(java.util.Locale.ROOT, time / 60_000, time / 1_000 % 60, time % 1_000)
-            stamp + row.groupValues[3].replace(Regex("""\(\d+,\d+\)"""), "")
-        }.joinToString("\n")
-        return TrackLyrics(originalLrc?.takeIf(String::isNotBlank) ?: generated, translation, timed, "")
+        val romanization = listOf("roma", "romalrc", "romanization").firstNotNullOfOrNull {
+            field(payload.optString(it), encoded)
+        }.orEmpty()
+        val words = normalize(source)
+        val translated = normalize(translation)
+        val readings = normalize(romanization)
+        return TrackLyrics(originalLrc?.takeIf(String::isNotBlank) ?: words.first,
+            translated.first, words.second, readings.first,
+            timedTranslation = translated.second, timedRomanization = readings.second)
     }
+
+    internal fun normalize(source: String): Pair<String, String> {
+        val plain = mutableListOf<String>()
+        val timed = mutableListOf<String>()
+        for (raw in source.lineSequence().take(4_000)) {
+            val line = raw.trimStart('\uFEFF').trim()
+            val row = linePattern.matchEntire(line)
+            if (row == null) {
+                if (line.isNotBlank()) plain += line
+                continue
+            }
+            val (time, length, content) = row.destructured
+            val start = time.toLongOrNull() ?: continue
+            val parts = wordPattern.findAll(content).take(1_024).toList()
+            val text = wordPattern.replace(content, "")
+            plain += "[%02d:%02d.%03d]".format(java.util.Locale.ROOT, start / 60_000, start / 1_000 % 60, start % 1_000) + text
+            if (parts.isEmpty()) continue
+            val tail = content.substring(parts.last().range.last + 1)
+            val detail = buildString {
+                append("[$time,$length]")
+                var offset = 0
+                for (part in parts) {
+                    val word = content.substring(offset, part.range.first)
+                    val begin = part.groupValues[1]
+                    val duration = part.groupValues[2]
+                    if (word.isNotEmpty()) append("($begin,$duration,0)").append(word)
+                    offset = part.range.last + 1
+                }
+                if (tail.isNotBlank()) append("(,,0)").append(tail) else append(tail)
+            }
+            timed += detail
+        }
+        return plain.joinToString("\n") to timed.joinToString("\n")
+    }
+
+    internal fun unwrap(text: String): String =
+        xml.findAll(text).firstOrNull()?.groupValues?.get(2)?.let(::entities) ?: text
 
     private fun field(text: String, encoded: Boolean): String? {
         if (text.isEmpty() || text.length > MAX_LYRIC_BYTES * 2) return null

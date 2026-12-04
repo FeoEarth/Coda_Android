@@ -11,10 +11,14 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Transition
@@ -26,6 +30,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -108,15 +116,7 @@ internal fun PlayerScreen(
     var controlActivity by remember { mutableIntStateOf(0) }
     var touchingControls by remember { mutableStateOf(false) }
     val lyricList = key(track?.id) { rememberLazyListState() }
-    LaunchedEffect(track?.id) { model.loadLyrics(track) }
     LaunchedEffect(track?.id) { if (playlistTrack != null) playlistTrack = track }
-    val context = LocalContext.current
-    LaunchedEffect(model.qualityNotice, expanded) {
-        if (expanded) model.qualityNotice?.let {
-            android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
-            model.dismissQualityNotice()
-        }
-    }
     MaterialTheme(colorScheme = CodaNight.copy(primary = Color.White, onPrimary = Color.Black,
         onSurfaceVariant = Color(0xFFBFBFC5))) {
         Surface(modifier = modifier.fillMaxSize(), color = Color.Black, contentColor = Color.White) {
@@ -160,8 +160,9 @@ internal fun PlayerScreen(
                 }
                 val touchExploration = rememberTouchExplorationEnabled()
                 val usesLyricsOverlay = layout != NowPlayingLayout.TabletLandscape && page == NowPlayingPage.Lyrics
-                val hasLyrics = model.lyricsFor(track).isNotEmpty()
-                val lyricsResolved = model.lyricsResolvedFor(track)
+                val lyricState = model.lyricsStore.forTrack(track)
+                val hasLyrics = lyricState.document?.lines?.isNotEmpty() == true
+                val lyricsResolved = lyricState.resolved
                 val canCollapse = expanded && !transitioning && usesLyricsOverlay && hasLyrics && !touchExploration
                 val playing = model.playing
                 val controlsCollapsed = collapsed && usesLyricsOverlay && !touchExploration && (hasLyrics || !lyricsResolved)
@@ -199,7 +200,10 @@ internal fun PlayerScreen(
                         else if (playing && !touchingControls && !menuOpen) collapsed = true
                     } else null,
                 )
-                FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = playing)
+                val toasts = LocalCodaToasts.current
+                Box(Modifier.matchParentSize().glassSource(expanded && (codaMenuIsOpen() || toasts?.currentSnackbarData != null))) {
+                    FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = playing)
+                }
                 val blankTaps = Modifier.pointerInput(canCollapse, controlsCollapsed) {
                     if (canCollapse || controlsCollapsed) detectTapGestures { toggleControls() }
                 }
@@ -273,7 +277,7 @@ private fun PhoneLandscapePlayer(
             }
             Box(Modifier.width(plan.panelWidth).fillMaxHeight()) {
                 val lyrics = page == NowPlayingPage.Lyrics
-                val hasLyrics = lyrics && model.lyricsFor(track).isNotEmpty()
+                val hasLyrics = lyrics && model.lyricsStore.forTrack(track).document?.lines?.isNotEmpty() == true
                 val controls = lyricOverlayInsets(hasLyrics, collapsed, plan.metrics)
                 PlayerContent(model, track, playlistTrack, page, lyricList, onNeteaseLogin,
                     { selectPage(NowPlayingPage.Playlist) },
@@ -456,7 +460,7 @@ private fun PortraitPlayerWithControls(
         val coverHeader = PlayerMetadataPlan(columns.controlsWidth, text.height, text.titleEm, track.actionCount)
         val panelHeader = PlayerMetadataPlan(columns.controlsWidth, text.height, text.titleEm, track.actionCount, hasArtwork = track != null)
         val plan = PortraitPlayerPlan(maxWidth, maxHeight, tablet, coverHeader.height)
-        val lyrics = page == NowPlayingPage.Lyrics && model.lyricsFor(track).isNotEmpty()
+        val lyrics = page == NowPlayingPage.Lyrics && model.lyricsStore.forTrack(track).document?.lines?.isNotEmpty() == true
         Box(Modifier.padding(top = plan.top, bottom = plan.bottom).width(plan.artworkWidth).fillMaxHeight()) {
             PortraitPlayerContent(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
                 plan, coverHeader, panelHeader, lyricOverlayInsets(lyrics, collapsed, plan.metrics), lyrics, openCollection)
@@ -650,7 +654,15 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
     val openQQSong = LocalOpenQQSong.current
     var menu by remember(track.id) { mutableStateOf(false) }
     var similar by remember(track.id) { mutableStateOf(false) }
+    var manualLyrics by remember(track.id) { mutableStateOf(false) }
     if (similar) SimilarSongsDialog(track, model) { similar = false }
+    if (manualLyrics) ManualLyricsDialog(model, track) { manualLyrics = false }
+    val lyricState = model.lyricsStore.forTrack(track)
+    val lyricLines = lyricState.document?.lines.orEmpty()
+    val report = rememberCodaToast()
+    val importLyrics = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        model.lyricFiles.import(track, uri, report)
+    }
     var section by remember(track.id) { mutableStateOf(PlayerMenu.Actions) }
     Box {
         PlayerButton(PlayerIcons.More, PlayerMenu.Actions.title, selected = menu, tint = tint) {
@@ -680,19 +692,19 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
                     if (model.personalFmPlaying && track.libraryProvider == MusicProvider.Netease) {
                         CodaMenuItem("不喜欢这首歌", destructive = true) { menu = false; model.trashRadioSong() }
                     }
-                    CodaMenuItem(PlayerMenu.LyricSource.title, icon = disclosure, subtitle = model.lyricSource.label) {
+                    CodaMenuItem(PlayerMenu.LyricSource.title, icon = disclosure, subtitle = lyricState.subtitle) {
                         section = PlayerMenu.LyricSource
                     }
-                    CodaMenuItem(PlayerMenu.LyricTiming.title, icon = disclosure, enabled = model.lyrics.isNotEmpty()) {
+                    CodaMenuItem(PlayerMenu.LyricTiming.title, icon = disclosure, enabled = lyricLines.isNotEmpty()) {
                         section = PlayerMenu.LyricTiming
                     }
-                    if (model.lyrics.any { !it.translation.isNullOrBlank() }) {
+                    if (lyricLines.any { !it.translation.isNullOrBlank() }) {
                         CodaMenuItem(if (model.showTranslation) "隐藏歌词翻译" else "显示歌词翻译") {
                             model.changeLyricTranslation(!model.showTranslation)
                             menu = false
                         }
                     }
-                    if (model.lyrics.any { !it.romanization.isNullOrBlank() }) {
+                    if (lyricLines.any { !it.romanization.isNullOrBlank() }) {
                         CodaMenuItem(if (model.showRomanization) "隐藏罗马音" else "显示罗马音") {
                             model.changeLyricRomanization(!model.showRomanization)
                             menu = false
@@ -706,12 +718,29 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
                     }
                 }
                 PlayerMenu.LyricSource -> Column(Modifier.selectableGroup()) {
-                    LyricSource.entries.filter { it != LyricSource.Qishui || track.id.startsWith("qishui:") }.forEach { source ->
-                        CodaMenuItem(source.label, selected = source == model.lyricSource) {
+                    val source = lyricState.selection
+                    if (source != null || lyricState.status == LyricStatus.Loading || lyricState.message != null) {
+                        Text(lyricState.message ?: if (source == null) "正在检索歌词" else lyricState.subtitle,
+                            Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    val localSources = if (track.localUri == null) emptyList() else listOf(LyricSource.Embedded, LyricSource.Sidecar)
+                    val imported by produceState(false, track.id) { value = model.lyricFiles.hasImport(track) }
+                    val sources = listOf(LyricSource.Automatic) + localSources + LyricSource.online +
+                        listOf(LyricSource.Imported).filter { imported || lyricState.choice.source == it }
+                    for (provider in sources) {
+                        CodaMenuItem(provider.label, selected = provider == lyricState.choice.source && lyricState.choice.recording == null) {
                             menu = false
-                            model.changeLyricSource(track, source)
+                            model.lyricsStore.select(track, provider)
                         }
                     }
+                    CodaMenuDivider()
+                    CodaMenuItem(if (lyricState.choice.source == LyricSource.Automatic) "重新优选" else "刷新所选歌词") {
+                        menu = false
+                        model.lyricsStore.refresh(track)
+                    }
+                    CodaMenuItem("手动匹配") { menu = false; manualLyrics = true }
+                    CodaMenuItem("导入歌词") { menu = false; importLyrics.launch(arrayOf("*/*")) }
                 }
                 PlayerMenu.LyricTiming -> {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically,
@@ -850,7 +879,7 @@ private fun PlayerUtilityBar(
 private fun LyricAnnotationButtons(model: CodaModel, visible: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true) {
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
         if (visible) {
-            val lines = model.lyrics
+            val lines = model.lyricsStore.forTrack(model.current).document?.lines.orEmpty()
             val hasRomanization = remember(lines) { lines.any { !it.romanization.isNullOrBlank() } }
             val hasTranslation = remember(lines) { lines.any { !it.translation.isNullOrBlank() } }
             if (hasRomanization) PlayerButton(PlayerIcons.Romanization, "罗马音", selected = model.showRomanization, enabled = enabled) {
@@ -868,7 +897,7 @@ private fun PlayerScrubber(
     model: CodaModel, qualityMenu: Boolean, onQualityMenuChange: (Boolean) -> Unit,
     metrics: PlayerControlMetrics? = null, enabled: Boolean = true,
 ) {
-    PlaybackProgress(model, rowHeight = metrics?.progressHeight, thickness = metrics?.sliderHeight ?: 7.dp, enabled = enabled) {
+    PlaybackProgress(model, rowHeight = metrics?.progressHeight ?: 44.dp, enabled = enabled) {
         NowPlayingQualityControl(model, qualityMenu, onQualityMenuChange, Modifier.align(Alignment.BottomCenter).width(148.dp), enabled)
     }
 }
@@ -876,47 +905,82 @@ private fun PlayerScrubber(
 @Composable
 internal fun PlaybackProgress(
     model: CodaModel, modifier: Modifier = Modifier, tint: Color = Color.White,
-    rowHeight: Dp? = null, thickness: Dp = 7.dp, enabled: Boolean = true,
+    rowHeight: Dp = 44.dp, docked: Boolean = false, enabled: Boolean = true,
     center: @Composable BoxScope.() -> Unit = {},
 ) {
     val track = model.current
+    val trackId = track?.id
     val duration = model.duration.takeIf { it > 0 } ?: track?.duration ?: 0L
     val position = model.position.coerceIn(0L, duration.coerceAtLeast(0))
-    var scrub by remember(track?.id, duration) { mutableStateOf<Float?>(null) }
-    val fraction = scrub ?: if (duration > 0) position.toFloat() / duration else 0f
+    var scrub by remember(trackId, duration) { mutableStateOf<Float?>(null) }
     val elapsed = scrub?.let { (it * duration).toLong() } ?: position
-    val seekChange = { value: Float -> scrub = value }
-    val seekFinished = {
-        scrub?.let { model.seek((it * duration).toLong()) }
-        scrub = null
-    }
-    val slider: @Composable (Dp) -> Unit = { height ->
-        PlayerSlider(fraction, seekChange, seekFinished, "播放进度", thickness = thickness,
-            enabled = enabled && track != null && duration > 0, tint = tint, height = height)
-    }
-    val labels: @Composable BoxScope.() -> Unit = {
-        val secondary = tint.copy(alpha = if (rowHeight == null) .68f else .55f)
-        val digits = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
-        Text(timeText(elapsed), Modifier.align(Alignment.CenterStart), fontSize = if (rowHeight == null) 11.sp else 13.sp,
-            color = secondary, style = digits, maxLines = 1)
-        Text("−" + timeText((duration - elapsed).coerceAtLeast(0L)), Modifier.align(Alignment.CenterEnd),
-            fontSize = if (rowHeight == null) 11.sp else 13.sp, color = secondary, style = digits, maxLines = 1)
-    }
-    if (rowHeight == null) {
-        Column(modifier.fillMaxWidth()) {
-            slider(30.dp)
-            Box(Modifier.fillMaxWidth().heightIn(min = 28.dp)) { labels(); center() }
+    val fraction = scrub ?: if (duration > 0L) position.toFloat() / duration else 0f
+    val slider: @Composable (Modifier) -> Unit = { rail ->
+        key(trackId, duration) {
+            ProgressSlider(fraction, { scrub = it }, {
+                if (model.current?.id == trackId) scrub?.let { model.seek((it * duration).toLong()) }
+                scrub = null
+            }, { scrub = null }, rail, tint, enabled && trackId != null && duration > 0L)
         }
-    } else {
-        Box(modifier.fillMaxWidth().height(rowHeight)) {
-            Column(Modifier.align(Alignment.Center).wrapContentHeight(unbounded = true).fillMaxWidth()) {
-                slider(24.dp)
-                Spacer(Modifier.height(5.dp))
-                Box(Modifier.fillMaxWidth().height(17.dp), content = labels)
+    }
+    val labels: @Composable (Modifier) -> Unit = { labelModifier ->
+        val secondary = tint.copy(alpha = .55f)
+        val digits = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+        Row(labelModifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(timeText(elapsed), fontSize = 13.sp, lineHeight = 15.sp, color = secondary, style = digits, maxLines = 1)
+            Text("−" + timeText((duration - elapsed).coerceAtLeast(0)), fontSize = 13.sp, lineHeight = 15.sp,
+                color = secondary, style = digits, maxLines = 1)
+        }
+    }
+    Box(modifier.fillMaxWidth().height(rowHeight)
+        .then(if (docked && track == null) Modifier.graphicsLayer { alpha = .4f } else Modifier)) {
+        if (docked) {
+            // Align the rail and the clock with the centers of the dock title and artist lines.
+            slider(Modifier.align(Alignment.Center).offset(y = (-9.5).dp))
+            labels(Modifier.align(Alignment.Center).offset(y = 10.5.dp))
+        } else {
+            Column(Modifier.align(Alignment.Center).wrapContentHeight(unbounded = true).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                slider(Modifier)
+                labels(Modifier)
             }
             center()
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProgressSlider(
+    value: Float, change: (Float) -> Unit, finish: () -> Unit, cancel: () -> Unit,
+    modifier: Modifier, tint: Color, enabled: Boolean,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val dragging by interactions.collectIsDraggedAsState()
+    val hovering by interactions.collectIsHoveredAsState()
+    val activeCancel by rememberUpdatedState(cancel)
+    LaunchedEffect(interactions) {
+        interactions.interactions.collect { if (it is androidx.compose.foundation.interaction.DragInteraction.Cancel) activeCancel() }
+    }
+    val diameter by animateDpAsState(if (dragging) 13.dp else 11.dp, spring(dampingRatio = .72f), label = "Progress thumb")
+    Slider(value = value, onValueChange = change, onValueChangeFinished = finish,
+        enabled = enabled, interactionSource = interactions,
+        modifier = modifier.fillMaxWidth().height(24.dp).hoverable(interactions, enabled)
+            .semantics { contentDescription = "播放进度" },
+        thumb = { Spacer(Modifier.size(0.dp)) },
+        track = {
+            BoxWithConstraints(Modifier.fillMaxWidth().height(24.dp), contentAlignment = Alignment.CenterStart) {
+                val length = maxWidth
+                Box(Modifier.fillMaxWidth().height(5.dp).background(tint.copy(alpha = .25f), CircleShape)) {
+                    if (value > 0f) Spacer(Modifier.fillMaxHeight().fillMaxWidth(value.coerceIn(0f, 1f)).background(tint, CircleShape))
+                }
+                if (enabled && (dragging || hovering)) {
+                    Spacer(Modifier.offset(x = length * value - diameter / 2).size(diameter)
+                        .shadow(2.dp, CircleShape, ambientColor = Color.Black.copy(alpha = .3f),
+                            spotColor = Color.Black.copy(alpha = .3f))
+                        .background(Color.White, CircleShape))
+                }
+            }
+        })
 }
 
 @Composable

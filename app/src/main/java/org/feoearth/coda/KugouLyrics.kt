@@ -52,18 +52,19 @@ internal object KugouLyrics {
             val head = header.find(line) ?: continue
             val start = head.groupValues[1].toLongOrNull()?.takeIf { it < 86400000L } ?: continue
             val words = marker.findAll(line, head.range.last + 1).toList()
-            if (words.isEmpty()) continue
             val timestamp = String.format(Locale.ROOT, "[%02d:%02d.%03d]", start / 60000, start / 1000 % 60, start % 1000)
             val lineIndex = plain.size
             val text = words.mapIndexed { index, word ->
                 line.substring(word.range.last + 1, words.getOrNull(index + 1)?.range?.first ?: line.length)
             }
-            plain += timestamp + text.joinToString("")
+            val prefix = line.substring(head.range.last + 1, words.firstOrNull()?.range?.first ?: line.length)
+            plain += timestamp + prefix + text.joinToString("")
             val units = words.mapIndexedNotNull { index, word ->
                 val offset = word.groupValues[1].toLongOrNull()?.takeIf { it < 86400000L } ?: return@mapIndexedNotNull null
                 "(${start + offset},${word.groupValues[2]},0)${text[index]}"
             }
-            if (units.size == words.size) timed += "[${start},${head.groupValues[2]}]${units.joinToString("")}"
+            if (words.isNotEmpty() && prefix.isBlank() && units.size == words.size)
+                timed += "[${start},${head.groupValues[2]}]${units.joinToString("")}"
             translation?.optJSONArray(lineIndex)?.optString(0)?.trim()
                 ?.takeIf { it.isNotEmpty() && it != "//" }?.let { translated += timestamp + it }
             pronunciation?.optJSONArray(lineIndex)?.let { row ->

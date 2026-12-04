@@ -7,7 +7,6 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -27,11 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -49,17 +45,11 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
-import dev.chrisbanes.haze.ExperimentalHazeApi
-import dev.chrisbanes.haze.HazeInputScale
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
 import kotlin.math.abs
 
 @Composable
 internal fun PhoneDock(
-    model: CodaModel, haze: HazeState, insets: WindowInsets, selected: PhoneTab,
+    model: CodaModel, insets: WindowInsets, selected: PhoneTab,
     onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
     openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
 ) {
@@ -67,7 +57,7 @@ internal fun PhoneDock(
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds).graphicsLayer { alpha = dockOpacity() }) {
+            FloatingGlassSurface(Modifier.fillMaxWidth().reportPlayerBounds(onPlayerBounds).graphicsLayer { alpha = dockOpacity() }) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
                     .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -75,31 +65,33 @@ internal fun PhoneDock(
                     DockTransport(model, track != null)
                 }
             }
-            FloatingChromeSurface(haze) { DockTabs(selected, onTab, onDragTab) }
+            FloatingGlassSurface(Modifier.fillMaxWidth()) { DockTabs(selected, onTab, onDragTab) }
         }
     }
 }
 
 @Composable
 internal fun TabletPlayerDock(
-    model: CodaModel, haze: HazeState, insets: WindowInsets, layout: TabletBrowseLayout,
+    model: CodaModel, insets: WindowInsets, layout: TabletBrowseLayout,
     openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
 ) {
     val track = model.current
     val tint = MaterialTheme.colorScheme.onSurface
+    val dockRadius = 26.dp
     val favorite = track != null && model.favorites.any { it.id == track.id }
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets)
         .padding(start = layout.detailStart + TabletDockInset, end = TabletDockInset, bottom = 10.dp)) {
-        val dockRadius = 26.dp
-        val shape = ContinuousArtworkShape(dockRadius, usesFullRadius = true)
-        FloatingChromeSurface(haze, Modifier.reportPlayerBounds(onPlayerBounds, dockRadius)
+        val shape = ContinuousGlassShape(dockRadius, fullRadius = true)
+        FloatingGlassSurface(Modifier.fillMaxWidth().reportPlayerBounds(onPlayerBounds, dockRadius)
             .graphicsLayer { alpha = dockOpacity() }, shape = shape) {
             Row(Modifier.fillMaxWidth().height(64.dp).clip(shape).openPlayerOnSwipe(track != null, openPlayer)
                 .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 val summaryWidth = if (layout.showsDockProgress) Modifier.width(180.dp) else Modifier.weight(1f)
                 DockTrackSummary(track, model.playingPreview, openPlayer, summaryWidth)
                 if (layout.showsDockProgress) {
-                    PlaybackProgress(model, Modifier.weight(1f).padding(horizontal = 16.dp), tint = tint)
+                    Box(Modifier.weight(1f).padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                        PlaybackProgress(model, Modifier.widthIn(max = 460.dp), tint = tint, docked = true)
+                    }
                 }
                 IconButton(onClick = { track?.let(model::favorite) }, enabled = track != null, modifier = Modifier.size(44.dp)) {
                     Icon(if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -172,7 +164,6 @@ internal fun Modifier.openPlayerOnSwipe(enabled: Boolean, openPlayer: () -> Unit
 
 @Composable
 private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit) {
-    val colors = MaterialTheme.colorScheme
     val changeTab by rememberUpdatedState(onTab)
     val dragToTab by rememberUpdatedState(onDragTab)
     val activeTab by rememberUpdatedState(selected)
@@ -188,7 +179,9 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (
         if (!dragging) {
             releaseFraction?.let { position.snapTo(capsulePosition(it)) }
             releaseFraction = null
-            position.animateTo(selected.ordinal.toFloat(), spring(.82f, 322f))
+            if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                position.animateTo(selected.ordinal.toFloat(), spring(.82f, 322f))
+            } else position.snapTo(selected.ordinal.toFloat())
         }
     }
 
@@ -227,12 +220,11 @@ private fun DockTabs(selected: PhoneTab, onTab: (PhoneTab) -> Unit, onDragTab: (
         }
     }) {
         val cell = maxWidth / PhoneTab.entries.size
-        Spacer(Modifier.matchParentSize().wrapContentSize(Alignment.CenterStart).width(cell).fillMaxHeight()
+        CompatibleGlassSurface(Modifier.matchParentSize().wrapContentSize(Alignment.CenterStart).width(cell).fillMaxHeight()
             .graphicsLayer {
                 val slide = (dragFraction ?: releaseFraction)?.let(::capsulePosition) ?: position.value
                 translationX = cell.toPx() * slide * sign
-            }.padding(horizontal = 4.dp)
-            .background(colors.onSurface.copy(alpha = if (colors.background.luminance() < .5f) .10f else .075f), CircleShape))
+            }.padding(horizontal = 4.dp), role = GlassRole.Selection, dragging = { dragging })
         Row(Modifier.fillMaxWidth().selectableGroup()) {
             PhoneTab.entries.forEach { tab ->
                 DockTab(tab, selected == tab, dragging, Modifier.weight(1f)) { changeTab(tab) }
@@ -260,34 +252,6 @@ private fun tabAt(fraction: Float): PhoneTab =
 
 private fun capsulePosition(fraction: Float): Float =
     (fraction * PhoneTab.entries.size - .5f).coerceIn(0f, PhoneTab.entries.lastIndex.toFloat())
-
-@OptIn(ExperimentalHazeApi::class)
-@Composable
-internal fun FloatingChromeSurface(
-    haze: HazeState? = null, modifier: Modifier = Modifier, shape: Shape = CircleShape, content: @Composable () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val dark = colors.background.luminance() < .5f
-    val tint = if (dark) Color(0xFF202023) else Color(0xFFFAFAFC)
-    val glass = remember(colors.background, dark) {
-        HazeStyle(backgroundColor = colors.background, tint = HazeTint(tint.copy(alpha = .64f)),
-            blurRadius = 20.dp, noiseFactor = .025f, fallbackTint = HazeTint(tint.copy(alpha = .93f)))
-    }
-    val rim = remember(dark) { Brush.verticalGradient(listOf(
-        Color.White.copy(alpha = if (dark) .36f else .90f), Color.White.copy(alpha = .18f),
-        Color.Black.copy(alpha = if (dark) .28f else .09f))) }
-    val material = if (haze?.blurEnabled == true) {
-        Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
-    } else Modifier.background(tint.copy(alpha = .90f))
-    Box(modifier.fillMaxWidth().shadow(5.dp, shape).clip(shape).border(1.dp, rim, shape)) {
-        // Keep label and indicator redraws out of the live backdrop effect.
-        Spacer(Modifier.matchParentSize().graphicsLayer().then(material).pointerInput(Unit) {
-            // Own touches between controls so they cannot reach the scrolling page underneath.
-            awaitPointerEventScope { while (true) awaitPointerEvent() }
-        })
-        CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
-    }
-}
 
 @Composable
 private fun DockControl(icon: ImageVector, label: String, enabled: Boolean, size: Dp, action: () -> Unit) {

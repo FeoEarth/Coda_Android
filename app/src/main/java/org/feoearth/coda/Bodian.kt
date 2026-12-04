@@ -238,25 +238,34 @@ internal object Bodian {
         val factors = factorTag.find(content)?.groupValues?.get(1)?.toIntOrNull(8) ?: 11
         val startFactor = factors / 10
         val durationFactor = factors % 10
-        val originals = linkedMapOf<Long, String>()
+        val originals = mutableListOf<String>()
+        val primaryStamps = mutableSetOf<Long>()
         val translations = linkedMapOf<Long, String>()
         val timed = mutableListOf<String>()
-        var wordTiming = startFactor > 0 && durationFactor > 0
+        val wordTiming = startFactor > 0 && durationFactor > 0
         for (raw in content.lineSequence()) {
             val line = raw.trim()
             val head = timestamp.find(line) ?: continue
             val start = head.groupValues[1].toLong() * 60_000 + (head.groupValues[2].toDouble() * 1000).roundToLong()
             val remainder = line.substring(head.range.last + 1)
             val words = beat.findAll(remainder).toList()
-            val text = if (words.isEmpty()) remainder else words.joinToString("") { it.groupValues[3] }
+            val prefix = words.firstOrNull()?.range?.first?.let { remainder.substring(0, it) }.orEmpty()
+            val text = if (words.isEmpty()) remainder else prefix + words.joinToString("") { it.groupValues[3] }
             if (text.isBlank()) continue
             val lrc = head.value + text
-            if (originals.putIfAbsent(start, lrc) != null) {
+            // A duplicate LRCX row with only zero/untimed markers is
+            // commonly the translation. Keep independently timed voices.
+            val voiced = wordTiming && words.any { mark ->
+                val a = mark.groupValues[1].toLong()
+                val b = mark.groupValues[2].toLong()
+                ((a - b) / (2L * durationFactor)).absoluteValue > 0
+            }
+            if (!primaryStamps.add(start) && !voiced) {
                 translations.putIfAbsent(start, lrc)
                 continue
             }
-            if (words.isEmpty()) wordTiming = false
-            if (!wordTiming) continue
+            originals += lrc
+            if (!wordTiming || words.isEmpty() || prefix.isNotBlank()) continue
             var end = start
             val syllables = words.joinToString("") { word ->
                 val a = word.groupValues[1].toLong()
@@ -268,8 +277,8 @@ internal object Bodian {
             }
             timed.add("[$start,${end - start}]$syllables")
         }
-        return TrackLyrics(originals.values.joinToString("\n"), translations.values.joinToString("\n"),
-            if (wordTiming) timed.joinToString("\n") else "", "")
+        return TrackLyrics(originals.joinToString("\n"), translations.values.joinToString("\n"),
+            timed.joinToString("\n"), "")
     }
 
     private fun pages(
@@ -298,7 +307,7 @@ internal object Bodian {
         return Track("bodian:$id", title, artistNames, item.optString("album"),
             image(item.text("albumPic")), item.optLong("duration").coerceAtLeast(0L) * 1000,
             providerToken = (item.text("freeSign") ?: item.text("fsig"))?.take(4096),
-            albumId = item.text("albumId")?.toLongOrNull(), artists = artists)
+            albumId = item.text("albumId")?.toLongOrNull(), artists = artists, isrc = item.text("isrc"))
     }
 
     private fun entry(item: JSONObject, kind: CatalogKind, source: Int? = null): CatalogEntry? {

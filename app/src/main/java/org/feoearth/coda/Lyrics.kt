@@ -2,10 +2,16 @@
 // Line-timing and credit rules adapted from Coda's TimedLyricParser.swift and LyricsParser.swift.
 package org.feoearth.coda
 
-import java.text.Normalizer
-import kotlin.math.abs
 
-data class LyricSyllable(val time: Long, val duration: Long, val text: String)
+enum class LyricTimingOrigin { Original, Inferred, AlignedSource, Interlude, Unresolved }
+
+data class LyricSyllable(
+    val time: Long, val duration: Long, val text: String, val timing: LyricTimingOrigin = LyricTimingOrigin.Original,
+    val authoredOnset: Boolean = timing == LyricTimingOrigin.Original,
+) {
+    internal val wordTimed get() = timing != LyricTimingOrigin.Unresolved
+    internal val spokenUnits get() = text.count(Char::isLetterOrDigit)
+}
 
 data class LyricLine(
     val time: Long,
@@ -15,6 +21,27 @@ data class LyricLine(
     val syllables: List<LyricSyllable> = emptyList(),
     val duration: Long? = null,
 )
+
+internal val LyricLine.hasPlayableWordTiming: Boolean
+    get() = syllables.isNotEmpty() && !(syllables.any { it.spokenUnits > 0 && !it.wordTimed })
+
+internal data class LyricDocument(
+    val lines: List<LyricLine> = emptyList(),
+    val plain: String? = null,
+    val instrumental: Boolean = false,
+) {
+    val hasContent get() = lines.isNotEmpty() || plain != null || instrumental
+    val hasInferredTiming get() = lines.any { line -> line.hasPlayableWordTiming &&
+        line.syllables.any { it.timing == LyricTimingOrigin.Inferred } }
+    val type: String get() = when {
+        instrumental -> "纯音乐"
+        lines.isEmpty() -> "文本歌词"
+        lines.filterNot(LyricLine::isInterlude).all { it.hasPlayableWordTiming } &&
+            lines.any { !it.isInterlude } -> "逐字歌词"
+        lines.any { !it.isInterlude && it.hasPlayableWordTiming } -> "混合逐字歌词"
+        else -> "逐行歌词"
+    }
+}
 
 internal object Lyrics {
     private val timestamp = Regex("""\[(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?\]""")
@@ -33,83 +60,76 @@ internal object Lyrics {
         "engineer", "publish", "label", "guitar", "bass", "drum", "keyboard", "piano", "string", "vocal", "artist",
     )
 
-    private val yrcLine = Regex("""^\[(\d+),(\d+)](.*)$""")
-    private val yrcSyllable = Regex("""\((\d+),(\d+),\d+\)""")
+    private val yrcLine = Regex("""^\[([+-]?\d+),([+-]?\d+)](.*)$""")
+    private val yrcSyllable = Regex("""\(([+-]?\d*),([+-]?\d*)(?:,[+-]?\d*)?\)""")
+    private val krcSyllable = Regex("""<([+-]?\d*),([+-]?\d*),[+-]?\d*>""")
+    private val enhancedTimestamp = Regex("""<(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?>""")
+    private val metadataTag = Regex("""^\[[a-zA-Z]+:[^]]*]$""")
+    private val instrumentalMarker = Regex("""纯音乐[，, ]*(?:请欣赏)?[。!！.]?|没有填词的纯音乐[，, ]*(?:请欣赏)?[。!！.]?""")
 
-    fun parse(original: String, translation: String = "", timed: String = "", romanization: String = ""): List<LyricLine> {
-        val basic = parseLines(original).filterNot { isCredit(it.text) }
-        val precise = timed.lineSequence().mapNotNull(::parseYrcLine).filterNot { isCredit(it.text) }
-            .sortedBy(LyricLine::time).toList()
-        val primary = precise.ifEmpty { basic }
-        val translations = alignAnnotations(primary, basic, parseLines(translation))
-        val readings = alignAnnotations(primary, basic, parseLines(romanization))
-        return primary.mapIndexed { index, line ->
-            line.copy(translation = translations[index], romanization = readings[index])
-        }
-    }
+    fun parse(original: String, translation: String = "", timed: String = "", romanization: String = ""): List<LyricLine> =
+        document(TrackLyrics(original, translation, timed, romanization)).lines
 
-    private fun alignAnnotations(primary: List<LyricLine>, original: List<LyricLine>, secondary: List<LyricLine>): Map<Int, String> {
-        if (primary.isEmpty() || secondary.isEmpty()) return emptyMap()
-        fun direct(lines: List<LyricLine>): Map<Int, String> {
-            val aligned = mutableMapOf<Int, String>()
-            var index = 0
-            for (line in secondary) {
-                while (index < lines.lastIndex && abs(lines[index + 1].time - line.time) < abs(lines[index].time - line.time)) index++
-                if (abs(lines[index].time - line.time) <= 750 && line.text != lines[index].text && line.text != "//") {
-                    aligned.putIfAbsent(index, line.text)
-                }
+    fun document(payload: TrackLyrics, duration: Long = 0, allowPlain: Boolean = false): LyricDocument {
+        if (payload.instrumental) return LyricDocument(instrumental = true)
+        val basic = parseLrcRows(payload.original).filterNot { isCredit(it.text) }
+        var detailed = LyricTimelinePreparation.prepare(parseTimedRows(payload.timed).filterNot { isCredit(it.text) }, duration)
+        for (fallback in payload.additionalTiming) {
+            val valid = LyricTimelinePreparation.prepare(parseTimedRows(fallback, legacyTiming = true).filterNot { isCredit(it.text) }, duration)
+            // Prefer authored YRC words and retain independently valid KLYRIC rows.
+            detailed = LyricAlignment.mergeProviderRows(valid, detailed).map { row ->
+                if (row.hasPlayableWordTiming) row else valid.firstOrNull {
+                    it.text == row.text && kotlin.math.abs(it.time - row.time) <= 350 && it.hasPlayableWordTiming
+                } ?: row
             }
-            return aligned
         }
-        val fallback = direct(primary)
-        if (original.isEmpty() || original === primary) return fallback
-        val canonical = mutableMapOf<Int, String>()
-        val normalized = primary.map { normalizeForAlignment(it.text) }
-        var nextIndex = 0
-        for ((index, text) in direct(original)) {
-            val base = original[index]
-            val name = normalizeForAlignment(base.text)
-            val candidates = nextIndex until primary.size
-            val match = candidates.filter { name.isNotEmpty() && normalized[it] == name && abs(primary[it].time - base.time) <= 5000 }
-                .minByOrNull { abs(primary[it].time - base.time) }
-                ?: candidates.filter { primary[it].syllables.isNotEmpty() && abs(primary[it].time - base.time) <= 750 }
-                    .minByOrNull { abs(primary[it].time - base.time) }
-                ?: continue
-            canonical[match] = text
-            nextIndex = match + 1
+        val primary = LyricTimelinePreparation.prepare(LyricAlignment.mergeProviderRows(basic, detailed), duration)
+        if (primary.size == 1 && instrumentalMarker.matches(primary.single().text.trim())) return LyricDocument(instrumental = true)
+        val translations = LyricAlignment.annotations(primary, basic, parseLrcRows(payload.translation), 750) +
+            LyricAlignment.annotations(primary, emptyList(), parseTimedRows(payload.timedTranslation), 180)
+        val readings = LyricAlignment.annotations(primary, basic, parseLrcRows(payload.romanization), 750) +
+            LyricAlignment.annotations(primary, emptyList(), parseTimedRows(payload.timedRomanization), 180)
+        val japanese = LyricRomanization.isJapanese(primary.map(LyricLine::text))
+        val lines = primary.mapIndexed { index, line ->
+            line.copy(translation = translations[index],
+                romanization = readings[index] ?: if (japanese) LyricRomanization.kana(line.text) else null)
         }
-        return fallback.filter { (index, text) ->
-            (index - 1..index + 1).none { canonical[it]?.let(::normalizeForAlignment) == normalizeForAlignment(text) }
-        } + canonical
+        val plain = if (lines.isEmpty() && allowPlain) {
+            payload.original.lineSequence().map { it.trim().trimStart('\uFEFF') }
+                .filterNot { metadataTag.matches(it) || isCredit(it) }.take(4_000).joinToString("\n")
+                .trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("<") }
+        } else null
+        return LyricDocument(lines, plain)
     }
 
-    private fun normalizeForAlignment(text: String): String =
-        Normalizer.normalize(text.lowercase(), Normalizer.Form.NFKD).filter(Char::isLetterOrDigit)
+    internal fun parseTimedRows(source: String, legacyTiming: Boolean = false): List<LyricLine> = source.lineSequence().mapNotNull { raw ->
+        val row = yrcLine.matchEntire(raw.trimStart('\uFEFF').trim()) ?: return@mapNotNull null
+        val start = row.groupValues[1].toLongOrNull() ?: return@mapNotNull null
+        val duration = row.groupValues[2].toLongOrNull() ?: return@mapNotNull null
+        val content = row.groupValues[3]
+        val relativeMarkers = krcSyllable.findAll(content).take(1_024).toList()
+        val marks = relativeMarkers.ifEmpty { yrcSyllable.findAll(content).take(1_024).toList() }
+        val starts = marks.mapNotNull { it.groupValues[1].toLongOrNull() }
+        val legacyRelative = legacyTiming && start > 500 && starts.isNotEmpty() && starts.min() in 0..300 &&
+            duration in 1..120_000 && starts.all { it in 0..duration }
+        val relative = relativeMarkers.isNotEmpty() || legacyRelative
+        val prefix = marks.firstOrNull()?.range?.first?.let { content.substring(0, it) }.orEmpty()
+        val words = marks.mapIndexed { index, marker ->
+            val time = marker.groupValues[1].toLongOrNull()?.takeIf { it in 0..86_400_000 }
+            val length = marker.groupValues[2].toLongOrNull() ?: -1
+            val next = marks.getOrNull(index + 1)?.range?.first ?: content.length
+            LyricSyllable(if (time == null) -1 else if (relative) start + time else time, length,
+                content.substring(marker.range.last + 1, next))
+        }.filter { it.text.isNotEmpty() }
+        val text = if (marks.isEmpty()) content.trim() else (prefix + words.joinToString("") { it.text }).trim()
+        val parts = if (prefix.isBlank()) words else listOf(LyricSyllable(start, 0, prefix, LyricTimingOrigin.Unresolved)) + words
+        if (text.isEmpty()) null else LyricLine(start, text, syllables = parts, duration = duration)
+    }.take(4_000).sortedBy(LyricLine::time).toList()
 
-    private fun parseYrcLine(raw: String): LyricLine? {
-        val match = yrcLine.matchEntire(raw.trim()) ?: return null
-        val start = match.groupValues[1].toLongOrNull() ?: return null
-        val lineDuration = match.groupValues[2].toLongOrNull() ?: return null
-        val content = match.groupValues[3]
-        val markers = yrcSyllable.findAll(content).toList()
-        if (markers.isEmpty()) return content.trim().takeIf { it.isNotEmpty() }?.let {
-            LyricLine(start, it, duration = lineDuration)
-        }
-        val syllables = markers.mapIndexedNotNull { index, marker ->
-            val time = marker.groupValues[1].toLongOrNull() ?: return@mapIndexedNotNull null
-            val duration = marker.groupValues[2].toLongOrNull() ?: return@mapIndexedNotNull null
-            val end = markers.getOrNull(index + 1)?.range?.first ?: content.length
-            val text = content.substring(marker.range.last + 1, end)
-            text.takeIf { it.isNotEmpty() }?.let { LyricSyllable(time, duration, it) }
-        }
-        if (syllables.isEmpty()) return null
-        return LyricLine(start, syllables.joinToString("") { it.text }, syllables = syllables, duration = lineDuration)
-    }
-
-    private fun parseLines(source: String): List<LyricLine> {
+    internal fun parseLrcRows(source: String): List<LyricLine> {
         val correction = offset.find(source)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         return source.lineSequence().flatMap { raw ->
-            val line = raw.trimStart()
+            val line = raw.trimStart('\uFEFF').trimStart()
             val times = mutableListOf<MatchResult>()
             var next = 0
             while (true) {
@@ -117,13 +137,26 @@ internal object Lyrics {
                 times.add(match)
                 next = match.range.last + 1
             }
-            val text = line.substring(next).trim()
-            if (text.isEmpty()) emptySequence() else times.asSequence().map { time ->
-                val (_, minutes, seconds, fraction) = time.groupValues
-                val millis = minutes.toLong() * 60_000 + seconds.toLong() * 1_000 + fraction.padEnd(3, '0').toLong()
-                LyricLine((millis + correction).coerceAtLeast(0), text)
+            val content = line.substring(next).trim()
+            val text = enhancedTimestamp.replace(content, "").trim()
+            if (text.isEmpty()) emptySequence() else times.asSequence().mapIndexed { index, time ->
+                val start = (milliseconds(time) + correction).coerceAtLeast(0)
+                val marks = if (index == 0) enhancedTimestamp.findAll(content).take(1_024).toList() else emptyList()
+                val words = if (marks.firstOrNull()?.range?.first != 0) emptyList() else marks.mapIndexedNotNull { i, marker ->
+                    val wordStart = (milliseconds(marker) + correction).coerceAtLeast(0)
+                    val following = marks.getOrNull(i + 1)
+                    val part = content.substring(marker.range.last + 1, following?.range?.first ?: content.length)
+                    if (part.isEmpty()) null else LyricSyllable(wordStart,
+                        following?.let { milliseconds(it) - milliseconds(marker) } ?: 0, part)
+                }
+                LyricLine(start, text, syllables = words)
             }
-        }.sortedBy(LyricLine::time).toList()
+        }.take(4_000).sortedBy(LyricLine::time).toList()
+    }
+
+    private fun milliseconds(stamp: MatchResult): Long {
+        val (_, minutes, seconds, fraction) = stamp.groupValues
+        return minutes.toLong() * 60_000 + seconds.toLong() * 1_000 + fraction.padEnd(3, '0').toLong()
     }
 
     private fun isCredit(text: String): Boolean {

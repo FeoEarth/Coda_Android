@@ -383,8 +383,8 @@ internal object QQMusic {
                 song.optLong("interval") * 1000L, mediaMid = mediaMid,
                 providerSongID = song.string("songid", "id"), albumMid = albumMid,
                 artists = singers.objects().mapNotNull { row ->
-                    row.string("name")?.let { TrackArtist(it, row.optLong("id"), row.string("mid", "singer_mid")) }
-                })
+                    row.string("name")?.let { TrackArtist(it, row.optLong("id"), row.string("mid", "singer_mid"), row.lyricAliases()) }
+                }, aliases = song.lyricAliases(), isrc = song.string("isrc", "ISRC"))
         }.distinctBy(Track::id)
 
     fun stream(mid: String, mediaMid: String?): URI = stream(mid, mediaMid, AudioQuality.Standard)
@@ -511,11 +511,12 @@ internal object QQMusic {
         if (resolved != null && resolved > 0) {
             val wordPayload = runCatching { playLyricInfo(mid, resolved, wordTiming = true) }.getOrNull()
             val wordLyrics = wordPayload?.let { runCatching { QQMusicQrc.parse(it, encoded = true) }.getOrNull() }
-            if (wordLyrics != null && wordLyrics.timed.isEmpty()) return wordLyrics
+            if (wordLyrics?.instrumental == true) return wordLyrics
             val lineLyrics = runCatching { QQMusicQrc.parse(playLyricInfo(mid, resolved, wordTiming = false), encoded = true) }.getOrNull()
             if (wordLyrics != null) return wordLyrics.copy(
                 original = lineLyrics?.original?.takeIf(String::isNotBlank) ?: wordLyrics.original,
                 translation = wordLyrics.translation.ifBlank { lineLyrics?.translation.orEmpty() },
+                romanization = wordLyrics.romanization.ifBlank { lineLyrics?.romanization.orEmpty() },
             )
             if (lineLyrics != null) return lineLyrics
         }
@@ -527,7 +528,7 @@ internal object QQMusic {
     private fun playLyricInfo(mid: String, id: Long, wordTiming: Boolean): JSONObject {
         val comm = JSONObject().put("ct", 11).put("cv", "1003006").put("uin", 0).put("tmeAppID", "qqmusiclight")
         val params = JSONObject().put("songID", id).put("songMID", mid).put("crypt", 1).put("ct", 19).put("cv", 2111)
-            .put("trans", 1).put("roma", 0).put("qrc", if (wordTiming) 1 else 0)
+            .put("trans", 1).put("roma", 1).put("qrc", if (wordTiming) 1 else 0)
             .put("qrc_t", 0).put("lrc_t", 0).put("trans_t", 0).put("type", 0)
         val request = JSONObject().put("comm", comm).put("req_0", JSONObject()
             .put("module", "music.musichallSong.PlayLyricInfo").put("method", "GetPlayLyricInfo").put("param", params))

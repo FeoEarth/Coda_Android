@@ -620,27 +620,51 @@ internal object Kugou {
         val query = mapOf("ver" to "1", "man" to "no", "client" to "android", "appid" to "1005",
             "clientver" to "20489", "hash" to hash.uppercase(Locale.ROOT), "album_audio_id" to albumAudio.orEmpty().ifBlank { "0" },
             "keyword" to keyword, "duration" to duration.toString(), "lrctxt" to "1")
-        for (endpoint in listOf("/v1/search", "/search")) {
-            val response = runCatching { get("https://lyrics.kugou.com$endpoint", query) }.getOrNull() ?: continue
-            val candidates = response.rows("candidates").ifEmpty { response.optJSONObject("data")?.rows("candidates").orEmpty() }
-            for (row in candidates.take(5)) {
-                val id = row.first("id") ?: continue
-                val key = row.first("accesskey") ?: continue
-                if (row.first("language") == "纯音乐") return TrackLyrics("[00:00]纯音乐，请欣赏", "", "", "")
-                val params = mapOf("ver" to "1", "client" to "android", "id" to id, "accesskey" to key, "charset" to "utf8")
-                val timed = runCatching {
-                    get("https://lyrics.kugou.com/download", params + ("fmt" to "krc"))
-                        .first("content")?.let(KugouLyrics::decode)
-                }.getOrNull()?.takeIf { it.timed.isNotBlank() }
-                if (timed != null) return timed
-                val content = runCatching {
-                    get("https://lyrics.kugou.com/download", params + ("fmt" to "lrc"))
-                        .first("content")?.let { String(Base64.getMimeDecoder().decode(it), Charsets.UTF_8) }
-                }.getOrNull()?.takeIf(String::isNotBlank) ?: continue
-                return TrackLyrics(content, "", "", "")
+        var error: IOException? = null
+        var responded = false
+        var fallback: TrackLyrics? = null
+        fun request(path: String, parameters: Map<String, String>): JSONObject? {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            return try {
+                get("https://lyrics.kugou.com$path", parameters)
+            } catch (failure: IOException) {
+                error = failure
+                null
             }
         }
-        return TrackLyrics("", "", "", "")
+        val tried = mutableSetOf<String>()
+        for (endpoint in listOf("/v1/search", "/search")) {
+            val response = request(endpoint, query) ?: continue
+            val candidates = response.rows("candidates").ifEmpty { response.optJSONObject("data")?.rows("candidates").orEmpty() }
+            if (candidates.isEmpty()) responded = true
+            for (row in candidates.take(4)) {
+                val id = row.first("id") ?: continue
+                val key = row.first("accesskey") ?: continue
+                if (!tried.add(id)) continue
+                if (row.first("language") == "纯音乐") {
+                    if (fallback == null) fallback = TrackLyrics("", "", "", "", instrumental = true)
+                    continue
+                }
+                val params = mapOf("ver" to "1", "client" to "android", "id" to id, "accesskey" to key, "charset" to "utf8")
+                val krc = request("/download", params + ("fmt" to "krc"))
+                if (krc != null) responded = true
+                val timed = krc?.first("content")?.let { encoded ->
+                    try { KugouLyrics.decode(encoded) } catch (_: IOException) { null } catch (_: IllegalArgumentException) { null }
+                }
+                if (timed != null && timed.timed.isNotBlank()) return timed
+                if (timed != null && timed.original.isNotBlank()) fallback = timed
+                if (fallback != null && !fallback.instrumental) continue
+                val lrc = request("/download", params + ("fmt" to "lrc"))
+                if (lrc != null) responded = true
+                val content = lrc?.first("content")?.let { runCatching {
+                    Base64.getMimeDecoder().decode(it).toString(Charsets.UTF_8)
+                }.getOrNull() }
+                if (!content.isNullOrBlank()) fallback = TrackLyrics(content, "", "", "")
+            }
+            if (fallback != null) break
+        }
+        if (!responded && fallback == null) error?.let { throw it }
+        return fallback ?: TrackLyrics("", "", "", "")
     }
 
     private fun playable(response: JSONObject?): URI? {
@@ -702,7 +726,7 @@ internal object Kugou {
                 ?: item.first("audio_id", "mixsongid"),
             providerToken = item.first("album_id", "albumid", "AlbumID") ?: base?.first("album_id"),
             providerSongID = item.first("mixsongid", "MixSongID", "mix_song_id"), qualityHashes = qualityHashes,
-            artists = artistLinks)
+            artists = artistLinks, isrc = item.first("isrc", "ISRC") ?: audio?.first("isrc", "ISRC"))
     }
 
     private fun request(

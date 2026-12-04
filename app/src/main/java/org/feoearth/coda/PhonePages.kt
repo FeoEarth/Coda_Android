@@ -560,7 +560,7 @@ private fun LazyListScope.homeCoverShelf(
                         for (index in (column * 2) until minOf(column * 2 + 2, entries.size)) {
                             val entry = entries[index]
                             CatalogCoverCard(entry, Modifier.fillMaxWidth(), open, subtitle = entry.subtitle,
-                                reserveTitleSpace = true)
+                                reserveTitleSpace = true, reserveSubtitleSpace = true)
                         }
                     }
                 }
@@ -737,7 +737,7 @@ private fun ProviderPicker(provider: MusicProvider, select: (MusicProvider) -> U
 @Composable
 internal fun SearchField(
     value: String, change: (String) -> Unit, hint: String, submit: () -> Unit,
-    modifier: Modifier = Modifier, height: Dp = 44.dp, capsule: Boolean = false,
+    modifier: Modifier = Modifier, height: Dp = 44.dp, capsule: Boolean = false, glass: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = if (capsule) CircleShape else RoundedCornerShape(12.dp)
@@ -745,22 +745,27 @@ internal fun SearchField(
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
         cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { submit() }), decorationBox = { field ->
-            Row(Modifier.fillMaxWidth().clip(shape)
-                .background(if (capsule) colors.surface.copy(alpha = .36f) else colors.onSurface.copy(alpha = .06f))
-                .heightIn(min = height).padding(start = 16.dp, end = if (value.isEmpty()) 16.dp else 4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Search, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                Box(Modifier.weight(1f).padding(start = 8.dp)) {
-                    if (value.isEmpty()) Text(hint, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = colors.onSurfaceVariant.copy(alpha = .68f))
-                    field()
-                }
-                if (value.isNotEmpty()) IconButton(onClick = { change("") }, modifier = Modifier.size(40.dp)) {
-                    Box(Modifier.size(17.dp).clip(CircleShape).background(colors.onSurfaceVariant.copy(alpha = .72f)),
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Close, "清空搜索", Modifier.size(12.dp), tint = colors.surface)
+            val line: @Composable () -> Unit = {
+                val background = if (glass) Modifier else Modifier.background(
+                    if (capsule) colors.surface.copy(alpha = .36f) else colors.onSurface.copy(alpha = .06f))
+                Row(Modifier.fillMaxWidth().clip(shape).then(background)
+                    .heightIn(min = height).padding(start = 16.dp, end = if (value.isEmpty()) 16.dp else 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Search, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                    Box(Modifier.weight(1f).padding(start = 8.dp)) {
+                        if (value.isEmpty()) Text(hint, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = colors.onSurfaceVariant.copy(alpha = .68f))
+                        field()
+                    }
+                    if (value.isNotEmpty()) IconButton(onClick = { change("") }, modifier = Modifier.size(40.dp)) {
+                        Box(Modifier.size(17.dp).clip(CircleShape).background(colors.onSurfaceVariant.copy(alpha = .72f)),
+                            contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Close, "清空搜索", Modifier.size(12.dp), tint = colors.surface)
+                        }
                     }
                 }
             }
+            if (glass) CompatibleGlassSurface(shape = shape, role = GlassRole.Search, interactive = true) { line() }
+            else line()
         })
 }

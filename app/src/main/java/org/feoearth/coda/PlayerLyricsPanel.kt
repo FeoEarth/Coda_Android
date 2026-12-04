@@ -8,6 +8,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -81,17 +84,26 @@ internal val LocalLyricsPresentation = compositionLocalOf { LyricsPresentation(f
 
 @Composable
 internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, controls: LyricControlsInsets) {
-    val lines = model.lyricsFor(track)
+    val loading = model.lyricsStore.forTrack(track)
+    val document = loading.document
+    val lines = document?.lines.orEmpty()
     if (lines.isEmpty()) {
-        Box(Modifier.fillMaxSize().padding(bottom = controls.visible)) {
+        val plain = document?.plain
+        if (plain != null) {
+            SelectionContainer(Modifier.fillMaxSize().padding(bottom = controls.visible).verticalScroll(rememberScrollState())) {
+                Text(plain, Modifier.fillMaxWidth().padding(vertical = 24.dp), style = MaterialTheme.typography.headlineSmall)
+            }
+        } else Box(Modifier.fillMaxSize().padding(bottom = controls.visible)) {
             CenterMessage {
                 when {
-                    model.loadingLyrics -> CircularProgressIndicator(Modifier.size(28.dp))
-                    model.lyricsError != null -> {
-                        Text(model.lyricsError.orEmpty())
-                        TextButton(onClick = { model.loadLyrics(track, retry = true) }) { Text("重试") }
+                    document?.instrumental == true -> Text("纯音乐，请欣赏")
+                    track == null -> Text("未在播放", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    loading.status == LyricStatus.Idle || loading.status == LyricStatus.Loading ->
+                        CircularProgressIndicator(Modifier.size(28.dp))
+                    else -> {
+                        Text(loading.message ?: "暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(onClick = { model.lyricsStore.refresh(track) }) { Text("重试") }
                     }
-                    else -> Text("暂无同步歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -124,10 +136,19 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
         }
     }
 
-    var browsing by remember(frame) { mutableStateOf(false) }
-    var lastUserScroll by remember(frame) { mutableLongStateOf(0L) }
+    var browsing by remember(track?.id, state) { mutableStateOf(false) }
+    var lastUserScroll by remember(track?.id, state) { mutableLongStateOf(0L) }
     var feedback by remember(frame) { mutableStateOf<LyricSeekFeedback?>(null) }
-    val motion = remember(frame, state) { LyricScrollMotion() }
+    val motion = remember(track?.id, state) { LyricScrollMotion() }
+    val rowKeys = remember(lines) {
+        val occurrences = mutableMapOf<String, Int>()
+        lines.map { line ->
+            val key = LyricTextIdentity.key(line.text).ifEmpty { line.text }
+            val count = occurrences.getOrDefault(key, 0)
+            occurrences[key] = count + 1
+            "$key/$count"
+        }
+    }
     val hideThreshold = with(density) { 200.dp.toPx() }
     val scrollInput = remember(frame, motion, hideThreshold) {
         object : NestedScrollConnection {
@@ -183,14 +204,13 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
     }
 
     Column(Modifier.fillMaxSize()) {
-        model.lyricsError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val viewport = constraints.maxHeight
             val width = constraints.maxWidth
             val focus = lyricViewportPadding(maxHeight, controls).calculateTopPadding()
             val showTranslation = model.showTranslation
             val showRomanization = model.showRomanization
-            var positioned by remember(frame, state, viewport, width, focus, visible) { mutableStateOf(false) }
+            var positioned by remember(track?.id, state, viewport, width, focus, visible) { mutableStateOf(false) }
             LaunchedEffect(frame, motion, visible, viewport, width, focus, showTranslation, showRomanization, reduced) {
                 if (!visible) {
                     feedback = null
@@ -260,7 +280,7 @@ internal fun LyricsPanel(model: CodaModel, track: Track?, state: LazyListState, 
                 contentPadding = PaddingValues(top = focus, bottom = maxHeight - focus),
                 verticalArrangement = Arrangement.spacedBy((25f * fontSize / 36f).dp),
             ) {
-                itemsIndexed(lines, key = { index, line -> "$index/" + line.time }) { index, line ->
+                itemsIndexed(lines, key = { index, _ -> rowKeys[index] }) { index, line ->
                     PlayerLyricRow(
                         line = line,
                         timings = timing[index].value.glyphs,

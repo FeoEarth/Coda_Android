@@ -5,7 +5,6 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -88,35 +87,37 @@ internal fun CollectionScreen(
     val inset = catalogInset(wide)
     MaterialTheme(colorScheme = if (appearance.dark) CodaNight else CodaDay) {
         val colors = MaterialTheme.colorScheme
-        Surface(modifier, color = colors.background, contentColor = colors.onBackground) {
-            Box {
-                if (!wide) DetailBackdrop(appearance)
-                Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
-                    if (showBack) CatalogBackBar(if (wide) "" else origin, back = back)
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val width = maxWidth
-                        LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
-                            item(key = "collection header") {
-                                if (!artist) SearchField(filter, { filter = it },
-                                    if (entry.kind == CatalogKind.Albums) "在专辑中搜索" else "在歌单中搜索",
-                                    { focus.clearFocus() }, Modifier.padding(horizontal = inset).padding(top = 8.dp),
-                                    capsule = true)
-                                CollectionHero(entry, content, artwork, width, wide) {
-                                    CollectionActions(model, entry, content.tracks, subscriptionKind, editable, onAccount, onDeleted)
+        GlassScene(inline = true, enabled = current && !wide && LocalGlassVisible.current) {
+            Surface(modifier, color = colors.background, contentColor = colors.onBackground) {
+                Box {
+                    if (!wide) DetailBackdrop(appearance, Modifier.fillMaxSize().glassSource(inline = true))
+                    Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
+                        if (showBack) CatalogBackBar(if (wide) "" else origin, back = back)
+                        BoxWithConstraints(Modifier.fillMaxSize()) {
+                            val width = maxWidth
+                            LazyColumn(contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
+                                item(key = "collection header") {
+                                    if (!artist) SearchField(filter, { filter = it },
+                                        if (entry.kind == CatalogKind.Albums) "在专辑中搜索" else "在歌单中搜索",
+                                        { focus.clearFocus() }, Modifier.padding(horizontal = inset).padding(top = 8.dp),
+                                        capsule = true, glass = true)
+                                    CollectionHero(entry, content, artwork, width, wide) {
+                                        CollectionActions(model, entry, content.tracks, subscriptionKind, editable, onAccount, onDeleted)
+                                    }
                                 }
-                            }
-                            if (content.loading || content.error != null || tracks.isEmpty()) item(key = "track status") {
-                                FeedStatus(content.loading, content.error != null,
-                                    if (filter.isBlank()) "暂无歌曲" else "没有找到相关曲目") {
-                                    model.loadCollection(entry, refresh = true)
+                                if (content.loading || content.error != null || tracks.isEmpty()) item(key = "track status") {
+                                    FeedStatus(content.loading, content.error != null,
+                                        if (filter.isBlank()) "暂无歌曲" else "没有找到相关曲目") {
+                                        model.loadCollection(entry, refresh = true)
+                                    }
                                 }
-                            }
-                            if (artist) artistSections(model, entry, content.tracks, wide, openRelated, openSection)
-                            else catalogTrackList(tracks, model, width, wide,
-                                remove = if (editable) ({ model.changeCloudPlaylist(entry, it, add = false) }) else null,
-                                ranks = content.details.ranks, source = entry.id.takeIf { entry.kind == CatalogKind.Playlists } ?: 0)
-                            if (artist && entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ)) item(key = "similar artists") {
-                                SimilarArtistShelf(entry, wide, openRelated)
+                                if (artist) artistSections(model, entry, content.tracks, wide, openRelated, openSection)
+                                else catalogTrackList(tracks, model, width, wide,
+                                    remove = if (editable) ({ model.changeCloudPlaylist(entry, it, add = false) }) else null,
+                                    ranks = content.details.ranks, source = entry.id.takeIf { entry.kind == CatalogKind.Playlists } ?: 0)
+                                if (artist && entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ)) item(key = "similar artists") {
+                                    SimilarArtistShelf(entry, wide, openRelated)
+                                }
                             }
                         }
                     }
@@ -355,15 +356,10 @@ internal fun DetailIconButton(
     icon: ImageVector, label: String, enabled: Boolean = true, action: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val light = colors.background.luminance() >= .5f
-    Box(Modifier.size(56.dp).clip(CircleShape)
-        .background(Brush.linearGradient(
-            listOf(Color.White.copy(alpha = if (light) .38f else .12f),
-                colors.onBackground.copy(alpha = if (light) .07f else .04f)),
-        ))
-        .border(Dp.Hairline, Color.White.copy(alpha = if (light) .23f else .11f), CircleShape)
-        .clickable(enabled = enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
-        Icon(icon, label, Modifier.size(24.dp), tint = colors.onBackground.copy(alpha = if (enabled) 1f else .42f))
+    CompatibleGlassSurface(Modifier.size(56.dp).clip(CircleShape)
+        .clickable(enabled = enabled, role = Role.Button, onClick = action), interactive = enabled) {
+        Icon(icon, label, Modifier.align(Alignment.Center).size(24.dp),
+            tint = colors.onBackground.copy(alpha = if (enabled) 1f else .42f))
     }
 }
 
@@ -482,8 +478,8 @@ private fun rememberDetailAppearance(url: String?, systemDark: Boolean): DetailA
 }
 
 @Composable
-private fun DetailBackdrop(appearance: DetailAppearance) {
-    Crossfade(appearance, Modifier.fillMaxSize(), animationSpec = tween(400), label = "Detail artwork") { palette ->
+private fun DetailBackdrop(appearance: DetailAppearance, modifier: Modifier) {
+    Crossfade(appearance, modifier, animationSpec = tween(400), label = "Detail artwork") { palette ->
         Box(Modifier.fillMaxSize().background(palette.background)) {
             palette.artwork?.let {
                 Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop,

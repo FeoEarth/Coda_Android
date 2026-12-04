@@ -81,7 +81,7 @@ internal fun TabletNavigation(
         DeleteCloudPlaylistDialog(model, entry, onDeleted) { deleting = null }
     }
 
-    FloatingChromeSurface(modifier = modifier, shape = RoundedCornerShape(26.dp)) {
+    FloatingGlassSurface(modifier, shape = ContinuousGlassShape(26.dp), role = GlassRole.Sidebar) {
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(start = 28.dp, end = SidebarRowInset, top = 8.dp).heightIn(min = 56.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {

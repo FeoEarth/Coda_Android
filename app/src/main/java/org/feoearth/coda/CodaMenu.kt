@@ -1,7 +1,6 @@
 package org.feoearth.coda
 
 import android.graphics.Rect
-import android.os.Build
 import android.view.View
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.MutableTransitionState
@@ -10,7 +9,6 @@ import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
@@ -29,15 +27,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -60,37 +55,30 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.core.graphics.Insets
-import dev.chrisbanes.haze.ExperimentalHazeApi
-import dev.chrisbanes.haze.HazeInputScale
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
 
-private class MenuBackdrop(val haze: HazeState) {
+private class MenuVisibility {
     var openMenus by mutableIntStateOf(0)
 }
 
-private val LocalMenuBackdrop = staticCompositionLocalOf<MenuBackdrop?> { null }
+private val LocalMenuVisibility = staticCompositionLocalOf<MenuVisibility?> { null }
 private val LocalMenuEnabled = compositionLocalOf { true }
 private val MenuShadow = 8.dp
 
 @Composable
-internal fun CodaMenuHost(modifier: Modifier, content: @Composable BoxWithConstraintsScope.() -> Unit) {
-    val haze = rememberHazeState(blurEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-    val backdrop = remember(haze) { MenuBackdrop(haze) }
-    val source = if (haze.blurEnabled && backdrop.openMenus > 0) Modifier.hazeSource(haze) else Modifier
-    CompositionLocalProvider(LocalMenuBackdrop provides backdrop) {
-        BoxWithConstraints(modifier.then(source), content = content)
+internal fun CodaMenuHost(
+    modifier: Modifier, captureContents: Boolean = true, content: @Composable BoxWithConstraintsScope.() -> Unit,
+) {
+    val menus = remember { MenuVisibility() }
+    CompositionLocalProvider(LocalMenuVisibility provides menus) {
+        GlassScene {
+            BoxWithConstraints(modifier.glassSource(captureContents && menus.openMenus > 0), content = content)
+        }
     }
 }
 
 @Composable
-internal fun codaMenuIsOpen(): Boolean = (LocalMenuBackdrop.current?.openMenus ?: 0) > 0
+internal fun codaMenuIsOpen(): Boolean = (LocalMenuVisibility.current?.openMenus ?: 0) > 0
 
-@OptIn(ExperimentalHazeApi::class)
 @Composable
 internal fun CodaMenu(
     expanded: Boolean,
@@ -111,7 +99,7 @@ internal fun CodaMenu(
     visibility.targetState = expanded
     if (!visibility.currentState && !visibility.targetState && visibility.isIdle) return
 
-    val backdrop = LocalMenuBackdrop.current
+    val backdrop = LocalMenuVisibility.current
     DisposableEffect(backdrop) {
         if (backdrop != null) backdrop.openMenus += 1
         onDispose { if (backdrop != null) backdrop.openMenus -= 1 }
@@ -141,21 +129,7 @@ internal fun CodaMenu(
     Popup(positioner, onDismissRequest = { if (expanded) onDismissRequest() },
         properties = PopupProperties(focusable = true, excludeFromSystemGesture = false)) {
         val colors = MaterialTheme.colorScheme
-        val dark = colors.surface.luminance() < .5f
-        val tint = if (dark) Color(0xFF25242A) else Color(0xFFF9F8FA)
-        val fallback = tint.copy(alpha = .97f)
-        val rim = remember(dark, colors.onSurface) {
-            Brush.verticalGradient(listOf(Color.White.copy(alpha = if (dark) .34f else .88f),
-                colors.onSurface.copy(alpha = if (dark) .08f else .10f)))
-        }
-        val haze = backdrop?.haze?.takeIf { it.blurEnabled && it.areas.any { area -> area.contentLayer != null } }
-        val glass = remember(tint, dark) {
-            HazeStyle(backgroundColor = tint, tint = HazeTint(tint.copy(alpha = if (dark) .72f else .80f)),
-                blurRadius = 26.dp, noiseFactor = .016f, fallbackTint = HazeTint(fallback))
-        }
-        val material = if (haze != null) Modifier.hazeEffect(haze, glass) { inputScale = HazeInputScale.Auto }
-            else Modifier.background(fallback)
-        val shape = RoundedCornerShape(22.dp)
+        val shape = ContinuousGlassShape(22.dp)
         val interaction = if (expanded) Modifier.semantics { paneTitle = label } else Modifier.clearAndSetSemantics {}
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -166,18 +140,17 @@ internal fun CodaMenu(
         val menuWidth = limits?.let { with(density) { (it.widthLimit - shadow * 2).coerceAtLeast(0).toDp() } }
         val menuHeight = limits?.let { with(density) { (it.heightLimit - shadow * 2).coerceAtLeast(0).toDp() } }
         Box(Modifier.padding(MenuShadow)) {
-            Box(interaction.width(minOf(width, menuWidth ?: width)).heightIn(max = minOf(368.dp, menuHeight ?: 368.dp))
+            CompatibleGlassSurface(interaction.width(minOf(width, menuWidth ?: width)).heightIn(max = minOf(368.dp, menuHeight ?: 368.dp))
                 .graphicsLayer {
                     alpha = if (placement.value == null) 0f else opacity
                     scaleX = scale
                     scaleY = scale
                     transformOrigin = placement.value?.origin ?: TransformOrigin.Center
-                }.shadow(MenuShadow, shape).clip(shape).border(Dp.Hairline, rim, shape)) {
-                Spacer(Modifier.matchParentSize().then(material))
+                }, shape, GlassRole.Menu, live = true, blocksTouches = true) {
                 key(contentKey) {
                     val scroll = rememberScrollState()
                     CompositionLocalProvider(LocalMenuEnabled provides expanded) {
-                        Column(Modifier.fillMaxWidth().focusGroup().menuScrollIndicator(scroll, colors.onSurface)
+                        Column(Modifier.fillMaxWidth().clip(shape).focusGroup().menuScrollIndicator(scroll, colors.onSurface)
                             .verticalScroll(scroll).padding(6.dp), content = content)
                     }
                 }

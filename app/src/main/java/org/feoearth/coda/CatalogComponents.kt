@@ -94,17 +94,17 @@ internal fun CatalogSectionHeader(title: String, modifier: Modifier = Modifier, 
 
 @Composable
 internal fun CatalogBackBar(origin: String, title: String? = null, back: () -> Unit) {
-    Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
         if (title != null) Text(title, Modifier.align(Alignment.Center).padding(horizontal = 104.dp).semantics { heading() },
             fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Row(
-            Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = back).heightIn(min = 44.dp)
-                .widthIn(max = 132.dp).padding(start = 8.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "返回", Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
-            if (origin.isNotBlank()) Text(origin, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.primary)
+        CompatibleGlassSurface(Modifier.align(Alignment.CenterStart).padding(horizontal = 4.dp)
+            .clip(CircleShape).clickable(role = Role.Button, onClick = back), interactive = true) {
+            Row(Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp, max = 132.dp).padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "返回", Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
+                if (origin.isNotBlank()) Text(origin, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.primary)
+            }
         }
     }
 }
@@ -117,6 +117,7 @@ internal fun CatalogCoverCard(
     subtitle: String? = null,
     reserveTitleSpace: Boolean = false,
     homeStyle: Boolean = false,
+    reserveSubtitleSpace: Boolean = false,
 ) {
     val artist = entry.kind == CatalogKind.Artists
     Column(
@@ -143,12 +144,13 @@ internal fun CatalogCoverCard(
                 }
             }
         }
+        val titleLines = if (artist) 1 else 2
         Text(entry.title, Modifier.padding(top = 8.dp), fontSize = 17.sp, lineHeight = 22.sp,
             fontWeight = if (artist) FontWeight.SemiBold else FontWeight.Medium,
-            minLines = if (reserveTitleSpace && !artist) 2 else 1,
-            maxLines = if (artist) 1 else 2, overflow = TextOverflow.Ellipsis)
-        if (!subtitle.isNullOrBlank()) Text(
-            subtitle, Modifier.padding(top = 8.dp), fontSize = 13.sp, lineHeight = 17.sp,
+            minLines = if (reserveTitleSpace) titleLines else 1,
+            maxLines = titleLines, overflow = TextOverflow.Ellipsis)
+        if (reserveSubtitleSpace || !subtitle.isNullOrBlank()) Text(
+            subtitle.orEmpty(), Modifier.padding(top = 8.dp), fontSize = 13.sp, lineHeight = 17.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }

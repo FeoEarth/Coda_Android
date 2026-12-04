@@ -4,11 +4,9 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.media.AudioManager
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -61,9 +59,11 @@ class MainActivity : ComponentActivity() {
         else pendingSearch = savedInstanceState.getString(PENDING_SEARCH_KEY)
         setContent {
             CodaTheme {
-                val onboardingPending = model.onboarding.nextStep != null
-                CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
-                if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                ProvideGlassController {
+                    val onboardingPending = model.onboarding.nextStep != null
+                    CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
+                    if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                }
             }
         }
     }
@@ -176,6 +176,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val library = Library(app)
     private val vault = AccountVault(app)
     private val offline = OfflineLibrary(app)
+    private val localLyrics = LocalLyrics(app)
+    private val lyricConnectivity = LyricConnectivity(app)
+    private val lyricCache = LyricCache(java.io.File(app.filesDir, "lyrics"))
+    internal val lyricsStore = LyricsStore(viewModelScope,
+        LyricRepository(ProviderLyricGateway(), lyricCache, localLyrics::available, connected = lyricConnectivity::connected),
+        AndroidLyricPreferences(library.preferences))
+    internal val lyricFiles = LyricFileActions(viewModelScope, localLyrics, lyricCache, lyricsStore)
     private val lx = LxSource(app)
     private val handoff = PlaybackSync(app)
     private var handoffJob: Job? = null
@@ -193,7 +200,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var songComments: SongCommentsStore? = null
     private var neteaseCommentsRevision by mutableIntStateOf(0)
     private var qishuiCommentsRevision by mutableIntStateOf(0)
-    private var lyricJob: Job? = null
     private var chartJob: Job? = null
     private val discoveryJobs = mutableMapOf<DiscoveryFeed, Job>()
     private val discoveryFeeds = mutableStateMapOf<DiscoveryFeed, DiscoveryState>()
@@ -260,7 +266,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var suggestionSeeds = emptyList<Long>()
     private var suggestionsHaveLikes: Boolean? = null
     private var qqLikedTracks = emptyList<Track>()
-    private var lyricTrack: String? = null
 
     private var controller: MediaController? = null
     var downloaded by mutableStateOf<List<Track>>(emptyList())
@@ -369,7 +374,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var qualityTrack by mutableStateOf<QualityQuery?>(null)
     private var qualityOptionsJob: Job? = null
     private var qualityCommand: ListenableFuture<SessionResult>? = null
-    internal var qualityNotice by mutableStateOf<String?>(null)
+    internal var playbackNotice by mutableStateOf<String?>(null)
         private set
     var stayAwake by mutableStateOf(library.preferences.getBoolean("stay-awake", false))
         private set
@@ -411,12 +416,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var showRomanization by mutableStateOf(library.preferences.getBoolean("lyrics-romanization", true))
         private set
-    var lyrics by mutableStateOf<List<LyricLine>>(emptyList())
-        private set
-    var loadingLyrics by mutableStateOf(false)
-        private set
-    var lyricsError by mutableStateOf<String?>(null)
-        private set
     var playbackError by mutableStateOf<String?>(null)
         private set
     var libraryError by mutableStateOf<String?>(null)
@@ -436,6 +435,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     init {
+        lyricConnectivity.observe(viewModelScope, lyricsStore)
         Netease.configure(app)
         QQMusic.configure(app)
         if (!onboarding.signInStepCompleted && vault.hasSavedAccount()) {
@@ -502,7 +502,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             qualityOptionsJob?.cancel()
             qualityTrack = null
         }
-        current = track
+        if (track != current) {
+            current = track
+            lyricsStore.setTrack(track)
+        }
         playingPreview = player.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
         queueIndex = if (player.mediaItemCount > 0) player.currentMediaItemIndex else -1
         playing = player.isPlaying
@@ -1722,7 +1725,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 else {
                     heartbeatJob = null
                     play(songs, 0, source = entry.id)
-                    android.widget.Toast.makeText(app, "已开启心动模式", android.widget.Toast.LENGTH_SHORT).show()
+                    playbackNotice = "已开启心动模式"
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -2527,7 +2530,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         libraryError = null
         viewModelScope.launch {
             val additions = withContext(Dispatchers.IO) {
-                uris.distinct().mapNotNull { uri -> runCatching { readAudio(uri) }.getOrNull() }
+                uris.distinct().mapNotNull { uri -> runCatching { localLyrics.importTrack(uri) }.getOrNull() }
             }
             local = (local + additions).distinctBy(Track::id)
             library.update(Library.LOCAL, local)
@@ -2540,27 +2543,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         favorites = favorites.filterNot { it.id == track.id }
         library.update(Library.LOCAL, local)
         library.update(Library.FAVORITES, favorites)
-    }
-
-    private fun readAudio(uri: Uri): Track {
-        val resolver = app.contentResolver
-        resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val filename = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null }.orEmpty().ifBlank { "本地音频" }
-        val metadata = MediaMetadataRetriever()
-        try {
-            runCatching { metadata.setDataSource(app, uri) }
-            fun value(key: Int) = runCatching { metadata.extractMetadata(key) }.getOrNull().orEmpty()
-            return Track(
-                "local:$uri", value(MediaMetadataRetriever.METADATA_KEY_TITLE).ifBlank { filename },
-                value(MediaMetadataRetriever.METADATA_KEY_ARTIST).ifBlank { "本地文件" },
-                value(MediaMetadataRetriever.METADATA_KEY_ALBUM),
-                duration = value(MediaMetadataRetriever.METADATA_KEY_DURATION).toLongOrNull() ?: 0,
-                localUri = uri.toString(),
-            )
-        } finally {
-            metadata.release()
-        }
     }
 
     internal fun commentsStore(track: Track): SongCommentsStore {
@@ -2589,48 +2571,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
         MusicProvider.Qishui -> SongCommentsSession(null, Qishui.credentials, qishuiCommentsRevision)
         else -> SongCommentsSession(null, emptyMap())
-    }
-
-    var lyricSource by mutableStateOf(LyricSource.Automatic)
-        private set
-
-    internal fun lyricsFor(track: Track?): List<LyricLine> =
-        if (track != null && lyricTrack == track.id) lyrics else emptyList()
-
-    internal fun lyricsResolvedFor(track: Track?) = lyricTrack == track?.id && !loadingLyrics
-
-    fun changeLyricSource(track: Track, source: LyricSource) {
-        if (current?.id != track.id || lyricSource == source) return
-        library.preferences.edit().putString("lyric-source:${track.id}", source.name).apply()
-        loadLyrics(track, retry = true)
-    }
-
-    fun loadLyrics(track: Track?, retry: Boolean = false) {
-        if (lyricTrack == track?.id && !retry) return
-        val changed = lyricTrack != track?.id
-        lyricTrack = track?.id
-        lyricJob?.cancel()
-        if (changed) lyrics = emptyList()
-        lyricsError = null
-        val name = track?.let { library.preferences.getString("lyric-source:${it.id}", null) }
-        lyricSource = LyricSource.entries.firstOrNull { it.name == name } ?: LyricSource.Automatic
-        val source = lyricSource
-        loadingLyrics = track != null && (track.localUri == null || source != LyricSource.Automatic)
-        if (track == null || !loadingLyrics) return
-        lyricJob = viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) { LyricSources.load(track, source) }
-                if (result.isNotEmpty()) lyrics = result
-                else if (source != LyricSource.Automatic) lyricsError = "${source.label}没有匹配的同步歌词"
-                else lyrics = emptyList()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                lyricsError = "歌词加载失败"
-            } finally {
-                if (isActive) loadingLyrics = false
-            }
-        }
     }
 
     internal fun changeAutoCheckUpdates(enabled: Boolean) {
@@ -2901,11 +2841,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 switchAudioResource()
                 return@addListener
             }
-            if (current?.id == item.mediaId) qualityNotice = runCatching { future.get().extras.getString("notice") }.getOrNull()
+            if (current?.id == item.mediaId) playbackNotice = runCatching { future.get().extras.getString("notice") }.getOrNull()
         }, androidx.core.content.ContextCompat.getMainExecutor(app))
     }
 
-    internal fun dismissQualityNotice() { qualityNotice = null }
+    internal fun dismissPlaybackNotice() { playbackNotice = null }
 
     fun changeStayAwake(enabled: Boolean) {
         stayAwake = enabled
@@ -2927,6 +2867,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     override fun onCleared() {
+        lyricConnectivity.close()
         library.preferences.unregisterOnSharedPreferenceChangeListener(libraryObserver)
         MediaController.releaseFuture(controllerFuture)
     }
