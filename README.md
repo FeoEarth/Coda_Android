@@ -53,11 +53,52 @@ APK 输出至 `app/build/outputs/apk/debug/`。
 
 感谢 [Wow-CaiCai](https://github.com/Wow-CaiCai) 及 [Coda](https://github.com/Wow-CaiCai/Coda) 的所有贡献者。Android 版最初基于 [Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd) 移植，由 [FeoEarth](https://github.com/FeoEarth) 自 2026 年起开发和维护，与原项目的官方发行版无关。
 
+## 第三方组件
+
+### Android 依赖
+
+| 项目 | 许可证 |
+| --- | --- |
+| [Kotlin](https://github.com/JetBrains/kotlin) | Apache-2.0 |
+| [AndroidX](https://github.com/androidx/androidx)（Activity、Lifecycle、WorkManager、DocumentFile） | Apache-2.0 |
+| [Jetpack Compose / Material 3](https://github.com/androidx/androidx) | Apache-2.0 |
+| [Media3 / ExoPlayer](https://github.com/androidx/media) | Apache-2.0 |
+| [Haze](https://github.com/chrisbanes/haze) | Apache-2.0 |
+| [Coil](https://github.com/coil-kt/coil) | Apache-2.0 |
+| [OkHttp](https://github.com/square/okhttp) | Apache-2.0 |
+| [ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
+| [Rhino](https://github.com/mozilla/rhino) | MPL-2.0（主要许可证） |
+
+### 上游代码与协议参考
+
+以下项目由原版 Coda 或 Android 移植引用、改编或用于协议参考，并非全部作为独立库打包进 APK。
+
+| 项目 | 许可证 |
+| --- | --- |
+| [Beans-Music](https://github.com/XIaodou0416/Beans-Music) | MIT |
+| [Lyricify Lyrics Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper) | Apache-2.0 |
+| [bodian-music-api](https://github.com/Mintcolour/bodian-music-api) / [folia-major](https://github.com/chthollyphile/folia-major) | AGPL-3.0 |
+| [bowen_music](https://github.com/ldm0715/bowen_music) | GPL-3.0 |
+| [qishui-api](https://github.com/guowenye/qishui-api) | MIT |
+| [libresoda](https://github.com/sodahub-org/libresoda) / [SodaM](https://github.com/sodahub-org/sodam)（协议及代码参考） | AGPL-3.0-or-later |
+
+开发分支另有以下组件或上游参考的许可记录，具体以对应版本源码为准：
+
+| 项目 | 许可证 |
+| --- | --- |
+| [MeloX](https://github.com/youshen2/MeloX)（歌词同步算法） | GPL-3.0-only |
+| [Lucide](https://github.com/lucide-icons/lucide)（所用图标） | ISC |
+| [NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced) | MIT |
+| [QQMusicApi](https://github.com/jsososo/QQMusicApi) / [simple-music](https://github.com/Yyyangshenghao/simple-music) | GPL-3.0 |
+| [qq-music-api](https://github.com/yakult-green-tea/qq-music-api) / [qmweb-sign](https://github.com/jixunmoe/qmweb-sign) | MIT |
+
+感谢以上项目的作者及贡献者。版权声明、参考版本及许可原文见 [ThirdPartyNotices](ThirdPartyNotices) 和各项目的许可证文件。本表仅列出主要组件及已记录的参考项目，不是完整的传递依赖清单。
+
 ## License
 
 [AGPL-3.0-or-later](LICENSE)
 
-上游代码、图标及第三方组件保留各自的版权与许可证声明。MeloX 歌词同步算法的改编部分采用 GPL-3.0-only，详见源码 SPDX 标识及 [ThirdPartyNotices](ThirdPartyNotices)。上游许可与致谢见原项目的 [LICENSE](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/LICENSE) 和 [README](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/README.md)。
+上游代码、图标及第三方组件保留各自的版权与许可证声明。具体适用范围见各版本源码的 SPDX 标识及 [ThirdPartyNotices](ThirdPartyNotices)。上游许可与致谢见原项目的 [LICENSE](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/LICENSE) 和 [README](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c13a02091a90ef7bd1dc4d9104855700cd/README.md)。
 
 发行版本的源码可通过 [Releases](https://github.com/FeoEarth/Coda_Android/releases) 中的对应标签获取。分发修改版本或 APK 时，请遵守适用许可证的源码提供要求。软件按现状提供，不附带保证。
 
