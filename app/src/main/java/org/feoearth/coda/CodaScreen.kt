@@ -1,9 +1,16 @@
 package org.feoearth.coda
 
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.slideInHorizontally
@@ -37,13 +44,17 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +64,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.work.WorkInfo
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -64,6 +76,7 @@ import java.util.Locale
 internal val LocalPhoneTabVisible = compositionLocalOf { true }
 internal val LocalOpenQQSong = compositionLocalOf<(Track) -> Unit> { {} }
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Unit) {
     var navigation by rememberSaveable { mutableStateOf(PhoneNavigation()) }
@@ -101,10 +114,14 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         }
         savedCollectionKeys = ArrayList(collectionKeys)
     }
-    var playerSource by remember { mutableStateOf<PlayerDockAnchor?>(null) }
     val mainPresentationsEnabled = model.onboarding.nextStep == null
-    val playerMotion = remember { PlayerZoomMotion(expanded && mainPresentationsEnabled) }
-    val dockOpacity = remember(playerMotion) { { 1f - playerMotion.opacity } }
+    val playerScope = rememberCoroutineScope()
+    val playerMotion = remember(playerScope) { PlayerSharedMotion(playerScope, expanded && mainPresentationsEnabled) }
+    val playerTransition = rememberTransition(playerMotion.state, label = "Now playing")
+    // Keep a seekable timeline even when the keyboard or settings hide the dock.
+    playerTransition.animateFloat(transitionSpec = { tween(PlayerSharedDuration, easing = LinearEasing) },
+        label = "Player timeline") { open -> if (open) 1f else 0f }
+    val reducedPlayerMotion = rememberPlayerReduceMotion()
     val view = LocalView.current
     val activity = androidx.activity.compose.LocalActivity.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -240,6 +257,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     val back = {
         when {
             expanded -> expanded = false
+            playerMotion.moving -> Unit
             showSettings -> showSettings = false
             route.isSidebarRoot -> {
                 focus.clearFocus()
@@ -254,7 +272,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             else -> navigation = navigation.select(PhoneTab.Home)
         }
     }
-    BackHandler(immersive || showSettings || route.depth > 0 || tab != PhoneTab.Home, onBack = back)
+    BackHandler(immersive || playerMotion.moving || showSettings || route.depth > 0 || tab != PhoneTab.Home, onBack = back)
     val openAccount = { accountProvider = provider }
     val resetNavigation = { navigation = navigation.copy(destinations = emptyMap()) }
     val openCollection: (CatalogEntry) -> Unit = { entry ->
@@ -316,145 +334,189 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             val safeWidth = maxWidth - safeInsets.calculateLeftPadding(layoutDirection) - safeInsets.calculateRightPadding(layoutDirection)
             val tablet = TabletBrowseLayout.forWindow(safeWidth, maxHeight)
             val sidebar = tablet != null
+            val playerInsets = WindowInsets.safeDrawing.asPaddingValues()
+            val playerWidth = (maxWidth - playerInsets.calculateLeftPadding(layoutDirection) -
+                playerInsets.calculateRightPadding(layoutDirection)).coerceAtLeast(0.dp)
+            val playerHeight = (maxHeight - playerInsets.calculateTopPadding() - playerInsets.calculateBottomPadding()).coerceAtLeast(0.dp)
+            val configuration = LocalConfiguration.current
+            val playerLayout = NowPlayingLayout.forWindow(playerWidth, playerHeight, configuration.smallestScreenWidthDp >= 600)
+            val pc = remember(activity) { activity?.packageManager?.hasSystemFeature(PackageManager.FEATURE_PC) == true }
+            val desktopWindow = pc || (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_DESK ||
+                (activity?.isInMultiWindowMode == true && playerWidth >= 960.dp && playerWidth > playerHeight)
+            val style = PlayerMotionStyle.forWindow(playerLayout, playerWidth, playerHeight, desktopWindow)
+            SideEffect { playerMotion.style = style }
             val inlineSettings = sidebar && showSettings && mainPresentationsEnabled
             val openPlayer = { if (model.current != null) expanded = true }
-            // Resume the live backdrop only after the mini player has taken over.
-            val chromeVisible = mainPresentationsEnabled && !expanded && !playerMotion.visible && (!showSettings || sidebar)
-            val capture = chromeVisible && (!keyboardVisible || sidebar || codaMenuIsOpen() || snackbar.currentSnackbarData != null)
-            CompositionLocalProvider(LocalGlassVisible provides chromeVisible) {
-                Scaffold(
-                    modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
-                    containerColor = dockColors.background,
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    bottomBar = {
-                        if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
+            val playerExpanded = expanded && mainPresentationsEnabled
+            val browseGlass = LocalGlassScene.current
+            val playerGlass = rememberGlassScene()
+            val chromeAvailable = mainPresentationsEnabled && (!showSettings || sidebar)
+            val dockAvailable = chromeAvailable && !keyboardVisible
+            val window = LocalWindowInfo.current.containerSize
+            val dock = playerMotion.dock?.takeIf { dockAvailable && it.fits(window) }
+            val landing = with(LocalDensity.current) {
+                if (style.artworkMoves && dock != null) minOf(22.dp.toPx(), (window.height - dock.bounds.bottom).coerceAtLeast(0f)) else 0f
+            }
+            LaunchedEffect(playerExpanded, reducedPlayerMotion) {
+                playerMotion.request(playerExpanded, reducedPlayerMotion, landing)
+            }
+            val chromeCanSample = chromeAvailable && (!keyboardVisible || sidebar || codaMenuIsOpen() || snackbar.currentSnackbarData != null)
+            val captureChrome = remember(playerMotion, playerExpanded, chromeCanSample) {
+                { chromeCanSample && (!playerExpanded || playerMotion.moving || !playerMotion.state.currentState) }
+            }
+            SharedTransitionLayout(Modifier.fillMaxSize()) {
+                val sharedScope = this
+                val shared = remember(sharedScope, playerTransition, playerMotion, sidebar, dockAvailable, style) {
+                    PlayerSharedLayout(sharedScope, playerTransition, playerMotion, sidebar, dockAvailable, style)
+                }
+                CompositionLocalProvider(
+                    LocalGlassSampling provides captureChrome,
+                    LocalGlassMetricsVisible provides (chromeAvailable && !playerExpanded && !playerMotion.moving),
+                ) {
+                    Scaffold(
+                        modifier = if (expanded) Modifier.clearAndSetSemantics {} else Modifier,
+                        containerColor = dockColors.background,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            if (!keyboardVisible) MaterialTheme(colorScheme = dockColors) {
+                                if (tablet != null) {
+                                    TabletPlayerDock(model, dockInsets, tablet, openPlayer, shared)
+                                } else {
+                                    PhoneDock(model, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
+                                        openPlayer = openPlayer, shared = shared)
+                                }
+                            }
+                        },
+                    ) { padding ->
+                        val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
+                        // The dock's measured height includes the system inset. Reserve it once in the content area.
+                        val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
+                            .coerceAtLeast(0.dp)
+                        Box(Modifier.fillMaxSize().windowInsetsPadding(dockInsets).graphicsLayer {
+                            val progress = if (!reducedPlayerMotion && style.artworkMoves) playerMotion.frame.open else 0f
+                            scaleX = 1f - .055f * progress
+                            scaleY = scaleX
+                            translationY = 9.dp.toPx() * progress
+                        }) {
+                            Row(Modifier.fillMaxSize().glassSource(chromeAvailable).background(dockColors.background)) {
+                                if (tablet != null) Spacer(Modifier.width(tablet.detailStart))
+                                val settings: (@Composable () -> Unit)? = if (inlineSettings) {
+                                    {
+                                        AppSettings(model, wide = true, selectProvider, manageAccount = { accountProvider = it },
+                                            openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
+                                    }
+                                } else null
+                                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
+                                    val destination = navigation.destination(mountedTab)
+                                    val selected = mountedTab == tab && !inlineSettings
+                                    val routeTransition = updateTransition(destination, label = "Page navigation")
+                                    if (selected) {
+                                        val outgoing = routeTransition.currentState
+                                        val keepCollections = remember(navigation.destinations, outgoing) {
+                                            navigation.destinations.values.flatMap { it.collections }.toSet() + outgoing.collections
+                                        }
+                                        LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
+                                    }
+                                    routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
+                                        if (!selected) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else if (targetState.depth > initialState.depth) {
+                                            slideInHorizontally(tween(285)) { it * direction } togetherWith
+                                                slideOutHorizontally(tween(285)) { -it * direction / 4 }
+                                        } else {
+                                            (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
+                                                slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
+                                        }
+                                    }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
+                                        val entry = destination.collection
+                                        val current = selected && destination == route
+                                        val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
+                                        if (entry != null) {
+                                            val section = destination.visibleArtistSection
+                                            val origin = when {
+                                                section != null -> entry.title
+                                                destination.artistSection != null && destination.ancestors?.lastOrNull()
+                                                    ?.matches(destination.artistSection.artist) == true -> destination.artistSection.section.title
+                                                else -> destination.ancestors?.lastOrNull()?.title ?: destination.pageTitle ?: destination.tab.title
+                                            }
+                                            val stateKey = requireNotNull(destination.collectionStateKey)
+                                            pageStates.SaveableStateProvider(stateKey) {
+                                                CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
+                                                    onColorScheme = { detailSchemes[stateKey] = it }, current = current,
+                                                    onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
+                                                    openRelated = { related ->
+                                                        focus.clearFocus()
+                                                        navigation = navigation.replace(destination.openRelated(related))
+                                                    }, openSection = {
+                                                        focus.clearFocus()
+                                                        navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
+                                                    }, showBack = !sidebar || !destination.isSidebarRoot)
+                                            }
+                                        } else if (destination.qqSong != null) {
+                                            QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
+                                                semanticVisibility.fillMaxSize().statusBarsPadding(), back,
+                                                open = { related -> navigation = navigation.replace(destination.openRelated(related)) })
+                                        } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                                            .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+                                            PhonePages(model, pageStates, destination, query, searchTab, bottom, sidebar, searchKeywords,
+                                                onPage = {
+                                                    focus.clearFocus()
+                                                    navigation = navigation.replace(destination.copy(page = it, exploreCategory = null))
+                                                }, onExploreCategory = {
+                                                    focus.clearFocus()
+                                                    navigation = navigation.replace(destination.copy(page = PhonePage.ExploreCategory, exploreCategory = it))
+                                                }, onCollection = openCollection, onBack = back,
+                                                onQuery = { query = it }, onSearchTab = { searchTab = it }, onSubmit = { keyword ->
+                                                    focus.clearFocus()
+                                                    query = keyword
+                                                    if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
+                                                        model.search(keyword, searchTab, provider)
+                                                    }
+                                                }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
+                                                onSignOut = resetNavigation,
+                                                searchFocus = if (current && focusSidebarSearch) ({ focusSidebarSearch = false }) else null)
+                                        }
+                                    }
+                                }
+                            }
                             if (tablet != null) {
-                                TabletPlayerDock(model, dockInsets, tablet, openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
-                            } else {
-                                PhoneDock(model, dockInsets, tab, onTab = selectTab, onDragTab = dragToTab,
-                                    openPlayer = openPlayer, onPlayerBounds = { playerSource = it }, dockOpacity = dockOpacity)
+                                TabletNavigation(model, route, settingsSelected = inlineSettings,
+                                    onDestination = { destination, key ->
+                                        focus.clearFocus()
+                                        showSettings = false
+                                        focusSidebarSearch = destination.tab == PhoneTab.Explore
+                                        navigation = navigation.openSidebar(destination, key)
+                                    },
+                                    onProvider = { source -> closeSettings(); selectProvider(source) },
+                                    onAccount = openAccount, onSettings = openSettings, onDeleted = { navigation = navigation.remove(it) },
+                                    modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
+                                        .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
                             }
-                        }
-                    },
-                ) { padding ->
-                    val direction = if (layoutDirection == LayoutDirection.Ltr) 1 else -1
-                    // The dock's measured height includes the system inset. Reserve it once in the content area.
-                    val bottom = (padding.calculateBottomPadding() - safeInsets.calculateBottomPadding())
-                        .coerceAtLeast(0.dp)
-                    Box(Modifier.fillMaxSize().windowInsetsPadding(dockInsets)) {
-                        Row(Modifier.fillMaxSize().glassSource(capture).background(dockColors.background)) {
-                            if (tablet != null) Spacer(Modifier.width(tablet.detailStart))
-                            val settings: (@Composable () -> Unit)? = if (inlineSettings) {
-                                {
-                                    AppSettings(model, wide = true, selectProvider, manageAccount = { accountProvider = it },
-                                        openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
-                                }
-                            } else null
-                            RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
-                                val destination = navigation.destination(mountedTab)
-                                val selected = mountedTab == tab && !inlineSettings
-                                val routeTransition = updateTransition(destination, label = "Page navigation")
-                                if (selected) {
-                                    val outgoing = routeTransition.currentState
-                                    val keepCollections = remember(navigation.destinations, outgoing) {
-                                        navigation.destinations.values.flatMap { it.collections }.toSet() + outgoing.collections
-                                    }
-                                    LaunchedEffect(keepCollections) { model.retainCollections(keepCollections) }
-                                }
-                                routeTransition.AnimatedContent(Modifier.fillMaxSize(), transitionSpec = {
-                                    if (!selected) {
-                                        EnterTransition.None togetherWith ExitTransition.None
-                                    } else if (targetState.depth > initialState.depth) {
-                                        slideInHorizontally(tween(285)) { it * direction } togetherWith
-                                            slideOutHorizontally(tween(285)) { -it * direction / 4 }
-                                    } else {
-                                        (slideInHorizontally(tween(265)) { -it * direction / 4 } togetherWith
-                                            slideOutHorizontally(tween(265)) { it * direction }).apply { targetContentZIndex = -1f }
-                                    }
-                                }, contentKey = { it.collectionStateKey ?: it.pageStateKey }) { destination ->
-                                    val entry = destination.collection
-                                    val current = selected && destination == route
-                                    val semanticVisibility = if (current) Modifier else Modifier.clearAndSetSemantics {}
-                                    if (entry != null) {
-                                        val section = destination.visibleArtistSection
-                                        val origin = when {
-                                            section != null -> entry.title
-                                            destination.artistSection != null && destination.ancestors?.lastOrNull()
-                                                ?.matches(destination.artistSection.artist) == true -> destination.artistSection.section.title
-                                            else -> destination.ancestors?.lastOrNull()?.title ?: destination.pageTitle ?: destination.tab.title
-                                        }
-                                        val stateKey = requireNotNull(destination.collectionStateKey)
-                                        pageStates.SaveableStateProvider(stateKey) {
-                                            CollectionScreen(model, entry, section, semanticVisibility.fillMaxSize(), bottom, sidebar, origin, back,
-                                                onColorScheme = { detailSchemes[stateKey] = it }, current = current,
-                                                onAccount = openAccount, onDeleted = { navigation = navigation.remove(it) },
-                                                openRelated = { related ->
-                                                    focus.clearFocus()
-                                                    navigation = navigation.replace(destination.openRelated(related))
-                                                }, openSection = {
-                                                    focus.clearFocus()
-                                                    navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
-                                                }, showBack = !sidebar || !destination.isSidebarRoot)
-                                        }
-                                    } else if (destination.qqSong != null) {
-                                        QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
-                                            semanticVisibility.fillMaxSize().statusBarsPadding(), back,
-                                            open = { related -> navigation = navigation.replace(destination.openRelated(related)) })
-                                    } else Box(semanticVisibility.fillMaxSize().background(MaterialTheme.colorScheme.background)
-                                        .statusBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-                                        PhonePages(model, pageStates, destination, query, searchTab, bottom, sidebar, searchKeywords,
-                                            onPage = {
-                                                focus.clearFocus()
-                                                navigation = navigation.replace(destination.copy(page = it, exploreCategory = null))
-                                            }, onExploreCategory = {
-                                                focus.clearFocus()
-                                                navigation = navigation.replace(destination.copy(page = PhonePage.ExploreCategory, exploreCategory = it))
-                                            }, onCollection = openCollection, onBack = back,
-                                            onQuery = { query = it }, onSearchTab = { searchTab = it }, onSubmit = { keyword ->
-                                                focus.clearFocus()
-                                                query = keyword
-                                                if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
-                                                    model.search(keyword, searchTab, provider)
-                                                }
-                                            }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
-                                            onSignOut = resetNavigation,
-                                            searchFocus = if (current && focusSidebarSearch) ({ focusSidebarSearch = false }) else null)
-                                    }
-                                }
-                            }
-                        }
-                        if (tablet != null) {
-                            TabletNavigation(model, route, settingsSelected = inlineSettings,
-                                onDestination = { destination, key ->
-                                    focus.clearFocus()
-                                    showSettings = false
-                                    focusSidebarSearch = destination.tab == PhoneTab.Explore
-                                    navigation = navigation.openSidebar(destination, key)
-                                },
-                                onProvider = { source -> closeSettings(); selectProvider(source) },
-                                onAccount = openAccount, onSettings = openSettings, onDeleted = { navigation = navigation.remove(it) },
-                                modifier = Modifier.width(tablet.detailStart).fillMaxHeight().statusBarsPadding().imePadding()
-                                    .padding(start = TabletSidebarInset, end = TabletSidebarGap, top = 8.dp, bottom = 8.dp))
                         }
                     }
                 }
-            }
-            PlayerPresentation(model, expanded && mainPresentationsEnabled,
-                if (keyboardVisible || (showSettings && !sidebar)) null else playerSource, playerMotion, reopen = openPlayer,
-                onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
-                    expanded = false
-                    openCollection(entry)
-                }) { expanded = false }
-            if (mainPresentationsEnabled) {
-                MaterialTheme(colorScheme = if (expanded) CodaNight else dockColors) {
-                    GlassToastHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding()
-                        .windowInsetsPadding(dockInsets.only(WindowInsetsSides.Horizontal)).padding(top = 8.dp))
+                // Popups over the player sample its own background, leaving the
+                // browse recording ready for the dock throughout the transition.
+                CompositionLocalProvider(LocalGlassScene provides playerGlass) {
+                    PlayerPresentation(model, playerExpanded, shared, landing, reducedPlayerMotion, reopen = openPlayer,
+                        onNeteaseLogin = { accountProvider = MusicProvider.Netease }, openCollection = { entry ->
+                            expanded = false
+                            openCollection(entry)
+                        }) { expanded = false }
                 }
+                if (mainPresentationsEnabled) {
+                    CompositionLocalProvider(LocalGlassScene provides if (playerExpanded) playerGlass else browseGlass) {
+                        MaterialTheme(colorScheme = if (playerExpanded) CodaNight else dockColors) {
+                            GlassToastHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                                .windowInsetsPadding(dockInsets.only(WindowInsetsSides.Horizontal)).padding(top = 8.dp))
+                        }
+                    }
+                }
+                if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
+                    model, wide = false, selectProvider, manageAccount = { accountProvider = it },
+                    openDownloads = openSettingsDownloads, dismiss = closeSettings,
+                )
             }
-            if (showSettings && mainPresentationsEnabled && !sidebar) AppSettings(
-                model, wide = false, selectProvider, manageAccount = { accountProvider = it },
-                openDownloads = openSettingsDownloads, dismiss = closeSettings,
-            )
         }
     }
     accountProvider?.takeIf { mainPresentationsEnabled }?.let { account ->
@@ -472,7 +534,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 private fun RetainedPhoneTabs(
     selected: PhoneTab, modifier: Modifier, settings: (@Composable () -> Unit)?, content: @Composable (PhoneTab) -> Unit,
 ) {
-    val glassVisible = LocalGlassVisible.current
+    val measureGlass = LocalGlassMetricsVisible.current
     val visited = remember { mutableSetOf<PhoneTab>() }
     val tabs = remember(selected) { (visited + selected).toList() }
     SideEffect { visited.add(selected) }
@@ -483,7 +545,7 @@ private fun RetainedPhoneTabs(
             tabs.forEach { tab ->
                 key(tab) {
                     val visible = tab == selected && settings == null
-                    CompositionLocalProvider(LocalPhoneTabVisible provides visible, LocalGlassVisible provides (visible && glassVisible)) {
+                    CompositionLocalProvider(LocalPhoneTabVisible provides visible, LocalGlassMetricsVisible provides (visible && measureGlass)) {
                         Box(Modifier.fillMaxSize()) { content(tab) }
                     }
                 }
@@ -803,6 +865,7 @@ internal fun Artwork(
     track: Track, modifier: Modifier = Modifier, radius: androidx.compose.ui.unit.Dp = 6.dp, pixels: Int = 384,
     circular: Boolean = false,
     continuous: Boolean = false,
+    imageRequest: ImageRequest? = null,
     placeholder: @Composable () -> Unit = {
         Icon(if (circular) Icons.Default.Person else PlayerIcons.Note, null, Modifier.fillMaxSize(.38f),
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f))
@@ -821,7 +884,7 @@ internal fun Artwork(
     ) {
         placeholder()
         if (track.artwork != null) AsyncImage(
-            model = remember(track.artwork, pixels) { coverUrl(track.artwork, pixels) }, contentDescription = null,
+            model = imageRequest ?: remember(track.artwork, pixels) { coverUrl(track.artwork, pixels) }, contentDescription = null,
             modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
         )
     }

@@ -1,6 +1,10 @@
 package org.feoearth.coda
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.snap
@@ -51,17 +55,17 @@ import kotlin.math.abs
 internal fun PhoneDock(
     model: CodaModel, insets: WindowInsets, selected: PhoneTab,
     onTab: (PhoneTab) -> Unit, onDragTab: (PhoneTab) -> Unit,
-    openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
+    openPlayer: () -> Unit, shared: PlayerSharedLayout,
 ) {
     val track = model.current
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets).padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.widthIn(max = 540.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FloatingGlassSurface(Modifier.fillMaxWidth().reportPlayerBounds(onPlayerBounds).graphicsLayer { alpha = dockOpacity() }) {
+            PlayerMiniSurface(shared, 52.dp) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).openPlayerOnSwipe(track != null, openPlayer)
                     .padding(start = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    DockTrackSummary(track, model.playingPreview, openPlayer, Modifier.weight(1f), capsule = true)
+                    DockTrackSummary(track, model.playingPreview, openPlayer, Modifier.weight(1f), shared.motion, capsule = true)
                     DockTransport(model, track != null)
                 }
             }
@@ -73,21 +77,18 @@ internal fun PhoneDock(
 @Composable
 internal fun TabletPlayerDock(
     model: CodaModel, insets: WindowInsets, layout: TabletBrowseLayout,
-    openPlayer: () -> Unit, onPlayerBounds: (PlayerDockAnchor) -> Unit, dockOpacity: () -> Float,
+    openPlayer: () -> Unit, shared: PlayerSharedLayout,
 ) {
     val track = model.current
     val tint = MaterialTheme.colorScheme.onSurface
-    val dockRadius = 26.dp
     val favorite = track != null && model.favorites.any { it.id == track.id }
     Box(Modifier.fillMaxWidth().windowInsetsPadding(insets)
         .padding(start = layout.detailStart + TabletDockInset, end = TabletDockInset, bottom = 10.dp)) {
-        val shape = ContinuousGlassShape(dockRadius, fullRadius = true)
-        FloatingGlassSurface(Modifier.fillMaxWidth().reportPlayerBounds(onPlayerBounds, dockRadius)
-            .graphicsLayer { alpha = dockOpacity() }, shape = shape) {
-            Row(Modifier.fillMaxWidth().height(64.dp).clip(shape).openPlayerOnSwipe(track != null, openPlayer)
+        PlayerMiniSurface(shared, 64.dp) {
+            Row(Modifier.fillMaxWidth().height(64.dp).openPlayerOnSwipe(track != null, openPlayer)
                 .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 val summaryWidth = if (layout.showsDockProgress) Modifier.width(180.dp) else Modifier.weight(1f)
-                DockTrackSummary(track, model.playingPreview, openPlayer, summaryWidth)
+                DockTrackSummary(track, model.playingPreview, openPlayer, summaryWidth, shared.motion)
                 if (layout.showsDockProgress) {
                     Box(Modifier.weight(1f).padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
                         PlaybackProgress(model, Modifier.widthIn(max = 460.dp), tint = tint, docked = true)
@@ -109,18 +110,58 @@ internal fun TabletPlayerDock(
     }
 }
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-private fun DockTrackSummary(track: Track?, preview: Boolean, openPlayer: () -> Unit, modifier: Modifier, capsule: Boolean = false) {
+private fun PlayerMiniSurface(shared: PlayerSharedLayout, minimumHeight: Dp, content: @Composable () -> Unit) {
+    val motion = shared.motion
+    val density = LocalDensity.current
+    val window = LocalWindowInfo.current
+    var measuredHeight by remember(density, minimumHeight) { mutableStateOf(minimumHeight) }
+    val covered = shared.transition.currentState && shared.transition.targetState
+    // Leave the actual bar's space in the scaffold even while its visual endpoint is away.
+    Box(Modifier.fillMaxWidth().heightIn(min = if (covered) measuredHeight else minimumHeight)
+        .onGloballyPositioned {
+            if (!covered) measuredHeight = with(density) { it.size.height.toDp() }
+            val anchor = PlayerDockAnchor(Rect(it.positionInRoot(), it.size.toSize()), window.containerSize)
+            if (anchor.fits(window.containerSize)) motion.dock = anchor
+        }) {
+        shared.transition.AnimatedVisibility(visible = { !it }, enter = EnterTransition.None, exit = ExitTransition.None) {
+            val visibility = this
+            val shell = with(shared) { Modifier.fillMaxWidth().shell(visibility, full = false) }
+            val shape = shared.dockShape
+            FloatingGlassSurface(shell.graphicsLayer {
+                // The opaque player backdrop covers this glass before it is skipped.
+                alpha = if (shared.usesSharedBounds) {
+                    if (motion.frame.open >= .72f) 0f else 1f
+                } else 1f - playerBlend(motion.frame.open, .04f, .55f)
+            }, shape = shape) {
+                Box(with(shared) { Modifier.fillMaxWidth().clip(shape).keepEndpointSize() }.graphicsLayer {
+                    alpha = 1f - playerBlend(motion.frame.open, .04f, .51f)
+                }) {
+                    CompositionLocalProvider(LocalPlayerCoverTransition provides PlayerCoverTransition(shared, visibility, full = false),
+                        content = content)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockTrackSummary(
+    track: Track?, preview: Boolean, openPlayer: () -> Unit, modifier: Modifier, motion: PlayerSharedMotion, capsule: Boolean = false,
+) {
     val colors = MaterialTheme.colorScheme
     val radius = if (capsule) 6.dp else 7.dp
     val shape = if (capsule) ContinuousArtworkShape(radius) else RoundedCornerShape(radius)
     val artwork = Modifier.size(40.dp).then(if (capsule) Modifier.shadow(
         4.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = .15f), spotColor = Color.Black.copy(alpha = .15f),
     ) else Modifier)
-    Row(modifier.clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
+    Row(modifier.onGloballyPositioned {
+        if (!motion.moving) motion.dockSummary = Rect(it.positionInRoot(), it.size.toSize())
+    }.clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
         .padding(start = if (capsule) 4.dp else 0.dp)
         .padding(vertical = if (capsule) 6.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (track != null) Artwork(track, artwork, radius, 128, continuous = capsule)
+        if (track != null) PlayerCoverImage(track, artwork, radius, 128, continuous = capsule)
         else Box(artwork.background(colors.surfaceVariant, shape),
             contentAlignment = Alignment.Center) {
             Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
@@ -144,12 +185,6 @@ private fun DockTransport(model: CodaModel, enabled: Boolean, buttonSize: Dp = 4
         } else PlaybackGlyph(model.playing, 23, tint)
     }
     DockControl(PlayerIcons.Next, "下一首", enabled, buttonSize, model::next)
-}
-
-@Composable
-private fun Modifier.reportPlayerBounds(report: (PlayerDockAnchor) -> Unit, cornerRadius: Dp? = null): Modifier {
-    val window = LocalWindowInfo.current
-    return onGloballyPositioned { report(PlayerDockAnchor(Rect(it.positionInRoot(), it.size.toSize()), cornerRadius, window.containerSize)) }
 }
 
 @Composable

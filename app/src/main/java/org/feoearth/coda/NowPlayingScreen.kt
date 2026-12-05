@@ -107,7 +107,7 @@ private val PlaylistTrackSaver = Saver<Track?, String>(
 @Composable
 internal fun PlayerScreen(
     model: CodaModel, expanded: Boolean, transitioning: Boolean, close: () -> Unit, onNeteaseLogin: () -> Unit, openCollection: (CatalogEntry) -> Unit,
-    modifier: Modifier, foregroundOpacity: () -> Float,
+    modifier: Modifier, viewport: Modifier, backgroundOpacity: () -> Float, foregroundOpacity: () -> Float,
 ) {
     val track = model.current
     var panel by rememberSaveable { mutableStateOf<NowPlayingPage?>(null) }
@@ -119,8 +119,13 @@ internal fun PlayerScreen(
     LaunchedEffect(track?.id) { if (playlistTrack != null) playlistTrack = track }
     MaterialTheme(colorScheme = CodaNight.copy(primary = Color.White, onPrimary = Color.Black,
         onSurfaceVariant = Color(0xFFBFBFC5))) {
-        Surface(modifier = modifier.fillMaxSize(), color = Color.Black, contentColor = Color.White) {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
+        Box(modifier.fillMaxSize()) {
+            val toasts = LocalCodaToasts.current
+            Box(Modifier.fillMaxSize().then(viewport).graphicsLayer { alpha = backgroundOpacity() }
+                .glassSource(expanded && (codaMenuIsOpen() || toasts?.currentSnackbarData != null)).background(Color.Black)) {
+                FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = model.playing)
+            }
+            BoxWithConstraints(Modifier.fillMaxSize().then(viewport).graphicsLayer { alpha = foregroundOpacity() }) {
                 val layoutInsets = if (panel == NowPlayingPage.Comments && playlistTrack == null) {
                     WindowInsets.systemBars.union(WindowInsets.displayCutout)
                 } else WindowInsets.safeDrawing
@@ -200,15 +205,11 @@ internal fun PlayerScreen(
                         else if (playing && !touchingControls && !menuOpen) collapsed = true
                     } else null,
                 )
-                val toasts = LocalCodaToasts.current
-                Box(Modifier.matchParentSize().glassSource(expanded && (codaMenuIsOpen() || toasts?.currentSnackbarData != null))) {
-                    FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = playing)
-                }
                 val blankTaps = Modifier.pointerInput(canCollapse, controlsCollapsed) {
                     if (canCollapse || controlsCollapsed) detectTapGestures { toggleControls() }
                 }
-                CompositionLocalProvider(LocalLyricsPresentation provides lyricsPresentation) {
-                    Box(Modifier.matchParentSize().graphicsLayer { alpha = foregroundOpacity() }) {
+                CompositionLocalProvider(LocalContentColor provides Color.White, LocalLyricsPresentation provides lyricsPresentation) {
+                    Box(Modifier.matchParentSize()) {
                         if (landscape) {
                             PhoneLandscapePlayer(model, track, playlistTrack, page, lyricList, selectPage, onNeteaseLogin,
                                 expanded, close, controlsCollapsed, qualityMenu, { qualityMenu = it }, controlTouch,
@@ -480,6 +481,8 @@ private fun PortraitPlayerContent(
     coverHeader: PlayerMetadataPlan, panelHeader: PlayerMetadataPlan,
     controls: LyricControlsInsets, hasLyrics: Boolean, openCollection: (CatalogEntry) -> Unit,
 ) {
+    val presentingCover = LocalPlayerCoverTransition.current
+    val presenting = presentingCover?.layout?.motion?.moving == true
     SharedTransitionLayout(Modifier.fillMaxSize().clipToBounds()) {
         val sharedScope = this
         AnimatedContent(
@@ -488,37 +491,39 @@ private fun PortraitPlayerContent(
         ) { displayed ->
             val showingCover = displayed == NowPlayingPage.Cover
             val visibility = this
-            val artworkMotion = with(sharedScope) {
+            val artworkMotion = if (presenting) Modifier else with(sharedScope) {
                 Modifier.sharedElement(rememberSharedContentState("player-artwork:${track?.id}"), visibility,
                     boundsTransform = { _, _ -> if (ValueAnimator.areAnimatorsEnabled()) tween(300) else snap() })
             }
             val semantics = if (displayed == page) Modifier else Modifier.clearAndSetSemantics {}
-            Column(semantics.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (showingCover) {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        PlayerArtwork(track, plan.coverSize, model.playing, artworkMotion,
-                            openCollection = openCollection, tag = "portraitLargeArtwork")
+            CompositionLocalProvider(LocalPlayerCoverTransition provides presentingCover?.takeIf { displayed == page }) {
+                Column(semantics.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (showingCover) {
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            PlayerArtwork(track, plan.coverSize, model.playing, artworkMotion,
+                                openCollection = openCollection, tag = "portraitLargeArtwork")
+                        }
+                        Spacer(Modifier.height(20.dp))
+                        PlayerTrackInfo(model, track, Modifier.width(plan.controlsWidth), coverHeader,
+                            addSelected = false, onAdd = { selectPage(NowPlayingPage.Playlist) },
+                            openCollection = openCollection)
+                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(plan.metrics.overlayHeight))
+                    } else {
+                        PlayerTrackInfo(model, track, Modifier.width(plan.controlsWidth), panelHeader,
+                            addSelected = displayed == NowPlayingPage.Playlist,
+                            onAdd = { selectPage(NowPlayingPage.Playlist) }, artworkMotion = artworkMotion,
+                            openCollection = openCollection)
+                        Spacer(Modifier.height(if (plan.narrow) 8.dp else 16.dp))
+                        val reserved = when {
+                            displayed == NowPlayingPage.Lyrics && hasLyrics -> 0.dp
+                            displayed == NowPlayingPage.Lyrics -> plan.metrics.overlayHeight
+                            else -> plan.metrics.utilityHeight
+                        }
+                        PlayerContent(model, track, playlistTrack, displayed, lyricList, onNeteaseLogin,
+                            { selectPage(NowPlayingPage.Playlist) },
+                            Modifier.width(plan.controlsWidth).weight(1f).padding(bottom = reserved), controls)
                     }
-                    Spacer(Modifier.height(20.dp))
-                    PlayerTrackInfo(model, track, Modifier.width(plan.controlsWidth), coverHeader,
-                        addSelected = false, onAdd = { selectPage(NowPlayingPage.Playlist) },
-                        openCollection = openCollection)
-                    Spacer(Modifier.height(12.dp))
-                    Spacer(Modifier.height(plan.metrics.overlayHeight))
-                } else {
-                    PlayerTrackInfo(model, track, Modifier.width(plan.controlsWidth), panelHeader,
-                        addSelected = displayed == NowPlayingPage.Playlist,
-                        onAdd = { selectPage(NowPlayingPage.Playlist) }, artworkMotion = artworkMotion,
-                        openCollection = openCollection)
-                    Spacer(Modifier.height(if (plan.narrow) 8.dp else 16.dp))
-                    val reserved = when {
-                        displayed == NowPlayingPage.Lyrics && hasLyrics -> 0.dp
-                        displayed == NowPlayingPage.Lyrics -> plan.metrics.overlayHeight
-                        else -> plan.metrics.utilityHeight
-                    }
-                    PlayerContent(model, track, playlistTrack, displayed, lyricList, onNeteaseLogin,
-                        { selectPage(NowPlayingPage.Playlist) },
-                        Modifier.width(plan.controlsWidth).weight(1f).padding(bottom = reserved), controls)
                 }
             }
         }
@@ -573,7 +578,7 @@ private fun PlayerArtwork(
     val album = track.albumDestination()
     val action = if (album == null || openCollection == null) Modifier else Modifier.clip(shape)
         .clickable(role = Role.Button, onClickLabel = "打开专辑：${album.title}") { openCollection(album) }
-    Artwork(track, Modifier.size(size * scale).then(motion).shadow(shadow, shape, clip = false)
+    PlayerCoverImage(track, Modifier.size(size * scale).then(motion).shadow(shadow, shape, clip = false)
         .then(if (tag != null) Modifier.testTag(tag) else Modifier).then(action), radius, 768, continuous = true)
 }
 
@@ -588,7 +593,7 @@ private fun PlayerTrackInfo(
             val album = track.albumDestination()
             val open = if (album == null || openCollection == null) Modifier else Modifier.clip(ContinuousArtworkShape(12.dp))
                 .clickable(role = Role.Button, onClickLabel = "打开专辑：${album.title}") { openCollection(album) }
-            Artwork(track, Modifier.size(plan.artworkSize).then(artworkMotion).testTag("portraitSmallArtwork").then(open),
+            PlayerCoverImage(track, Modifier.size(plan.artworkSize).then(artworkMotion).testTag("portraitSmallArtwork").then(open),
                 12.dp, 768, continuous = true)
             Spacer(Modifier.width(plan.artworkGap))
         }

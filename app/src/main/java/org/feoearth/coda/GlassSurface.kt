@@ -21,8 +21,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,16 +97,65 @@ internal class ContinuousGlassShape(private val corner: CornerSize, private val 
     override fun hashCode() = 31 * corner.hashCode() + fullRadius.hashCode()
 }
 
-/** One raw recording per window. Both popup and activity coordinates resolve against the screen. */
-private class GlassRecording(private val layer: GraphicsLayer, private val downsample: GraphicsLayer) : Backdrop {
-    var coordinates: LayoutCoordinates? = null
-    var owner: Any? = null
-    private var ratio = 1f
-    private var ready = false
+internal class GlassSampleState {
+    data class Sample(val size: IntSize, val scale: Float, val fresh: Boolean = true)
+    private data class Source(val owner: Any, val size: IntSize)
+
+    private var source by mutableStateOf<Source?>(null)
+    var sample by mutableStateOf<Sample?>(null)
+        private set
+
+    fun bind(owner: Any, size: IntSize) {
+        val binding = Source(owner, size)
+        if (source == binding) return
+        sample = null
+        source = binding
+    }
+
+    fun owns(owner: Any) = source?.owner === owner
+
+    fun publish(owner: Any, size: IntSize, scale: Float) {
+        val binding = source ?: return
+        if (binding.owner === owner && binding.size == size) sample = Sample(size, scale)
+    }
+
+    fun pause(owner: Any) {
+        if (!owns(owner)) return
+        Snapshot.withoutReadObservation {
+            val last = sample
+            if (last?.fresh == true) sample = last.copy(fresh = false)
+        }
+    }
+
+    fun unbind(owner: Any): Boolean {
+        if (!owns(owner)) return false
+        sample = null
+        source = null
+        return true
+    }
+}
+
+/** One raw recording per scene. Both popup and activity coordinates resolve against the screen. */
+internal class GlassRecording(private val layer: GraphicsLayer, private val downsample: GraphicsLayer) : Backdrop {
+    private val capture = GlassSampleState()
+    private var coordinates by mutableStateOf<LayoutCoordinates?>(null, neverEqualPolicy())
+    private var lastScale = 1f
 
     override val isCoordinatesDependent: Boolean = true
 
-    fun DrawScope.recordSource(scale: Float, content: () -> Unit) {
+    fun position(token: Any, source: LayoutCoordinates) {
+        if (!source.isAttached) return
+        capture.bind(token, source.size)
+        coordinates = source
+    }
+
+    fun pause(token: Any) = capture.pause(token)
+
+    fun DrawScope.recordSource(token: Any, scale: Float, content: () -> Unit) {
+        if (!capture.owns(token)) {
+            content()
+            return
+        }
         layer.record { content() }
         drawLayer(layer)
         if (scale < 1f) {
@@ -112,34 +164,38 @@ private class GlassRecording(private val layer: GraphicsLayer, private val downs
                 (size.height * scale).roundToInt().coerceAtLeast(1))) {
                 withTransform({ scale(scale, scale, Offset.Zero) }) { drawLayer(layer) }
             }
-        } else if (ratio < 1f) {
+        } else if (lastScale < 1f) {
             // Drop the offscreen allocation when turning full-resolution sampling back on.
             downsample.record(size = IntSize(1, 1)) {}
         }
-        ratio = scale
-        ready = true
+        lastScale = scale
+        // Publish after recording both layers. Same-size recordings feed existing
+        // drawLayer references, so unchanged metadata must not dirty consumers again.
+        capture.publish(token, layer.size, scale)
     }
 
     fun clear(token: Any) {
-        if (owner !== token) return
-        owner = null
+        if (!capture.unbind(token)) return
         coordinates = null
-        ready = false
+        lastScale = 1f
         for (cached in listOf(layer, downsample)) {
             if (!cached.isReleased) cached.record(Density(1f), LayoutDirection.Ltr, IntSize(1, 1)) {}
         }
     }
 
     override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?, layerBlock: (GraphicsLayerScope.() -> Unit)?) {
+        // Even an empty draw must observe the sample so the first recording replays it.
+        val sample = capture.sample ?: return
         val source = this@GlassRecording.coordinates?.takeIf { it.isAttached } ?: return
         val target = coordinates?.takeIf { it.isAttached } ?: return
-        if (!ready || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) return
+        if (sample.size != source.size || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) return
         val origin = source.screenToLocal(target.localToScreen(Offset.Zero))
         val diagonal = source.screenToLocal(target.localToScreen(Offset(32f, 32f)))
         if (!origin.isSpecified || !diagonal.isSpecified) return
         val scaleX = (diagonal.x - origin.x) / 32f
         val scaleY = (diagonal.y - origin.y) / 32f
         if (scaleX <= .01f || scaleY <= .01f) return
+        val ratio = sample.scale
         withTransform({
             scale(1f / (scaleX * ratio), 1f / (scaleY * ratio), Offset.Zero)
             translate(-origin.x * ratio, -origin.y * ratio)
@@ -147,14 +203,15 @@ private class GlassRecording(private val layer: GraphicsLayer, private val downs
     }
 }
 
-private class GlassScene(val recording: GlassRecording?, val haze: HazeState?)
+internal class GlassScene(val recording: GlassRecording?, val haze: HazeState?)
 
-private val LocalGlassScene = staticCompositionLocalOf<GlassScene?> { null }
-internal val LocalGlassVisible = staticCompositionLocalOf { true }
+internal val LocalGlassScene = staticCompositionLocalOf<GlassScene?> { null }
+internal val LocalGlassMetricsVisible = staticCompositionLocalOf { true }
+internal val LocalGlassSampling = staticCompositionLocalOf<() -> Boolean> { { true } }
 private val LocalInlineGlass = staticCompositionLocalOf<GlassScene?> { null }
 
 @Composable
-internal fun GlassScene(inline: Boolean = false, enabled: Boolean = true, content: @Composable () -> Unit) {
+internal fun rememberGlassScene(enabled: Boolean = true): GlassScene {
     val runtime = LocalGlassController.current?.runtime
     val recording = if (enabled && runtime?.resumed == true && runtime.tier.usesBackdrop) {
         val layer = rememberGraphicsLayer()
@@ -162,8 +219,12 @@ internal fun GlassScene(inline: Boolean = false, enabled: Boolean = true, conten
         remember(layer, downsample) { GlassRecording(layer, downsample) }
     } else null
     val haze = if (enabled && runtime?.resumed == true && runtime.tier == GlassTier.Haze) rememberHazeState(blurEnabled = true) else null
-    val scene = remember(recording, haze) { GlassScene(recording, haze) }
-    CompositionLocalProvider((if (inline) LocalInlineGlass else LocalGlassScene) provides scene, content = content)
+    return remember(recording, haze) { GlassScene(recording, haze) }
+}
+
+@Composable
+internal fun GlassScene(inline: Boolean = false, enabled: Boolean = true, content: @Composable () -> Unit) {
+    CompositionLocalProvider((if (inline) LocalInlineGlass else LocalGlassScene) provides rememberGlassScene(enabled), content = content)
 }
 
 @Composable
@@ -178,15 +239,16 @@ internal fun Modifier.glassSource(enabled: Boolean = true, inline: Boolean = fal
         else -> 1f
     }
     val owner = remember { Any() }
+    val sampling = LocalGlassSampling.current
     DisposableEffect(recording, owner) { onDispose { recording.clear(owner) } }
-    return onGloballyPositioned { coordinates ->
-        recording.owner = owner
-        recording.coordinates = coordinates
-    }.drawWithContent {
-        if (size.width < 1f || size.height < 1f || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+    return onGloballyPositioned { recording.position(owner, it) }.drawWithContent {
+        if (!sampling() || size.width < 1f || size.height < 1f || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+            // Retain the last recording while the source is covered. The same
+            // layer can be refreshed before the glass above it fades back in.
+            recording.pause(owner)
             drawContent()
         } else {
-            with(recording) { recordSource(scale) { this@drawWithContent.drawContent() } }
+            with(recording) { recordSource(owner, scale) { this@drawWithContent.drawContent() } }
         }
     }
 }
@@ -269,8 +331,8 @@ private fun Modifier.trackGlassTouch(touch: GlassTouch) = pointerInput(touch) {
 private fun Modifier.glassMaterial(shape: Shape, role: GlassRole, live: Boolean, touch: GlassTouch, glow: () -> Float): Modifier {
     val controller = LocalGlassController.current
     val runtime = controller?.runtime ?: GlassRuntime()
-    val visible = LocalGlassVisible.current
-    val tier = if (visible && runtime.resumed) runtime.tier else GlassTier.Translucent
+    val measureFrames = LocalGlassMetricsVisible.current
+    val tier = if (runtime.resumed) runtime.tier else GlassTier.Translucent
     val scene = if (live) LocalGlassScene.current else LocalInlineGlass.current
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < .5f
@@ -283,7 +345,7 @@ private fun Modifier.glassMaterial(shape: Shape, role: GlassRole, live: Boolean,
         role == GlassRole.Control || role == GlassRole.Search -> colors.onSurface.copy(alpha = if (dark) .16f else .08f)
         else -> base.copy(alpha = if (dark) .93f else .95f)
     }
-    if (visible && controller != null) DisposableEffect(controller) {
+    if (measureFrames && controller != null) DisposableEffect(controller) {
         controller.surfaceOpened()
         onDispose { controller.surfaceClosed() }
     }
@@ -300,7 +362,18 @@ private fun Modifier.glassMaterial(shape: Shape, role: GlassRole, live: Boolean,
     val effect = when {
         raw != null -> {
             val liveRecording = raw is GlassRecording
-            drawBackdrop(raw, shape = { shape }, highlight = null, shadow = null, effects = {
+            val backdrop = if (liveRecording) {
+                val recording by rememberUpdatedState(raw)
+                remember {
+                    object : Backdrop {
+                        override val isCoordinatesDependent: Boolean = true
+                        override fun DrawScope.drawBackdrop(
+                            density: Density, coordinates: LayoutCoordinates?, layerBlock: (GraphicsLayerScope.() -> Unit)?,
+                        ) = with(recording) { drawBackdrop(density, coordinates, layerBlock) }
+                    }
+                }
+            } else raw
+            drawBackdrop(backdrop, shape = { shape }, highlight = null, shadow = null, effects = {
                 try {
                     if (liveRecording) {
                         if (tier == GlassTier.Full) vibrancy()

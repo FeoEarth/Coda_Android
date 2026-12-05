@@ -87,7 +87,7 @@ internal fun CollectionScreen(
     val inset = catalogInset(wide)
     MaterialTheme(colorScheme = if (appearance.dark) CodaNight else CodaDay) {
         val colors = MaterialTheme.colorScheme
-        GlassScene(inline = true, enabled = current && !wide && LocalGlassVisible.current) {
+        GlassScene(inline = true, enabled = current && !wide) {
             Surface(modifier, color = colors.background, contentColor = colors.onBackground) {
                 Box {
                     if (!wide) DetailBackdrop(appearance, Modifier.fillMaxSize().glassSource(inline = true))
