@@ -373,7 +373,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             }
             SharedTransitionLayout(Modifier.fillMaxSize()) {
                 val sharedScope = this
-                val shared = remember(sharedScope, playerTransition, playerMotion, sidebar, dockAvailable, style) {
+                val shared = remember(sharedScope, playerTransition, playerMotion, sidebar, dockAvailable, style, window) {
                     PlayerSharedLayout(sharedScope, playerTransition, playerMotion, sidebar, dockAvailable, style)
                 }
                 CompositionLocalProvider(
@@ -513,6 +513,14 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                             expanded = false
                             openCollection(entry)
                         }) { expanded = false }
+                }
+                if (shared.movesCoverFromDock) {
+                    model.current?.let { track ->
+                        PlayerCoverOverlay(track, shared.cover,
+                            Modifier.renderInSharedTransitionScopeOverlay(zIndexInOverlay = 3f),
+                            open = { playerMotion.frame.open }, sink = { playerMotion.frame.sink },
+                            dockOrigin = { playerMotion.dock?.takeIf { it.fits(window) }?.bounds?.topLeft })
+                    }
                 }
                 if (mainPresentationsEnabled) {
                     CompositionLocalProvider(LocalGlassScene provides if (playerExpanded) playerGlass else browseGlass) {

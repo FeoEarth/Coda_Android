@@ -31,7 +31,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -138,11 +137,12 @@ private fun PlayerMiniSurface(shared: PlayerSharedLayout, minimumHeight: Dp, con
                     if (motion.frame.open >= .72f) 0f else 1f
                 } else 1f - playerBlend(motion.frame.open, .04f, .55f)
             }, shape = shape) {
-                Box(with(shared) { Modifier.fillMaxWidth().clip(shape).keepEndpointSize() }.graphicsLayer {
+                Box(with(shared) { Modifier.fillMaxWidth().clip(shape).keepEndpointSize() }
+                    .onGloballyPositioned { shared.cover.dockViewport = it }.graphicsLayer {
                     alpha = 1f - playerBlend(motion.frame.open, .04f, .51f)
                 }) {
-                    CompositionLocalProvider(LocalPlayerCoverTransition provides PlayerCoverTransition(shared, visibility, full = false),
-                        content = content)
+                    CompositionLocalProvider(LocalCoverEndpoint provides if (shared.movesCoverFromDock)
+                        CoverEndpoint(shared.cover, CoverSlot.Mini) else null, content = content)
                 }
             }
         }
@@ -156,15 +156,13 @@ private fun DockTrackSummary(
     val colors = MaterialTheme.colorScheme
     val radius = if (capsule) 6.dp else 7.dp
     val shape = if (capsule) ContinuousArtworkShape(radius) else RoundedCornerShape(radius)
-    val artwork = Modifier.size(40.dp).then(if (capsule) Modifier.shadow(
-        4.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = .15f), spotColor = Color.Black.copy(alpha = .15f),
-    ) else Modifier)
+    val artwork = Modifier.size(40.dp)
     Row(modifier.onGloballyPositioned {
         if (!motion.moving) motion.dockSummary = Rect(it.positionInRoot(), it.size.toSize())
     }.clickable(enabled = track != null, onClickLabel = "打开正在播放", onClick = openPlayer)
         .padding(start = if (capsule) 4.dp else 0.dp)
         .padding(vertical = if (capsule) 6.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (track != null) PlayerCoverImage(track, artwork, radius, 128, continuous = capsule)
+        if (track != null) PlayerCoverImage(track, artwork, radius, 128, continuous = capsule, shadow = if (capsule) 4.dp else 0.dp)
         else Box(artwork.background(colors.surfaceVariant, shape),
             contentAlignment = Alignment.Center) {
             Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))

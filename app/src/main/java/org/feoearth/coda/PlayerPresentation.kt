@@ -25,10 +25,7 @@ import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,7 +58,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import coil3.request.ImageRequest
 import kotlin.math.abs
 
 /** The gesture surface stays in window coordinates while its child transforms. */
@@ -142,7 +138,8 @@ internal class PlayerSharedLayout(
     val scope: SharedTransitionScope, val transition: Transition<Boolean>, val motion: PlayerSharedMotion,
     val tablet: Boolean, val hasDock: Boolean, val style: PlayerMotionStyle,
 ) {
-    var fullCoverRadius by mutableStateOf(12.dp)
+    val cover = PlayerCoverAnchors()
+    val movesCoverFromDock get() = hasDock && style.artworkMoves
     val usesSharedBounds get() = hasDock && style != PlayerMotionStyle.Desktop
 
     private val corner = object : CornerSize {
@@ -165,48 +162,6 @@ internal class PlayerSharedLayout(
     }
 
     fun Modifier.keepEndpointSize(): Modifier = if (!usesSharedBounds) this else with(scope) { skipToLookaheadSize() }
-}
-
-@OptIn(ExperimentalSharedTransitionApi::class)
-internal class PlayerCoverTransition(val layout: PlayerSharedLayout, val visibility: AnimatedVisibilityScope, val full: Boolean)
-
-internal val LocalPlayerCoverTransition = compositionLocalOf<PlayerCoverTransition?> { null }
-
-/** Only the image goes into the shared overlay. Its click target and shadow stay in the endpoint. */
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-internal fun PlayerCoverImage(
-    track: Track, modifier: Modifier, radius: Dp, pixels: Int, continuous: Boolean,
-    presentation: PlayerCoverTransition? = LocalPlayerCoverTransition.current,
-) {
-    if (presentation == null || !presentation.layout.hasDock || !presentation.layout.style.artworkMoves) {
-        Artwork(track, modifier, radius, pixels, continuous = continuous)
-    } else {
-        val layout = presentation.layout
-        val smallRadius = if (layout.tablet) 7.dp else 6.dp
-        if (presentation.full) SideEffect { layout.fullCoverRadius = radius }
-        val context = LocalContext.current
-        val otherPixels = if (presentation.full) 128 else 768
-        val request = remember(context, track.artwork, pixels, otherPixels) {
-            track.artwork?.let { url ->
-                ImageRequest.Builder(context)
-                    .data(coverUrl(url, pixels))
-                    .memoryCacheKey("player/$pixels/$url")
-                    .placeholderMemoryCacheKey("player/$otherPixels/$url")
-                    .build()
-            }
-        }
-        val shared = with(layout.scope) {
-            modifier.sharedElement(rememberSharedContentState("now-playing-cover:${track.id}"), presentation.visibility,
-                boundsTransform = layout.motion.boundsTransform, zIndexInOverlay = 3f)
-        }
-        Artwork(track, shared.drawWithCache {
-            val open = layout.motion.frame.open
-            val corner = smallRadius + (layout.fullCoverRadius - smallRadius) * open
-            val path = ContinuousArtworkShape(corner).createOutline(size, layoutDirection, this).path
-            onDrawWithContent { clipPath(path) { this@onDrawWithContent.drawContent() } }
-        }, 0.dp, pixels, imageRequest = request)
-    }
 }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -295,11 +250,9 @@ internal fun PlayerPresentation(
                 { if (shared.hasDock) playerBlend(motion.frame.open, if (shared.style.artworkMoves) .48f else .56f, .95f)
                     else motion.frame.open }
             }
-            CompositionLocalProvider(LocalPlayerCoverTransition provides PlayerCoverTransition(shared, visibility, full = true)) {
-                PlayerScreen(model, controlsEnabled, motion.moving, close, onNeteaseLogin, openCollection,
-                    modifier = surface,
-                    viewport = viewport, backgroundOpacity = backgroundAlpha, foregroundOpacity = foregroundAlpha)
-            }
+            PlayerScreen(model, controlsEnabled, motion.moving, close, onNeteaseLogin, openCollection,
+                modifier = surface, viewport = viewport, backgroundOpacity = backgroundAlpha,
+                foregroundOpacity = foregroundAlpha, cover = shared.cover, globalCover = shared.movesCoverFromDock)
             if (!controlsEnabled) {
                 Box(Modifier.matchParentSize().pointerInput(expanded) {
                     if (expanded) awaitPointerEventScope { while (true) awaitPointerEvent() }
