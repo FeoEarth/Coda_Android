@@ -10,6 +10,9 @@
 
 目前仍处于 Beta 阶段，支持 Android 8.0（API 26）及以上版本。
 
+最低运行Android版本 : Android8.0(API26)
+推荐运行Android版本 : Android13.0+(API33+)
+
 前往 [Releases](https://github.com/FeoEarth/Coda_Android/releases) 下载 APK 即可。部分功能仍在移植中，不同音乐平台的支持程度也有所不同。
 
 ## 功能
