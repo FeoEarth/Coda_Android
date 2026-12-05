@@ -41,17 +41,6 @@ APK 输出至 `app/build/outputs/apk/debug/`。
 ./gradlew :app:lintDebug :app:testDebugUnitTest
 ```
 
-## Debug 测试包
-
-开发中的测试构建统一使用 [Debug Release](https://github.com/FeoEarth/Coda_Android/releases/tag/debug) 分发，不通过临时文件链接交付。
-
-- 固定标签 `debug`、标题 `Debug`，标记为 Pre-release，不设为 Latest，发行说明始终留空。仅在首次不存在时创建，后续复用同一个 Release。
-- 每次交付前提交与 APK 对应的源码，将 `debug` 标签更新至该构建对应的提交（仅允许移动此测试标签）。保持调试签名一致。
-- APK 固定命名为 `Coda-Android-debug.apk`，校验完整性后使用 `gh release upload debug Coda-Android-debug.apk --repo FeoEarth/Coda_Android --clobber` 覆盖同名附件。上传后核对附件及大小。
-- 不新增其他测试 Release，不修改正式版本、正式发行标签或仓库可见性。
-
-固定下载地址：[Coda-Android-debug.apk](https://github.com/FeoEarth/Coda_Android/releases/download/debug/Coda-Android-debug.apk)。对应源码见 [`debug` 标签](https://github.com/FeoEarth/Coda_Android/tree/debug)；分发时须确保接收者能够获取对应源码及必要构建文件。链接在首次测试包上传后可用。
-
 ## 免责声明
 
 - 本项目是非官方客户端，与各音乐平台及原版 Coda 的官方发行方不存在隶属或授权合作关系。
