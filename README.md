@@ -53,6 +53,8 @@ APK 输出至 `app/build/outputs/apk/debug/`。
 
 感谢 [Wow-CaiCai](https://github.com/Wow-CaiCai) 及 [Coda](https://github.com/Wow-CaiCai/Coda) 的所有贡献者。Android 版最初基于 [Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd) 移植，由 [FeoEarth](https://github.com/FeoEarth) 自 2026 年起开发和维护，与原项目的官方发行版无关。
 
+[Coda v0.1.5](https://github.com/Wow-CaiCai/Coda)正在移植进程中
+
 ## 第三方组件
 
 ### Android 依赖
