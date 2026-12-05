@@ -19,6 +19,15 @@ internal data class SavedMusicAccount(
 internal class AccountVault(context: Context) {
     private val preferences = context.getSharedPreferences("account-vault", Context.MODE_PRIVATE)
 
+    fun signerAccessToken(endpoint: String): String? = synchronized(ACCOUNT_KEY) {
+        read("qishui-signer-access")?.takeIf { it.string("endpoint") == endpoint }?.string("token")
+    }
+
+    fun storeSignerAccessToken(endpoint: String, token: String?) = synchronized(ACCOUNT_KEY) {
+        if (token == null) check(preferences.edit().remove("qishui-signer-access").commit())
+        else storePayload("qishui-signer-access", JSONObject().put("token", token).put("endpoint", endpoint))
+    }
+
     fun load(): Map<String, String> = providerSession(MusicProvider.Netease)
 
     fun profile(): NeteaseAccount? = synchronized(ACCOUNT_KEY) {
@@ -83,6 +92,12 @@ internal class AccountVault(context: Context) {
     fun updateQQSession(previous: Map<String, String>, renewed: Map<String, String>): Boolean = synchronized(ACCOUNT_KEY) {
         if (providerSession(MusicProvider.QQ) != previous) return@synchronized false
         storeProvider(MusicProvider.QQ, renewed)
+        true
+    }
+
+    fun updateQishuiSession(previous: Map<String, String>, renewed: Map<String, String>): Boolean = synchronized(ACCOUNT_KEY) {
+        if (previous["userid"] != renewed["userid"] || providerSession(MusicProvider.Qishui) != previous) return@synchronized false
+        storeProvider(MusicProvider.Qishui, renewed)
         true
     }
 

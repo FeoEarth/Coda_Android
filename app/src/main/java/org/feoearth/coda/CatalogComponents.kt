@@ -194,10 +194,11 @@ internal fun LazyListScope.catalogGrid(
 @Composable
 internal fun CatalogTrackShelf(
     tracks: List<Track>, model: CodaModel, wide: Boolean, rowsPerColumn: Int = 7, fixedColumnWidth: Dp? = null,
-    searchVersions: Map<String, List<Track>>? = null, showDividers: Boolean = true,
+    searchVersions: Map<String, List<Track>>? = null, showDividers: Boolean = true, aggregateSearch: Boolean = false,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val inset = catalogInset(wide) - 12.dp
+    val playbackIntent = if (aggregateSearch) PlaybackIntent.Aggregate else PlaybackIntent.Normal
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val available = maxWidth - inset * 2
         val columnWidth = when {
@@ -215,8 +216,8 @@ internal fun CatalogTrackShelf(
                 val end = (first + rowsPerColumn).coerceAtMost(tracks.size)
                 Column(Modifier.width(columnWidth.coerceAtLeast(1.dp))) {
                     for (index in first until end) {
-                        TrackRow(tracks[index], model, { model.play(tracks, index) }, libraryStyle = true,
-                            searchVersions = searchVersions?.get(tracks[index].id).orEmpty().takeIf { searchVersions != null })
+                        TrackRow(tracks[index], model, { model.play(tracks, index, intent = playbackIntent) }, libraryStyle = true,
+                            playbackIntent = playbackIntent, searchVersions = searchVersions?.get(tracks[index].id).orEmpty().takeIf { searchVersions != null })
                         if (showDividers && index + 1 < end) CatalogTrackDivider()
                     }
                 }
@@ -230,8 +231,9 @@ internal fun LazyListScope.catalogTrackList(
     tracks: List<Track>, model: CodaModel, width: Dp, wide: Boolean, remove: ((Track) -> Unit)? = null,
     ranks: Map<String, ChartRank> = emptyMap(),
     source: Long = 0,
-    searchVersions: Map<String, List<Track>>? = null,
+    searchVersions: Map<String, List<Track>>? = null, aggregateSearch: Boolean = false,
 ) {
+    val playbackIntent = if (aggregateSearch) PlaybackIntent.Aggregate else PlaybackIntent.Normal
     val columns = if (wide && width >= 700.dp) 2 else 1
     val rows = (tracks.size + columns - 1) / columns
     val inset = catalogInset(wide) - 12.dp
@@ -242,8 +244,8 @@ internal fun LazyListScope.catalogTrackList(
                 val track = tracks.getOrNull(index)
                 if (track == null) Spacer(Modifier.weight(1f))
                 else Column(Modifier.weight(1f)) {
-                    TrackRow(track, model, { model.play(tracks, index, source) },
-                        remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true,
+                    TrackRow(track, model, { model.play(tracks, index, source, playbackIntent) },
+                        playbackIntent = playbackIntent, remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true,
                         rank = ranks[track.id], searchVersions = searchVersions?.get(track.id).orEmpty().takeIf { searchVersions != null })
                     if (row + 1 < rows && index + 1 < tracks.size) CatalogTrackDivider()
                 }

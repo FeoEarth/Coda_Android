@@ -2,33 +2,57 @@ package org.feoearth.coda
 
 import java.io.IOException
 
+internal data class PlaybackAccount(val id: String?, val credentialFingerprint: String) {
+    // QQPlayback retries a verified renewal itself. The same account can return the renewed revision.
+    fun acceptsResolution(provider: MusicProvider?, current: PlaybackAccount) =
+        this == current || provider == MusicProvider.QQ && id != null && id == current.id
+}
+
 internal object PlaybackStreams {
-    fun accountScope(provider: MusicProvider?): String? = when (provider) {
-        MusicProvider.Netease -> Netease.activeAccountID?.toString()
-        MusicProvider.QQ -> QQCredential.parse(QQMusic.credentials)?.id
-        MusicProvider.Kugou -> Kugou.credentials["userid"]
-        MusicProvider.Bodian -> Bodian.credentials["userid"]
-        MusicProvider.Qishui -> Qishui.credentials["userid"]
-        null -> null
+    fun accountScope(provider: MusicProvider?): String? = accountRevision(provider).id
+
+    fun accountRevision(provider: MusicProvider?): PlaybackAccount {
+        val credentials = when (provider) {
+            MusicProvider.Netease -> Netease.session
+            MusicProvider.QQ -> QQMusic.credentials
+            MusicProvider.Kugou -> Kugou.credentials
+            MusicProvider.Bodian -> Bodian.credentials
+            MusicProvider.Qishui -> Qishui.credentials
+            null -> emptyMap()
+        }
+        val (id, token) = when (provider) {
+            MusicProvider.Netease -> Netease.activeAccountID?.toString() to credentials["MUSIC_U"]
+            MusicProvider.QQ -> QQCredential.parse(credentials)?.let { it.id to it.key } ?: (null to null)
+            MusicProvider.Kugou, MusicProvider.Bodian -> credentials["userid"] to credentials["token"]
+            MusicProvider.Qishui -> qishuiSessionIdentity(credentials)
+            null -> null to null
+        }
+        val fingerprint = token?.let { value ->
+            java.util.Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
+        }.orEmpty()
+        return PlaybackAccount(id, fingerprint)
     }
 
     fun resolve(
         origin: PlaybackOrigin, quality: AudioQuality, highest: Boolean, lx: LxSource, qishuiCache: QishuiAudioCache,
         output: AudioOutputCapabilities = PlaybackOutput.current, rejected: RejectedAudio = RejectedAudio(),
     ): ResolvedPlayback {
+        val started = System.nanoTime()
         val track = origin.track
         val id = track.id.substringAfter(':', track.id)
         if (origin.attempt == PlaybackAttempt.Custom) {
+            val script = origin.scriptId ?: throw TrackUnavailable()
             val order = AudioQualityPolicy.order(null, quality, highest)
             val choices = AudioCandidates(order, rejected)
             for (tier in order) {
-                if ("lx/${tier.wire}" in rejected.variants) continue
+                if ("lx/$script/${tier.wire}" in rejected.variants) continue
                 choices.offer(choices.tryResource {
-                    lx.audioResource(track, tier, exact = true)?.copy(tierCode = "lx/${tier.wire}")
+                    lx.audioResource(script, track, tier, exact = true)?.copy(tierCode = "lx/$script/${tier.wire}")
                 }, fallback = tier == AudioQuality.Standard)
                 if (choices.canStop(tier)) break
             }
-            return ResolvedPlayback(origin, choices.result(), accepted = order)
+            val audio = choices.result()
+            return ResolvedPlayback(origin, audio.copy(responseMs = (System.nanoTime() - started) / 1_000_000), accepted = order)
         }
         val (audio, referer) = when (track.playbackProvider) {
             MusicProvider.Netease -> {
@@ -46,24 +70,25 @@ internal object PlaybackStreams {
             MusicProvider.Bodian ->
                 Bodian.audioResource(id, track.providerToken, quality, track.duration, highest, rejected) to "https://bodian-oia.kuwo.cn/"
             MusicProvider.Qishui ->
-                Qishui.audioResource(id, quality, qishuiCache::prepare, highest, rejected, track.duration) to "https://qishui.douyin.com/"
+                QishuiPlayback.resolve(id, quality, highest, qishuiCache, rejected, track.duration) to "https://qishui.douyin.com/"
             null -> throw TrackUnavailable()
         }
         val accepted = AudioQualityPolicy.order(track.playbackProvider, quality, highest).takeUnless { audio.preview }
-        return ResolvedPlayback(origin, audio, referer, accepted = accepted)
+        return ResolvedPlayback(origin, audio.copy(responseMs = audio.responseMs ?: (System.nanoTime() - started) / 1_000_000), referer, accepted = accepted)
     }
 
-    fun options(origin: PlaybackOrigin, lx: LxSource, output: AudioOutputCapabilities): List<DetectedQuality> {
+    fun options(origin: PlaybackOrigin, lx: LxSource, qishuiCache: QishuiAudioCache, output: AudioOutputCapabilities): List<DetectedQuality> {
         if (origin.local) return emptyList()
         val track = origin.track
         val id = track.id.substringAfter(':', track.id)
         if (origin.attempt == PlaybackAttempt.Custom) {
-            return probeOptions(AudioQualityPolicy.basic) { lx.audioResource(track, it, exact = true) }
+            val script = origin.scriptId ?: return emptyList()
+            return probeOptions(AudioQualityPolicy.basic) { lx.audioResource(script, track, it, exact = true) }
         }
         return when (track.playbackProvider) {
             MusicProvider.Netease -> Netease.qualityOptions(id.toLong(), output, track.duration)
             MusicProvider.QQ -> QQPlayback.options(track)
-            MusicProvider.Qishui -> Qishui.qualityOptions(id, track.duration)
+            MusicProvider.Qishui -> QishuiPlayback.options(id, track.duration, qishuiCache)
             MusicProvider.Kugou -> Kugou.qualityOptions(track)
             MusicProvider.Bodian -> Bodian.qualityOptions(id, track.providerToken, track.duration)
             null -> emptyList()

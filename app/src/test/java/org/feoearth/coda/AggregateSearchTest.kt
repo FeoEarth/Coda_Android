@@ -146,6 +146,39 @@ class AggregateSearchTest {
         assertEquals("qishui:100", song.tracks.single().id)
     }
 
+    @Test fun selectedPlatformPreservesExactRowsAndCursorsAcrossScopeChanges() = runBlocking {
+        val calls = mutableListOf<Pair<MusicProvider, Int?>>()
+        val a = song("123")
+        val b = a.copy(id = "124")
+        val c = a.copy(id = "125")
+        val search = AggregateSearch(this, { listOf(MusicProvider.Netease, MusicProvider.QQ) }, fetch = { platform, _, _, offset ->
+            calls += platform to offset
+            when {
+                platform == MusicProvider.QQ -> CatalogResults()
+                offset == null -> CatalogResults(listOf(a, b), nextOffset = 20)
+                offset == 20 -> CatalogResults(listOf(a), nextOffset = 40)
+                else -> CatalogResults(listOf(c))
+            }
+        })
+        try {
+            search.select(MusicProvider.Netease)
+            search.search("晴天", CatalogKind.Songs)
+            eventually { search.result("晴天", CatalogKind.Songs).data?.tracks == listOf(a, b) }
+            search.select(null)
+            search.search("晴天", CatalogKind.Songs)
+            eventually { search.result("晴天", CatalogKind.Songs).data?.tracks == listOf(a) }
+            search.select(MusicProvider.Netease)
+            assertEquals(listOf(a, b), search.result("晴天", CatalogKind.Songs).data?.tracks)
+            search.more("晴天", CatalogKind.Songs)
+            eventually { (MusicProvider.Netease to 20) in calls && !search.result("晴天", CatalogKind.Songs).loadingMore }
+            search.more("晴天", CatalogKind.Songs)
+            eventually { search.result("晴天", CatalogKind.Songs).data?.tracks == listOf(a, b, c) }
+            assertEquals(2, calls.count { it == (MusicProvider.Netease to null) })
+        } finally {
+            search.clear()
+        }
+    }
+
     private suspend fun eventually(check: () -> Boolean) = withTimeout(2000) {
         while (!check()) delay(1)
     }

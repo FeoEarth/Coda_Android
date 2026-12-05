@@ -47,6 +47,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -63,20 +64,26 @@ private const val ATTEMPT_KEY = "coda-attempt"
 private const val RESOURCE_KEY = "coda-resource"
 private val platformSchemes = setOf(NETEASE_SCHEME, QQ_SCHEME, QISHUI_SCHEME, KUGOU_SCHEME, BODIAN_SCHEME)
 private const val TRACK_KEY = "coda.track"
+private const val PLAYBACK_INTENT = "coda.source.intent"
 internal const val PREVIEW_KEY = "coda.preview"
 private const val LIBRARY_ROOT = "coda.library"
 internal const val SLEEP_TIMER = "coda.sleep.timer"
 internal const val MIX_AUDIO = "coda.audio.mix"
 internal const val SWITCH_AUDIO_QUALITY = "coda.audio.quality"
+internal const val SWITCH_PLAYBACK_SOURCE = "coda.audio.source"
+internal const val PROBE_PLAYBACK_SOURCES = "coda.audio.source.options"
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal fun Track.mediaItem(): MediaItem = mediaItem(PlaybackAttempt.Official)
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-internal fun Track.mediaItemFrom(source: Long): MediaItem = mediaItem(PlaybackAttempt.Official, source)
+internal fun Track.mediaItemFrom(source: Long, intent: PlaybackIntent = PlaybackIntent.Normal): MediaItem =
+    mediaItem(PlaybackAttempt.Official, source, intent)
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-private fun Track.mediaItem(attempt: PlaybackAttempt, playbackSource: Long = 0): MediaItem {
+private fun Track.mediaItem(attempt: PlaybackAttempt, playbackSource: Long = 0,
+    intent: PlaybackIntent = PlaybackIntent.Normal,
+): MediaItem {
     val resourceId = UUID.randomUUID().toString()
     val originalUri = when {
         localUri != null -> Uri.parse(localUri)
@@ -105,11 +112,12 @@ private fun Track.mediaItem(attempt: PlaybackAttempt, playbackSource: Long = 0):
             putString(TRACK_KEY, toJson().toString())
             putBoolean(PREVIEW_KEY, attempt == PlaybackAttempt.Preview)
             putLong(PLAYBACK_SOURCE_ID, playbackSource)
+            putString(PLAYBACK_INTENT, intent.name)
             putString(RESOURCE_KEY, resourceId)
         })
         .build()
     return MediaItem.Builder().setMediaId(id).setUri(source).setMediaMetadata(metadata)
-        .setCustomCacheKey(toJson().put(RESOURCE_KEY, resourceId).toString()).build()
+        .setCustomCacheKey(toJson().put(RESOURCE_KEY, resourceId).put(PLAYBACK_INTENT, intent.name).toString()).build()
 }
 
 private fun Uri.playbackAttempt(): PlaybackAttempt {
@@ -119,6 +127,11 @@ private fun Uri.playbackAttempt(): PlaybackAttempt {
 
 internal fun MediaItem.track(): Track? = mediaMetadata.extras?.getString(TRACK_KEY)
     ?.let { runCatching { Track.fromJson(JSONObject(it)) }.getOrNull() }
+
+internal fun MediaItem.playbackIntent(): PlaybackIntent = playbackIntent(mediaMetadata.extras?.getString(PLAYBACK_INTENT))
+
+private fun playbackIntent(value: String?): PlaybackIntent =
+    PlaybackIntent.entries.firstOrNull { it.name == value } ?: PlaybackIntent.Normal
 
 internal fun MediaItem.playbackResourceId(): String? = mediaMetadata.extras?.getString(RESOURCE_KEY)
 
@@ -150,17 +163,29 @@ class PlaybackService : MediaLibraryService() {
     private val spectrum = PlaybackSpectrum()
     private lateinit var player: ExoPlayer
     private var historyReporter: NeteaseHistoryReporter? = null
+    private var qishuiHistory: QishuiHistoryReporter? = null
     private lateinit var library: Library
     private lateinit var audioCache: StreamingAudioCache
     private lateinit var qishuiAudio: QishuiAudioCache
     private lateinit var lx: LxSource
     private lateinit var routes: PlaybackRouteMonitor
+    private lateinit var routing: PlaybackRouting
+    private lateinit var sourceOptions: PlaybackSourceOptions
     private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val resolved = LinkedHashMap<String, ResolvedPlayback>(32, .75f, true)
     private val prepared = LinkedHashMap<String, ResolvedPlayback>()
-    private data class StreamRecovery(val rejected: RejectedAudio = RejectedAudio(), val refreshed: Boolean = false)
+    private data class StreamRecovery(
+        val target: PlaybackOrigin? = null, val rejected: Map<PlaybackOrigin, RejectedAudio> = emptyMap(),
+        val refreshed: Set<PlaybackOrigin> = emptySet(), val exhausted: Set<PlaybackOrigin> = emptySet(),
+        val retriedUnresolved: Boolean = false,
+    )
     private val streamRecovery = android.util.LruCache<String, StreamRecovery>(64)
     private var qualityJob: Job? = null
+    private var sourceProbe: Job? = null
+    private var autoPreference: Job? = null
+    private var lastAutoItem: Pair<Int, String>? = null
+    private var authorizedOfficial: Pair<String, ResolvedPlayback>? = null
+    private val blockedShortMedia = android.util.LruCache<String, Boolean>(32)
     private var qualityOwner: String? = null
     private var qualityReplacement: Pair<String, CompletableDeferred<Boolean>>? = null
     private var destroying = false
@@ -173,6 +198,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        ThirdPartyServices.configure(this)
         library = Library(this)
         val vault = AccountVault(this)
         Netease.configure(this)
@@ -190,10 +216,18 @@ class PlaybackService : MediaLibraryService() {
         QQMusic.credentials = vault.providerSession(MusicProvider.QQ)
         Netease.session = vault.load()
         Netease.activeAccountID = vault.profile()?.id
-        lx = LxSource(this)
-        qishuiAudio = QishuiAudioCache(cacheDir)
+        lx = LxSource.obtain(this)
+        qishuiAudio = QishuiAudioCache.obtain(cacheDir)
         audioCache = StreamingAudioCache.obtain(this)
         routes = PlaybackRouteMonitor(this, handler)
+        routing = PlaybackRouting(
+            platformOrder = { readPlatformDirectory(library.preferences).order },
+            usable = { it !in readPlatformDirectory(library.preferences).disabled },
+            preferred = { readPlatformDirectory(library.preferences).guestEnabled(it) || PlaybackStreams.accountScope(it) != null },
+        ) { origin, preference, rejected ->
+            PlaybackStreams.resolve(origin, preference.quality, preference.highest, lx, qishuiAudio, rejected = rejected)
+        }
+        sourceOptions = PlaybackSourceOptions(routing, lx, qishuiAudio)
         PlayerQuality.state.value = PlaybackQualityState()
         val http = OkHttpDataSource.Factory(LxSource.mediaHttpClient).setUserAgent("Coda Android")
         val source = ResolvingDataSource.Factory(audioCache.factory(DefaultDataSource.Factory(this, http)), ::resolvePlayback)
@@ -225,11 +259,19 @@ class PlaybackService : MediaLibraryService() {
         )
         session = MediaLibrarySession.Builder(this, player, SessionCallback()).setSessionActivity(pending).build()
         val tracks = library.tracks("queue")
+        val variants = runCatching { JSONObject(library.preferences.getString("queue-versions", "{}").orEmpty()) }.getOrNull()
         if (tracks.isNotEmpty()) {
+            tracks.forEach { track ->
+                val matches = variants?.optJSONArray(track.id).objects().map(Track::fromJson)
+                if (matches.isNotEmpty()) playbackVersions.remember(track, matches, aggregate = true)
+            }
             val index = library.preferences.getInt("queue-index", 0).coerceIn(tracks.indices)
             val position = library.preferences.getLong("queue-position", 0L).coerceAtLeast(0L)
             val origins = library.preferences.getString("queue-sources", "").orEmpty().split(',')
-            player.setMediaItems(tracks.mapIndexed { slot, track -> track.mediaItemFrom(origins.getOrNull(slot)?.toLongOrNull() ?: 0) },
+            val intents = library.preferences.getString("queue-intents", "").orEmpty().split(',')
+            player.setMediaItems(tracks.mapIndexed { slot, track ->
+                track.mediaItemFrom(origins.getOrNull(slot)?.toLongOrNull() ?: 0, playbackIntent(intents.getOrNull(slot)))
+            },
                 index, position)
         }
         PlaybackSpectrumSource.selectTrack(player.currentMediaItem?.track()?.id)
@@ -248,7 +290,7 @@ class PlaybackService : MediaLibraryService() {
                     return
                 }
                 if (error is ExoPlaybackException && (error.type == ExoPlaybackException.TYPE_SOURCE || isAudioFormatError(error))) {
-                    recoverPlayback(error, lx)
+                    recoverPlayback(error)
                 }
             }
 
@@ -256,6 +298,10 @@ class PlaybackService : MediaLibraryService() {
                 if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY,
                         Player.EVENT_TRACKS_CHANGED, Player.EVENT_PLAYER_ERROR)) PlaybackSpectrumSource.invalidate()
                 val itemId = player.currentMediaItem?.playbackResourceId()
+                if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) &&
+                    lastAutoItem != (player.currentMediaItemIndex to player.currentMediaItem?.mediaId)) {
+                    autoPreference?.cancel()
+                }
                 if (qualityReplacement == null && qualityOwner != null && itemId != qualityOwner) qualityJob?.cancel()
                 if (events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
                         Player.EVENT_TRACKS_CHANGED, Player.EVENT_TIMELINE_CHANGED, Player.EVENT_PLAYER_ERROR)) {
@@ -266,7 +312,10 @@ class PlaybackService : MediaLibraryService() {
                     else if (itemId == id && player.playbackState == Player.STATE_READY) {
                         val actual = PlayerQuality.state.value.served?.quality
                         val stream = synchronized(resolved) { resolved[id] }
-                        completed.complete(actual == null || stream?.accepted?.contains(actual) != false)
+                        val expected = stream?.origin?.track?.duration ?: 0
+                        val complete = stream != null && !stream.audio.preview &&
+                            (expected <= 0 || player.duration <= 0 || PlaybackDuration.matches(expected, player.duration))
+                        completed.complete(complete && (actual == null || stream?.accepted?.contains(actual) != false))
                     }
                 }
                 if (events.containsAny(
@@ -283,7 +332,25 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         })
-        historyReporter = NeteaseHistoryReporter(this, player)
+        historyReporter = NeteaseHistoryReporter(this, player, ::reportableAudio)
+        qishuiHistory = QishuiHistoryReporter(library.preferences, player, ::reportableAudio)
+        playbackScope.launch {
+            lx.sources.collect {
+                val resourceId = player.currentMediaItem?.playbackResourceId() ?: return@collect
+                val stream = synchronized(resolved) { resolved[resourceId] } ?: return@collect
+                val script = stream.origin.scriptId ?: return@collect
+                if (runCatching { lx.checkAddress(script, stream.audio.url) }.isFailure) {
+                    val item = player.currentMediaItem ?: return@collect
+                    val track = item.track() ?: return@collect
+                    qualityJob?.cancel()
+                    val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0
+                    val position = player.contentPosition.coerceAtLeast(0L)
+                    val playing = player.playWhenReady
+                    player.stop()
+                    loadReplacement(player.currentMediaItemIndex, track.mediaItem(PlaybackAttempt.Official, source, item.playbackIntent()), position, playing)
+                }
+            }
+        }
         playbackScope.launch {
             var previous = PlaybackOutput.current
             PlaybackOutput.updates.collect { output ->
@@ -306,13 +373,14 @@ class PlaybackService : MediaLibraryService() {
         val stream = synchronized(resolved) { resolved[item.playbackResourceId()] } ?: return
         val preferred = playbackPreference()
         val order = AudioQualityPolicy.order(track.playbackProvider, preferred.quality, preferred.highest)
-        val changed = stream.preference != preferred || stream.account != PlaybackStreams.accountScope(track.playbackProvider)
-        val fallenBack = stream.origin.attempt != PlaybackAttempt.Official || stream.audio.quality != order.first()
+        val changed = stream.preference != preferred ||
+            stream.accountRevision != PlaybackStreams.accountRevision(stream.origin.track.playbackProvider)
+        val fallenBack = stream.origin.attempt == PlaybackAttempt.Official && stream.audio.quality != order.first()
         if (!changed && (!fallenBack || !hasNetwork())) return
         handler.post {
             if (player.currentMediaItem !== item || qualityJob?.isActive == true) return@post
             val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0
-            loadReplacement(player.currentMediaItemIndex, track.mediaItem(PlaybackAttempt.Official, source),
+            loadReplacement(player.currentMediaItemIndex, track.mediaItem(PlaybackAttempt.Official, source, item.playbackIntent()),
                 player.contentPosition.coerceAtLeast(0L), player.playWhenReady)
         }
     }
@@ -349,6 +417,7 @@ class PlaybackService : MediaLibraryService() {
         }
         val track = document?.let { runCatching { Track.fromJson(it) }.getOrNull() } ?: throw TrackUnavailable()
         val attempt = request.uri.playbackAttempt()
+        val intent = playbackIntent(document?.string(PLAYBACK_INTENT))
         val resourceId = request.uri.getQueryParameter(RESOURCE_KEY)
         val preference = playbackPreference()
         val (quality, highest) = preference
@@ -357,26 +426,25 @@ class PlaybackService : MediaLibraryService() {
         val supplied = synchronized(resolved) {
             prepared[resourceId] ?: resolved[resourceId]?.takeIf { it.preference == preference }
         }
-        val originTrack = supplied?.origin?.track ?: attempt.provider?.let {
-            if (!library.preferences.getBoolean("alternate-streams", true)) throw TrackUnavailable()
-            AlternatePlayback.match(track, it) ?: throw TrackUnavailable()
-        } ?: track
-        val origin = supplied?.origin ?: PlaybackOrigin(originTrack, attempt)
-        val sourceAccount = PlaybackStreams.accountScope(origin.track.playbackProvider)
-        if (supplied != null && supplied.account != sourceAccount) throw TrackUnavailable("播放账号已切换")
+        val originalAccount = PlaybackStreams.accountRevision(track.playbackProvider)
+        if (track.privateCloud && (track.cloudAccount == null || track.cloudAccount != originalAccount.id)) {
+            throw TrackUnavailable("请切回此云盘文件所属账号")
+        }
+        if (supplied != null) validateResource(supplied)
+        val origin = PlaybackOrigin(track, attempt)
         val id = track.id.substringAfter(':', track.id)
         val order = AudioQualityPolicy.order(track.playbackProvider, quality, highest)
         val recovery = resourceId?.let(streamRecovery::get)
-        val allowOffline = attempt == PlaybackAttempt.Official && supplied == null
+        val allowOffline = attempt == PlaybackAttempt.Official && supplied == null && recovery == null && !track.privateCloud
         val downloaded = if (allowOffline) {
-            val offlineScope = when (track.libraryProvider) {
+            val offlineScope = when (track.playbackProvider) {
                 MusicProvider.Netease -> Netease.activeAccountID?.toString()
                 MusicProvider.Kugou -> Kugou.credentials["userid"]?.toLongOrNull()?.let { "kugou-$it" }
                 else -> null
             }
             offlineScope?.let { OfflineLibrary(this).playableFile(it, track.id) }?.let { file ->
                 OfficialAudioProbe.local(file.toURI(), track.duration)?.takeIf { media ->
-                    media.specification?.hasDecoder() == true && media.quality in order
+                    media.specification?.hasDecoder() == true && media.isFullFor(track, requireProof = true)
                 }
             }
         } else null
@@ -385,42 +453,59 @@ class PlaybackService : MediaLibraryService() {
                 media.quality in order && (media.quality != AudioQuality.Spatial ||
                     media.specification?.channels?.let { it in 1..output.channels } == true)
             } else null
-        fun online(): ResolvedPlayback = PlaybackStreams.resolve(origin, quality, highest, lx, qishuiAudio, output,
-            recovery?.rejected ?: RejectedAudio())
-        fun fromCache(): ResolvedPlayback = requireNotNull(cached).let { (key, media) ->
-            ResolvedPlayback(origin, media, cacheKey = key, accepted = order)
-        }
-        val localCopy = downloaded?.let { ResolvedPlayback(origin.copy(local = true), it, accepted = order) }
-        val offlineCopy = localCopy ?: cached?.let { fromCache() }
-        var stream = when {
-            supplied != null -> supplied
-            localCopy != null && localCopy.audio.quality == order.first() -> localCopy
-            cached?.second?.quality == order.first() -> fromCache()
-            offlineCopy != null && !hasNetwork() -> offlineCopy
-            else -> {
-                try {
-                    online()
-                } catch (error: java.io.IOException) {
-                    checkAudioRequest()
-                    offlineCopy ?: throw error
-                }
+        fun online(): ResolvedPlayback = if (attempt == PlaybackAttempt.Preview) {
+            if (track.privateCloud || MusicProvider.Netease in readPlatformDirectory(library.preferences).disabled) {
+                throw TrackUnavailable()
             }
+            PlaybackStreams.resolve(origin, quality, highest, lx, qishuiAudio, output)
+                .copy(account = originalAccount.id, accountRevision = originalAccount)
+        } else runBlocking {
+            routing.resolve(track, preference,
+                intent != PlaybackIntent.Version && library.preferences.getBoolean("alternate-streams", true),
+                aggregatePlayback = intent == PlaybackIntent.Aggregate, retry = recovery?.target, rejected = recovery?.rejected.orEmpty(), exhausted = recovery?.exhausted.orEmpty())
         }
-        if (originalScope != officialCacheScope(track) || sourceAccount != PlaybackStreams.accountScope(origin.track.playbackProvider)) {
+        fun fromCache(): ResolvedPlayback = requireNotNull(cached).let { (key, media) ->
+            ResolvedPlayback(origin, media, cacheKey = key, accepted = order, offline = true)
+        }
+        val localCopy = downloaded?.let { ResolvedPlayback(origin.copy(local = true), it) }
+        var stream = try {
+            supplied ?: localCopy ?: cached?.let { fromCache() } ?: online()
+        } catch (error: java.io.IOException) {
+            if (resourceId != null) PlaybackFailures.set(resourceId, playbackFailureMessage(error))
+            throw error
+        }
+        if (!originalAccount.acceptsResolution(track.playbackProvider, PlaybackStreams.accountRevision(track.playbackProvider))) {
             throw TrackUnavailable("播放账号已切换")
         }
-        val input = if (!stream.origin.external && !stream.origin.local &&
-            stream.origin.attempt != PlaybackAttempt.Preview && originalScope != null && stream.cacheKey == null) {
-            PlaybackAudioFacts.set(originalScope, id, stream.audio)
-            val destination = audioCache.remember(request, originalScope, id, quality, highest, stream.audio)
+        validateResource(stream)
+        val actualProvider = stream.origin.track.playbackProvider
+        val cacheScope = officialCacheScope(stream.origin.track)
+        val actualId = stream.origin.track.id.substringAfter(':')
+        val input = if (stream.origin.scriptId == null && !stream.origin.local && !track.privateCloud &&
+            !stream.audio.preview && cacheScope != null && stream.cacheKey == null && stream.audio.url.scheme == "https") {
+            PlaybackAudioFacts.set(cacheScope, actualId, stream.audio)
+            val destination = audioCache.remember(request, cacheScope, actualId, quality, highest, stream.audio)
             stream = stream.copy(cacheKey = destination.key?.takeUnless { it == request.key })
             destination
         } else request.withUri(Uri.parse(stream.audio.url.toASCIIString())).let { input ->
             stream.cacheKey?.let { input.buildUpon().setKey(it).build() } ?: input
         }
-        if (resourceId != null) rememberResolved(resourceId, stream.copy(account = sourceAccount,
-            preference = stream.preference ?: preference))
+        val currentAccount = PlaybackStreams.accountRevision(actualProvider)
+        if (resourceId != null) {
+            PlaybackFailures.clear(resourceId)
+            rememberResolved(resourceId, stream.copy(account = currentAccount.id,
+                accountRevision = currentAccount, preference = stream.preference ?: preference))
+        }
         return stream.referer?.let { input.withAdditionalHeaders(mapOf("Referer" to it)) } ?: input
+    }
+
+    private fun validateResource(stream: ResolvedPlayback) {
+        val provider = stream.origin.track.playbackProvider
+        if (provider in readPlatformDirectory(library.preferences).disabled ||
+            stream.accountRevision?.let { it != PlaybackStreams.accountRevision(provider) } == true) {
+            throw TrackUnavailable("播放账号或平台已切换")
+        }
+        stream.origin.scriptId?.let { lx.checkAddress(it, stream.audio.url) }
     }
 
     private fun describeLocalPlayback(request: DataSpec, document: JSONObject) {
@@ -434,6 +519,19 @@ class PlaybackService : MediaLibraryService() {
         rememberResolved(id, ResolvedPlayback(PlaybackOrigin(track, local = true), OfficialAudio(url, null, bytes)))
     }
 
+    private fun reportableAudio(): ResolvedPlayback? {
+        val id = player.currentMediaItem?.playbackResourceId() ?: return null
+        if (qualityReplacement != null || player.playbackState != Player.STATE_READY ||
+            player.playerError != null || blockedShortMedia.get(id) == true) return null
+        val stream = synchronized(resolved) { resolved[id] } ?: return null
+        val expected = stream.origin.track.duration
+        return stream.takeIf {
+            !it.audio.preview && !it.origin.local && !it.offline && it.origin.scriptId == null &&
+                (expected <= 0 || PlaybackDuration.matches(expected, player.duration)) &&
+                runCatching { validateResource(it) }.isSuccess
+        }
+    }
+
     private fun rememberResolved(id: String, stream: ResolvedPlayback) = synchronized(resolved) {
         resolved[id] = stream
         while (resolved.size > 64) resolved.remove(resolved.keys.first())
@@ -443,7 +541,9 @@ class PlaybackService : MediaLibraryService() {
     private fun officialCacheScope(track: Track): String? = when (track.playbackProvider) {
         MusicProvider.Netease -> "netease/" + (Netease.activeAccountID ?: "guest")
         MusicProvider.QQ -> "qq/" + (PlaybackStreams.accountScope(MusicProvider.QQ) ?: "guest")
-        else -> null
+        MusicProvider.Kugou, MusicProvider.Bodian, MusicProvider.Qishui ->
+            "${track.playbackProvider?.name?.lowercase()}/${PlaybackStreams.accountScope(track.playbackProvider) ?: "guest"}"
+        null -> null
     }
 
     private fun publishQuality() {
@@ -452,9 +552,17 @@ class PlaybackService : MediaLibraryService() {
         val track = item?.track()
         val current = PlayerQuality.state.value
         var snapshot = if (current.item != id || current.trackId != track?.id) current.loading(id, track?.id) else current
+        if (id != null && player.playerError != null) snapshot = snapshot.copy(sourceFailure = PlaybackFailures.get(id))
         if (id != null && track != null && player.playbackState == Player.STATE_READY) {
             val stream = synchronized(resolved) { resolved[id] }
             val origin = stream?.origin ?: PlaybackOrigin(track, local = track.localUri != null)
+            val complete = stream?.audio?.preview != true && player.duration.takeIf { it > 0 }?.let {
+                origin.track.duration <= 0 || PlaybackDuration.matches(origin.track.duration, it)
+            } != false
+            if (!complete && stream != null && !stream.audio.preview && qualityReplacement == null && !origin.local) {
+                recoverShortMedia(item, stream)
+                return
+            }
             val group = player.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
             val format = group?.let { row -> (0 until row.length).firstOrNull(row::isTrackSelected)?.let(row::getTrackFormat) }
             if (format != null) {
@@ -470,6 +578,8 @@ class PlaybackService : MediaLibraryService() {
                 val option = decodedQuality(stream?.audio, format.sampleMimeType,
                     format.sampleRate, losslessHeader?.bitsPerSample ?: bitDepth, format.bitrate, duration, format.channelCount)
                 snapshot = snapshot.resolved(origin, option)
+                    .copy(resource = stream?.facts(option), sourceFailure = stream?.previousFailures?.takeIf { it.isNotEmpty() }
+                        ?.let { failures -> PlaybackResolutionFailure(failures).message })
                 if (option != null && stream?.accepted?.contains(option.quality) == false && qualityOwner == null) {
                     val index = player.currentMediaItemIndex
                     retryQuality(index, index, requireNotNull(item), stream, refresh = false) { player.playbackState == Player.STATE_READY }
@@ -477,13 +587,20 @@ class PlaybackService : MediaLibraryService() {
             } else if (stream?.audio?.verified == true) {
                 snapshot = snapshot.resolved(origin, stream.audio.quality?.let {
                     DetectedQuality(it, stream.audio.bitrate, stream.audio.estimatedBitrate)
-                })
+                }).copy(resource = stream.facts())
             }
         }
         PlayerQuality.state.value = snapshot.copy(switching = id != null && (qualityOwner == id || qualityReplacement?.first == id))
+        if (player.playbackState == Player.STATE_READY && id != null && track != null && qualityReplacement == null) {
+            val stream = synchronized(resolved) { resolved[id] }
+            if (stream != null && stream.origin.scriptId == null && !stream.audio.preview && !stream.origin.local && !stream.offline) {
+                authorizedOfficial = track.id to stream
+                considerCustomSource(track, id, stream, snapshot.served?.quality)
+            }
+        }
     }
 
-    private fun switchQuality(args: Bundle): ListenableFuture<SessionResult> {
+    private fun switchQuality(args: Bundle, selection: PlaybackSelection? = null): ListenableFuture<SessionResult> {
         if (qualityJob?.isActive == true) return Futures.immediateFuture(qualityResult())
         val oldItem = player.currentMediaItem ?: return Futures.immediateFuture(qualityResult())
         val itemId = oldItem.playbackResourceId() ?: return Futures.immediateFuture(qualityResult())
@@ -492,17 +609,22 @@ class PlaybackService : MediaLibraryService() {
         val oldStream = synchronized(resolved) { resolved[itemId] }
         val origin = oldStream?.origin ?: PlaybackOrigin(track, local = track.localUri != null)
         if (player.playbackState != Player.STATE_READY || origin.local) {
-            return Futures.immediateFuture(qualityResult("音质偏好已保存，下次载入时生效"))
+            return Futures.immediateFuture(qualityResult(
+                if (selection == null) "音质偏好已保存，下次载入时生效" else "当前歌曲暂时无法切换音源"))
         }
-        val quality = AudioQuality.fromWire(args.getString("quality"))
-        val highest = args.getBoolean("highest")
+        val exact = (selection as? PlaybackSelection.Platform)?.quality
+        val quality = exact ?: AudioQuality.fromWire(args.getString("quality"))
+        val highest = exact == null && args.getBoolean("highest")
         val oldQuality = PlayerQuality.state.value.served?.quality
         val result = SettableFuture.create<SessionResult>()
+        val grant = officialGrant(track, oldStream)
+        val preference = PlaybackPreference(quality, highest)
         qualityOwner = itemId
         publishQuality()
         qualityJob = playbackScope.launch {
             var newId: String? = null
             var resumeAt = 0L
+            var resumePlaying = false
             var notice: String? = null
             try {
                 val account = PlaybackStreams.accountScope(origin.track.playbackProvider)
@@ -512,55 +634,72 @@ class PlaybackService : MediaLibraryService() {
                 val started = SystemClock.elapsedRealtime()
                 while (SystemClock.elapsedRealtime() - started < 45_000L && rejected.variants.size < 16) {
                     val prior = newId ?: itemId
-                    val replacement = runInterruptible(Dispatchers.IO) {
-                        PlaybackStreams.resolve(target, quality, highest, lx, qishuiAudio, rejected = rejected)
-                    }.copy(account = account, preference = PlaybackPreference(quality, highest))
+                    val replacement = when (selection) {
+                        is PlaybackSelection.Platform -> routing.official(track, selection.provider, preference, rejected)
+                        is PlaybackSelection.Script -> routing.custom(track, grant ?: throw TrackUnavailable("缺少官方完整播放授权"),
+                            selection.id, preference)
+                        null -> if (target.scriptId != null) {
+                            routing.custom(track, grant ?: throw TrackUnavailable("缺少官方完整播放授权"), target.scriptId, preference)
+                        } else routing.official(track, target.track.playbackProvider ?: throw TrackUnavailable(), preference, rejected)
+                    }
+                    validateResource(replacement)
                     if (player.currentMediaItem?.playbackResourceId() != prior ||
                         account != PlaybackStreams.accountScope(origin.track.playbackProvider)) return@launch
 
                     val actual = replacement.audio.quality
+                    if (exact != null && actual != exact) throw TrackUnavailable("该音质已不可用")
                     val unchanged = actual == oldQuality && actual != null && oldStream?.audio?.fileId != null &&
                         oldStream.audio.fileId == replacement.audio.fileId && replacement.origin.attempt == origin.attempt
                     if (newId == null && unchanged) {
                         notice = downgradedQuality(actual, quality, highest)
                         return@launch
                     }
-                    val newItem = track.mediaItem(replacement.origin.attempt, source)
+                    val newItem = track.mediaItem(replacement.origin.attempt, source, oldItem.playbackIntent())
                     val id = requireNotNull(newItem.playbackResourceId())
                     if (newId == null) resumeAt = player.contentPosition.coerceAtLeast(0)
                     val index = player.currentMediaItemIndex
-                    val playWhenReady = player.playWhenReady
+                    val playWhenReady = player.playWhenReady || newId != null && resumePlaying
+                    resumePlaying = playWhenReady
                     val complete = CompletableDeferred<Boolean>()
                     qualityReplacement = id to complete
                     newId = id
                     rememberPrepared(id, replacement)
                     player.stop()
-                    loadReplacement(index, newItem, resumeAt, playWhenReady)
+                    loadReplacement(index, newItem, resumeAt, playWhenReady = false)
                     publishQuality()
-                    if (withTimeoutOrNull(12_000) { complete.await() } == true) {
-                        notice = downgradedQuality(PlayerQuality.state.value.served?.quality ?: actual, quality, highest)
+                    if (withTimeoutOrNull(12_000) { complete.await() } == true &&
+                        player.currentMediaItem?.playbackResourceId() == id) {
+                        validateResource(replacement)
+                        if (exact != null && PlayerQuality.state.value.served?.quality?.let { it != exact } == true) {
+                            notice = "该音质已不可用，已恢复原音源"
+                            break
+                        }
+                        if (resumePlaying) player.play()
+                        notice = if (selection == null) downgradedQuality(PlayerQuality.state.value.served?.quality ?: actual, quality, highest)
+                            else "已切换到" + sourceName(replacement)
                         newId = null
                         return@launch
                     }
                     if (player.currentMediaItem?.playbackResourceId() != id) return@launch
+                    if (selection is PlaybackSelection.Script || target.scriptId != null) break
                     val updated = rejected.without(replacement.audio)
                     if (updated == rejected) break
                     rejected = updated
                 }
-                notice = "切换音质失败，继续原音质播放"
+                if (notice == null) notice =
+                    if (selection == null) "切换音质失败，已恢复原音源" else "切换播放来源失败，已恢复原音源"
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                notice = if (origin.external) "当前音源暂不支持此音质，继续原音质播放"
-                    else "当前歌曲或账号暂不支持此音质，继续原音质播放"
+            } catch (error: Exception) {
+                notice = if (selection != null) playbackFailureMessage(error)
+                    else "当前歌曲或账号暂不支持此音质"
             } finally {
                 qualityReplacement = null
                 if (!destroying && newId != null && player.currentMediaItem?.playbackResourceId() == newId) {
                     oldStream?.let { rememberPrepared(itemId, it) }
                     val index = player.currentMediaItemIndex
-                    val playWhenReady = player.playWhenReady
                     player.stop()
-                    loadReplacement(index, oldItem, resumeAt, playWhenReady)
+                    loadReplacement(index, oldItem, resumeAt, resumePlaying)
                 }
                 qualityOwner = null
                 if (!destroying) publishQuality()
@@ -568,6 +707,64 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         return result
+    }
+
+    private fun officialGrant(track: Track, current: ResolvedPlayback?): ResolvedPlayback? {
+        val known = if (current != null && current.origin.scriptId == null && !current.origin.local && !current.offline) {
+            current
+        } else authorizedOfficial?.takeIf { it.first == track.id }?.second
+        return known?.takeIf { !it.audio.preview && runCatching { validateResource(it) }.isSuccess }
+    }
+
+    private fun sourceName(stream: ResolvedPlayback): String =
+        stream.origin.scriptId?.let { lx.find(it)?.name } ?: stream.origin.track.playbackProvider?.label.orEmpty()
+
+    private fun probeSources(args: Bundle): ListenableFuture<SessionResult> {
+        val item = player.currentMediaItem ?: return Futures.immediateFuture(qualityResult())
+        val id = item.playbackResourceId() ?: return Futures.immediateFuture(qualityResult())
+        val track = item.track() ?: return Futures.immediateFuture(qualityResult())
+        if (id != args.getString("item") || track.localUri != null) return Futures.immediateFuture(qualityResult())
+        val result = SettableFuture.create<SessionResult>()
+        sourceProbe?.cancel()
+        sourceProbe = playbackScope.launch {
+            try {
+                val stream = synchronized(resolved) { resolved[id] }
+                val options = if (args.getBoolean("platforms")) {
+                    val directory = readPlatformDirectory(library.preferences)
+                    val platforms = if (track.canMatchPlaybackSource()) directory.order.filter { it !in directory.disabled }
+                    else listOfNotNull(track.playbackProvider)
+                    sourceOptions.platforms(track, platforms)
+                } else sourceOptions.inspect(track, officialGrant(track, stream), PlaybackPreference(AudioQuality.Standard, highest = true))
+                if (player.currentMediaItem?.playbackResourceId() == id) {
+                    result.set(SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply {
+                        putParcelableArrayList("sources", ArrayList(options.map(PlaybackSourceOption::encode)))
+                    }))
+                }
+            } finally {
+                if (!result.isDone) result.set(qualityResult())
+            }
+        }
+        return result
+    }
+
+    private fun considerCustomSource(track: Track, id: String, official: ResolvedPlayback, actual: AudioQuality?) {
+        if (actual == null || qualityOwner != null || track.privateCloud ||
+            !library.preferences.getBoolean(AUTO_PREFER_AUDIO_SOURCE, false) ||
+            lx.sources.value.none(CustomAudioSource::enabled) || !hasNetwork()) return
+        val identity = player.currentMediaItemIndex to track.id
+        if (lastAutoItem == identity) return
+        lastAutoItem = identity
+        autoPreference?.cancel()
+        autoPreference = playbackScope.launch {
+            val best = sourceOptions.prefer(track, official, actual) ?: return@launch
+            if (player.currentMediaItem?.playbackResourceId() != id || qualityJob?.isActive == true ||
+                !library.preferences.getBoolean(AUTO_PREFER_AUDIO_SOURCE, false)) return@launch
+            switchQuality(Bundle().apply {
+                putString("item", id)
+                putString("quality", AudioQuality.Standard.wire)
+                putBoolean("highest", true)
+            }, PlaybackSelection.Script(best))
+        }
     }
 
     private fun rememberPrepared(id: String, stream: ResolvedPlayback) = synchronized(resolved) {
@@ -599,66 +796,76 @@ class PlaybackService : MediaLibraryService() {
 
     private fun retryQuality(
         currentIndex: Int, failedIndex: Int, item: MediaItem, stream: ResolvedPlayback, refresh: Boolean,
-        stillCurrent: () -> Boolean,
+        resume: Boolean? = null, stillCurrent: () -> Boolean,
     ): Boolean {
         val track = item.track() ?: return false
         val id = item.playbackResourceId() ?: return false
         if (track.localUri != null || stream.audio.preview) return false
         val previous = streamRecovery.get(id) ?: StreamRecovery()
-        val retryAddress = refresh && !previous.refreshed
-        val rejected = if (retryAddress || stream.origin.local) previous.rejected else previous.rejected.without(stream.audio)
-        if ((previous.refreshed && rejected == previous.rejected && !retryAddress) || rejected.variants.size > 16) return false
-        val next = when (stream.origin.attempt) {
-            PlaybackAttempt.Official -> PlaybackAttempt.Refresh
-            else -> stream.origin.attempt
-        }
-        handler.post {
-            if (!stillCurrent() || failedIndex !in 0 until player.mediaItemCount || player.getMediaItemAt(failedIndex) !== item) {
-                return@post
-            }
-            if (retryAddress && stream.origin.track.playbackProvider == MusicProvider.QQ) QQPlayback.clear()
-            val replacement = track.mediaItem(next, item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0)
-            streamRecovery.put(requireNotNull(replacement.playbackResourceId()), StreamRecovery(rejected, refreshed = true))
-            val position = player.contentPosition.coerceAtLeast(0)
-            player.replaceMediaItem(failedIndex, replacement)
-            player.seekTo(currentIndex, position)
-            player.prepare()
-        }
+        val origin = stream.origin
+        val retryAddress = refresh && origin !in previous.refreshed && origin.scriptId == null
+        val prior = previous.rejected[origin] ?: RejectedAudio()
+        val rejected = if (retryAddress) prior else prior.without(stream.audio)
+        val exhausted = !retryAddress && (rejected == prior || rejected.variants.size > 12 || origin.scriptId != null)
+        if (exhausted && origin in previous.exhausted) return false
+        val state = previous.copy(target = origin.takeUnless { exhausted },
+            rejected = previous.rejected + (origin to rejected), refreshed = previous.refreshed + origin,
+            exhausted = if (exhausted) previous.exhausted + origin else previous.exhausted)
+        if (!retryAddress) stream.cacheKey?.let { key -> playbackScope.launch(Dispatchers.IO) { audioCache.discard(key) } }
+        replaceForRecovery(currentIndex, failedIndex, item, track, state, PlaybackAttempt.Refresh, stillCurrent, resume)
         return true
     }
 
-    private fun recoverPlayback(error: ExoPlaybackException, lx: LxSource) {
+    private fun replaceForRecovery(currentIndex: Int, failedIndex: Int, item: MediaItem, track: Track,
+        state: StreamRecovery, attempt: PlaybackAttempt, stillCurrent: () -> Boolean, resume: Boolean? = null) {
+        handler.post {
+            if (!stillCurrent() || failedIndex !in 0 until player.mediaItemCount || player.getMediaItemAt(failedIndex) !== item) return@post
+            val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0
+            val replacement = track.mediaItem(attempt, source, item.playbackIntent())
+            streamRecovery.put(requireNotNull(replacement.playbackResourceId()), state)
+            val position = if (attempt == PlaybackAttempt.Preview && failedIndex == currentIndex) 0L else player.contentPosition
+            player.replaceMediaItem(failedIndex, replacement)
+            player.seekTo(currentIndex, position.coerceAtLeast(0))
+            if (resume != null) player.playWhenReady = resume
+            player.prepare()
+        }
+    }
+
+    private fun recoverShortMedia(item: MediaItem, stream: ResolvedPlayback) {
+        val index = player.currentMediaItemIndex
+        val id = item.playbackResourceId() ?: return
+        if (blockedShortMedia.get(id) == true) return
+        blockedShortMedia.put(id, true)
+        PlaybackFailures.set(id, "该地址仅提供试听或时长不符，正在查找完整音频")
+        val wanted = player.playWhenReady
+        player.pause()
+        retryQuality(index, index, item, stream, refresh = false, resume = wanted) { player.currentMediaItem === item }
+    }
+
+    private fun recoverPlayback(error: ExoPlaybackException) {
         val currentIndex = player.currentMediaItemIndex
         val currentItem = player.currentMediaItem ?: return
         val timeline = player.currentTimeline
         val failedPeriod = error.mediaPeriodId?.periodUid?.let(timeline::getIndexOfPeriod) ?: C.INDEX_UNSET
         val failedIndex = if (failedPeriod == C.INDEX_UNSET) currentIndex
         else timeline.getPeriod(failedPeriod, Timeline.Period()).windowIndex
+        if (failedIndex !in 0 until player.mediaItemCount) return
         val failedItem = player.getMediaItemAt(failedIndex)
         val track = failedItem.track() ?: return
         val uri = failedItem.localConfiguration?.uri?.takeIf { it.scheme in platformSchemes } ?: return
         fun stillCurrent() = player.playerError === error && player.currentMediaItemIndex == currentIndex &&
-            player.currentMediaItem === currentItem && failedIndex in 0 until player.mediaItemCount &&
-            player.getMediaItemAt(failedIndex) === failedItem
-        val sourceException = error.takeIf { it.type == ExoPlaybackException.TYPE_SOURCE }?.sourceException
-        val stream = synchronized(resolved) { resolved[failedItem.playbackResourceId()] }
+            player.currentMediaItem === currentItem
+        val id = failedItem.playbackResourceId() ?: return
+        val stream = synchronized(resolved) { resolved[id] }
         if (stream != null && retryQuality(currentIndex, failedIndex, failedItem, stream,
                 refresh = !isAudioFormatError(error), stillCurrent = ::stillCurrent)) return
-
-        val next = uri.playbackAttempt().next(
-            track, unavailable = sourceException is TrackUnavailable,
-            customEnabled = lx.enabled(),
-            alternatesEnabled = library.preferences.getBoolean("alternate-streams", true),
-        ) ?: return
-        handler.post {
-            if (!stillCurrent()) return@post
-            // The next source can have a different format and byte offsets.
-            val position = if (failedIndex == currentIndex && next == PlaybackAttempt.Preview) 0L else player.contentPosition
-            val source = failedItem.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0
-            player.replaceMediaItem(failedIndex, track.mediaItem(next, source))
-            player.seekTo(currentIndex, position)
-            player.prepare()
-        }
+        val prior = streamRecovery.get(id) ?: StreamRecovery()
+        val reason = error.takeIf { it.type == ExoPlaybackException.TYPE_SOURCE }?.sourceException
+        val next = if (uri.playbackAttempt() == PlaybackAttempt.Official && !prior.retriedUnresolved &&
+            reason !is PlaybackResolutionFailure && reason !is TrackUnavailable) PlaybackAttempt.Refresh
+        else if (uri.playbackAttempt() != PlaybackAttempt.Preview && track.canPlayOfficialPreview()) PlaybackAttempt.Preview else null
+        if (next != null) replaceForRecovery(currentIndex, failedIndex, failedItem, track,
+            prior.copy(retriedUnresolved = true), next, ::stillCurrent)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
@@ -678,7 +885,9 @@ class PlaybackService : MediaLibraryService() {
             if (controller.packageName != packageName) return super.onConnect(session, controller)
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
                 .add(SessionCommand(SLEEP_TIMER, Bundle.EMPTY)).add(SessionCommand(MIX_AUDIO, Bundle.EMPTY))
-                .add(SessionCommand(SWITCH_AUDIO_QUALITY, Bundle.EMPTY)).build()
+                .add(SessionCommand(SWITCH_AUDIO_QUALITY, Bundle.EMPTY))
+                .add(SessionCommand(SWITCH_PLAYBACK_SOURCE, Bundle.EMPTY))
+                .add(SessionCommand(PROBE_PLAYBACK_SOURCES, Bundle.EMPTY)).build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session).setAvailableSessionCommands(commands).build()
         }
 
@@ -689,7 +898,13 @@ class PlaybackService : MediaLibraryService() {
                 return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
             when (command.customAction) {
-                SWITCH_AUDIO_QUALITY -> return switchQuality(args)
+                SWITCH_AUDIO_QUALITY -> { autoPreference?.cancel(); return switchQuality(args) }
+                SWITCH_PLAYBACK_SOURCE -> {
+                    autoPreference?.cancel()
+                    val selection = args.playbackSelection() ?: return Futures.immediateFuture(qualityResult("音源参数无效"))
+                    return switchQuality(args, selection)
+                }
+                PROBE_PLAYBACK_SOURCES -> return probeSources(args)
                 SLEEP_TIMER -> {
                     val minutes = args.getInt("minutes", -1)
                     if (minutes !in 0..180) return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
@@ -763,11 +978,18 @@ class PlaybackService : MediaLibraryService() {
     private fun saveQueue() {
         val items = (0 until player.mediaItemCount).mapNotNull { index ->
             val item = player.getMediaItemAt(index)
-            item.track()?.let { it to (item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0) }
+            item.track()?.let { Triple(it, item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0, item.playbackIntent()) }
         }
         val preview = player.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
+        val versions = JSONObject()
+        items.asSequence().filter { it.third == PlaybackIntent.Aggregate }.map { it.first }.distinctBy(Track::id).forEach { track ->
+            val matches = playbackVersions.aggregateTracks(track)
+            if (matches.isNotEmpty()) versions.put(track.id, JSONArray(matches.map(Track::toJson)))
+        }
         library.preferences.edit().putString("queue", items.map { it.first }.encoded())
+            .putString("queue-versions", versions.toString())
             .putString("queue-sources", items.joinToString(",") { it.second.toString() })
+            .putString("queue-intents", items.joinToString(",") { it.third.name })
             .putInt("queue-index", player.currentMediaItemIndex)
             .putLong("queue-position", if (preview) 0L else player.currentPosition)
             .apply()
@@ -780,6 +1002,8 @@ class PlaybackService : MediaLibraryService() {
         PlayerQuality.state.value = PlaybackQualityState()
         historyReporter?.close()
         historyReporter = null
+        qishuiHistory?.close()
+        qishuiHistory = null
         handler.removeCallbacksAndMessages(null)
         library.preferences.edit().remove("sleep-deadline").apply()
         saveQueue()

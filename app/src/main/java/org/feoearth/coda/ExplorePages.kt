@@ -15,6 +15,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -207,7 +210,7 @@ private fun LazyListScope.searchResults(
                 }
                 if (tracks.isNotEmpty()) item(key = "tracks") {
                     CatalogTrackShelf(tracks, model, wide, rowsPerColumn = 5, searchVersions = result.songVersions,
-                        showDividers = false, footer = if (result.data?.nextOffset != null) ({
+                        showDividers = false, aggregateSearch = provider == null, footer = if (result.data?.nextOffset != null) ({
                             SearchContinuation(model, keyword, provider, CatalogKind.Songs, result)
                         }) else null)
                 }
@@ -224,7 +227,8 @@ private fun LazyListScope.searchResults(
                     }
                 }
             } else {
-                if (tracks.isNotEmpty()) catalogTrackList(tracks, model, width, wide, searchVersions = result.songVersions)
+                if (tracks.isNotEmpty()) catalogTrackList(tracks, model, width, wide, searchVersions = result.songVersions,
+                    aggregateSearch = provider == null)
                 else catalogGrid(entries, width, inset, open, card = { entry, modifier ->
                     SearchCollectionCard(entry, modifier, model.catalogSearch, result, provider == null, open)
                 })
@@ -235,6 +239,18 @@ private fun LazyListScope.searchResults(
         }
     }
     val failures = results.filterValues { it.failed.isNotEmpty() }
+    if (failures.values.any { MusicProvider.Qishui in it.failed }) item(key = "qishui search permission") {
+        val permission by ThirdPartyServices.policy.collectAsState()
+        var viewing by remember { mutableStateOf(false) }
+        if (permission.search != SignerPermission.Allowed) {
+            TextButton(onClick = { viewing = true }, modifier = Modifier.padding(horizontal = inset)) {
+                Text("汽水搜索 · 查看服务详情与风险说明")
+            }
+        }
+        if (viewing) SignerPermissionDialog(SignerPurpose.Search, onAllowed = {
+            failures.keys.forEach { model.catalogSearch.more(keyword, requireNotNull(it.kind), retry = true) }
+        }, onDismiss = { viewing = false })
+    }
     if (failures.isNotEmpty() && failures.values.any { it.data != null }) item(key = "search failures") {
         val labels = failures.values.flatMap { it.failed }.distinct().joinToString("、") { it.label }
         TextButton(

@@ -8,6 +8,7 @@ import java.util.Locale
 
 internal data class PlaybackOrigin(
     val track: Track, val attempt: PlaybackAttempt = PlaybackAttempt.Official, val local: Boolean = false,
+    val scriptId: String? = null,
 ) {
     val external get() = attempt == PlaybackAttempt.Custom || attempt.provider != null
 }
@@ -18,6 +19,9 @@ internal data class ResolvedPlayback(
     val origin: PlaybackOrigin, val audio: OfficialAudio, val referer: String? = null, val cacheKey: String? = null,
     val accepted: List<AudioQuality>? = null, val account: String? = null,
     val preference: PlaybackPreference? = null,
+    val accountRevision: PlaybackAccount? = null,
+    val previousFailures: Map<String, String> = emptyMap(),
+    val offline: Boolean = false,
 )
 
 internal data class PlaybackQualityState(
@@ -27,6 +31,8 @@ internal data class PlaybackQualityState(
     val served: DetectedQuality? = null,
     val badge: DetectedQuality? = null,
     val switching: Boolean = false,
+    val resource: PlaybackResourceFacts? = null,
+    val sourceFailure: String? = null,
 ) {
     fun loading(item: String?, trackId: String?) = if (trackId == null) PlaybackQualityState()
         else PlaybackQualityState(item, trackId, badge = badge)
@@ -97,3 +103,20 @@ internal fun decodedQuality(
     } ?: return null
     return DetectedQuality(tier, rate, formatRate == null && (reported == null && estimated != null || advertised?.estimatedBitrate == true))
 }
+
+internal data class PlaybackResourceFacts(
+    val platform: MusicProvider?,
+    val scriptId: String?,
+    val quality: DetectedQuality?,
+    val mime: String?,
+    val bytes: Long?,
+    val responseMs: Long?,
+    val preview: Boolean = false,
+    val local: Boolean = false,
+    val cached: Boolean = false,
+)
+
+internal fun ResolvedPlayback.facts(detected: DetectedQuality? = null): PlaybackResourceFacts =
+    PlaybackResourceFacts(origin.track.playbackProvider, origin.scriptId, detected ?: audio.quality?.let {
+        DetectedQuality(it, audio.bitrate, audio.estimatedBitrate)
+    }, audio.specification?.mime, audio.bytes, audio.responseMs, audio.preview, origin.local, offline && cacheKey != null)

@@ -24,7 +24,7 @@ internal class MusicAccounts(
     private val membershipChecks = mutableSetOf<Pair<MusicProvider, String>>()
     private val expired = mutableStateMapOf<MusicProvider, String>()
     private var switchJob: Job? = null
-    var directory by mutableStateOf(restoreDirectory())
+    var directory by mutableStateOf(readPlatformDirectory(preferences))
         private set
     var initialized by mutableStateOf(false)
         private set
@@ -174,20 +174,6 @@ internal class MusicAccounts(
         }
     }
 
-    private fun restoreDirectory(): PlatformDirectory {
-        val legacy = MusicProvider.entries.firstOrNull { it.name == preferences.getString("browse-provider", null) }
-        fun providers(key: String) = preferences.getStringSet(key, emptySet()).orEmpty().mapNotNull { name ->
-            MusicProvider.entries.firstOrNull { it.name == name }
-        }.toSet()
-        return PlatformDirectory(
-            order = PlatformDirectory.normalize(preferences.getString(OrderKey, "").orEmpty().split(',')),
-            disabled = providers(DisabledKey),
-            guests = if (preferences.contains(GuestsKey)) providers(GuestsKey) else setOf(legacy ?: MusicProvider.Netease),
-            pageFilter = if (preferences.contains(FilterKey)) MusicProvider.entries.firstOrNull { it.name == preferences.getString(FilterKey, null) }
-                else legacy,
-        )
-    }
-
     private fun persist(next: PlatformDirectory) {
         if (directory == next) return
         preferences.edit {
@@ -199,10 +185,24 @@ internal class MusicAccounts(
         directory = next
     }
 
-    private companion object {
-        const val OrderKey = "music-platform-order-v1"
-        const val DisabledKey = "music-disabled-platforms-v1"
-        const val GuestsKey = "music-guest-platforms-v1"
-        const val FilterKey = "music-page-filter-v1"
-    }
+
+}
+
+private const val OrderKey = "music-platform-order-v1"
+private const val DisabledKey = "music-disabled-platforms-v1"
+private const val GuestsKey = "music-guest-platforms-v1"
+private const val FilterKey = "music-page-filter-v1"
+
+internal fun readPlatformDirectory(preferences: SharedPreferences): PlatformDirectory {
+    val legacy = MusicProvider.entries.firstOrNull { it.name == preferences.getString("browse-provider", null) }
+    fun providers(key: String) = preferences.getStringSet(key, emptySet()).orEmpty().mapNotNull { name ->
+        MusicProvider.entries.firstOrNull { it.name == name }
+    }.toSet()
+    return PlatformDirectory(
+        order = PlatformDirectory.normalize(preferences.getString(OrderKey, "").orEmpty().split(',')),
+        disabled = providers(DisabledKey),
+        guests = if (preferences.contains(GuestsKey)) providers(GuestsKey) else setOf(legacy ?: MusicProvider.Netease),
+        pageFilter = if (preferences.contains(FilterKey)) MusicProvider.entries.firstOrNull { it.name == preferences.getString(FilterKey, null) }
+            else legacy,
+    )
 }

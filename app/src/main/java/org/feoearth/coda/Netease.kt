@@ -35,10 +35,13 @@ data class Track(
     val aliases: List<String> = emptyList(),
     val isrc: String? = null,
     val localFilename: String? = null,
+    val privateCloud: Boolean = false,
+    val cloudAccount: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title).put("artist", artist)
         .put("album", album).put("artwork", artwork).put("duration", duration).put("localUri", localUri).put("mediaMid", mediaMid).put("providerToken", providerToken).put("providerSongID", providerSongID)
         .put("albumId", albumId).put("fee", fee).put("albumMid", albumMid).apply {
+            if (privateCloud) put("privateCloud", true).put("cloudAccount", cloudAccount)
             if (aliases.isNotEmpty()) put("aliases", JSONArray(aliases))
             put("isrc", isrc).put("localFilename", localFilename)
             if (qualityHashes.isNotEmpty()) put("qualityHashes", JSONObject(qualityHashes))
@@ -61,7 +64,8 @@ data class Track(
                 item.stringOrNull("name")?.let { TrackArtist(it, item.optLong("id"), item.stringOrNull("mid"), item.optJSONArray("aliases").lyricNames()) }
             },
             json.stringOrNull("albumMid"), json.optJSONArray("aliases").lyricNames(),
-            json.stringOrNull("isrc"), json.stringOrNull("localFilename"),
+            json.stringOrNull("isrc"), json.stringOrNull("localFilename"), json.optBoolean("privateCloud"),
+            json.stringOrNull("cloudAccount"),
         )
 
         fun fromNetease(song: JSONObject): Track {
@@ -102,6 +106,7 @@ internal val Track.libraryProvider: MusicProvider?
     get() = when {
         localUri != null -> null
         id.startsWith("qq:") -> MusicProvider.QQ
+        id.startsWith("qishui:") -> MusicProvider.Qishui
         id.toLongOrNull() != null -> MusicProvider.Netease
         else -> null
     }
@@ -191,6 +196,7 @@ data class CatalogEntry(
     val releaseTime: Long = 0,
     val releaseType: String? = null,
     val isRadio: Boolean = false,
+    val qishuiRadio: QishuiRadio? = null,
 ) : java.io.Serializable {
     fun displayTrack() = Track("collection:$id", title, subtitle, artwork = artwork)
 
@@ -736,7 +742,7 @@ internal object Netease {
         if (actualLevel?.isSpecial == true && actualLevel != requested) return null
         val (address, probe) = OfficialAudioProbe.netease(url, bitrate, duration.takeIf { it > 0 } ?: item.optLong("time"))
         if (probe.result == OfficialAudioProbe.Result.Forbidden ||
-            duration > 0 && probe.duration?.let { it + maxOf(2000, duration / 33) < duration } == true) return null
+            duration > 0 && probe.duration?.let { !PlaybackDuration.matches(duration, it) } == true) return null
         val spec = probe.specification
         val actual = when (actualLevel) {
             AudioQuality.Master -> AudioQuality.Master.takeIf { spec?.lossless == true } ?: return null
@@ -755,7 +761,8 @@ internal object Netease {
         return OfficialAudio(address, actual, probe.length ?: item.optLong("size").takeIf { it > 0 }, probe.bitrate,
             item.string("md5")?.takeIf { it.matches(Regex("[0-9A-Fa-f]{32}")) },
             verified = probe.result == OfficialAudioProbe.Result.Playable,
-            tierCode = streamVariant(requested, mode), estimatedBitrate = probe.estimated, specification = spec)
+            tierCode = streamVariant(requested, mode), estimatedBitrate = probe.estimated, specification = spec,
+            durationMs = probe.duration, responseMs = probe.responseMs)
     }
 
     private fun requestStream(id: Long, quality: AudioQuality, cookies: Map<String, String>, mode: String? = null): JSONObject {

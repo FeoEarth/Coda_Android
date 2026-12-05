@@ -83,7 +83,8 @@ class ChartTest {
         assertEquals(listOf(1, 2), pages)
         assertEquals(listOf("第一首", "第二首"), songs.map(Track::title))
         assertEquals(Track("kugou:${hash.lowercase()}", "第一首", "甲 / 乙", "专辑", "https://example.org/300/cover.jpg",
-            900, mediaMid = "123", providerToken = "45"), songs.first())
+            900, mediaMid = "123", providerToken = "45", qualityHashes = mapOf("standard" to hash.lowercase()),
+            artists = listOf(TrackArtist("甲"), TrackArtist("乙"))), songs.first())
         assertEquals(210000L, songs.last().duration)
     }
 

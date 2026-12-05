@@ -145,6 +145,14 @@ internal fun PhonePages(
             model.loadChartPreview(trending)
         }
     }
+    val qishuiHome = tabVisible && tab == PhoneTab.Home && page == null && provider == MusicProvider.Qishui
+    val qishuiAccount = model.musicAccounts.enabledAccounts.firstOrNull { it.provider == MusicProvider.Qishui }?.id
+    LaunchedEffect(qishuiHome, qishuiAccount, model.subscriptionSessionVersion) {
+        if (qishuiHome) {
+            model.qishuiDiscovery.loadPublic()
+            if (qishuiAccount != null) model.qishuiDiscovery.loadScenes()
+        }
+    }
     val stateKey = "${tab.name}/${page?.name.orEmpty()}/${provider.name}"
     val exploreCategory = destination.exploreCategory
     pageStates.SaveableStateProvider(if (exploreCategory == null) stateKey else "$stateKey/$exploreCategory") {
@@ -510,6 +518,7 @@ private fun LazyListScope.homeFeed(
             Button(onClick = account, modifier = Modifier.padding(top = 8.dp)) { Text("登录${provider.label}") }
         }
     }
+    if (provider == MusicProvider.Qishui) qishuiHomeFeed(model, inset, onCollection, account)
     if (trending != null) {
         homeSectionTitle(trending.title, inset) { onCollection(trending) }
         if (model.chartPreview.tracks.isNotEmpty()) {
@@ -540,6 +549,56 @@ private fun NeteaseRegionPicker(model: CodaModel) {
                     MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+    }
+}
+
+private fun LazyListScope.qishuiHomeFeed(model: CodaModel, inset: Dp,
+    open: (CatalogEntry) -> Unit, login: () -> Unit,
+) {
+    val store = model.qishuiDiscovery
+    val account = model.musicAccounts.enabledAccounts.firstOrNull { it.provider == MusicProvider.Qishui }?.id
+    item("qishui-scene-controls") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = inset), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("听歌场景", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            if (account == null || model.homeAccountState(MusicProvider.Qishui) == HomeAccountState.Expired) {
+                TextButton(onClick = login) { Text(if (account == null) "登录汽水音乐" else "重新扫码登录") }
+            } else {
+                QishuiAccountPermissionLink(account) { store.loadScenes(refresh = true) }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(store.scenes.size) { index ->
+                        val scene = store.scenes[index]
+                        CompatibleGlassSurface(shape = ContinuousGlassShape(18.dp), interactive = true) {
+                            TextButton(enabled = !model.qishuiQueue.starting,
+                                onClick = { model.startQishuiFeed(QishuiFeed.Scene(scene)) }) { Text(scene.title) }
+                        }
+                    }
+                }
+                if (store.sceneLoading || model.qishuiQueue.starting) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                (model.qishuiQueue.error ?: store.sceneError)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    if (store.sceneError != null) TextButton(onClick = { store.loadScenes(refresh = true) }) { Text("重试场景加载") }
+                }
+            }
+        }
+    }
+    if (store.radios.entries.isNotEmpty() || store.radios.error != null) {
+        item("qishui-radio-title") { Text("推荐电台", Modifier.padding(horizontal = inset),
+            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+        homeCoverShelf(store.radios.entries, inset, { entry ->
+            val radio = entry.qishuiRadio
+            if (account == null) login() else if (radio != null) model.startQishuiFeed(QishuiFeed.Radio(radio))
+        }) { FeedStatus(store.radios.loading, store.radios.error != null, "暂无推荐电台") { store.loadPublic(refresh = true) } }
+    }
+    item("qishui-playlists-title") { Text("推荐歌单", Modifier.padding(horizontal = inset),
+        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+    homeCoverShelf(store.playlists.entries, inset, open) {
+        FeedStatus(store.playlists.loading, store.playlists.error != null, "暂无推荐歌单") { store.loadPlaylists(replace = true) }
+    }
+    if (store.more) item("qishui-playlists-more") {
+        TextButton(enabled = !store.playlists.loading, onClick = { store.loadPlaylists() },
+            modifier = Modifier.padding(horizontal = inset)) { Text(if (store.playlists.loading) "正在载入" else "加载更多推荐歌单") }
     }
 }
 

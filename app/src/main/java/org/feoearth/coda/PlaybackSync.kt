@@ -119,7 +119,7 @@ internal object HandoffCodec {
     }
 
     private fun trackRecord(track: Track): JSONObject {
-        val id = track.id.toLongOrNull()?.takeIf { it > 0 && track.localUri == null }
+        val id = track.id.toLongOrNull()?.takeIf { it > 0 && track.localUri == null && !track.privateCloud }
             ?: throw IOException("当前队列只能在网易云曲目之间接续")
         val singers = JSONArray()
         track.artist.split(" / ").filter(String::isNotBlank).forEach {

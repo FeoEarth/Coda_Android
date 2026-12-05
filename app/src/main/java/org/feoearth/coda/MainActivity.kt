@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ThirdPartyServices.configure(this)
         volumeControlStream = AudioManager.STREAM_MUSIC
         enableEdgeToEdge()
         if (savedInstanceState == null) acceptMediaSearch(intent)
@@ -183,7 +184,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val vault = AccountVault(app)
     internal val musicAccounts = MusicAccounts(vault, library.preferences, viewModelScope)
     internal val catalogSearch = AggregateSearch(viewModelScope, order = { musicAccounts.directory.order }, playable = { track ->
-        val provider = track.libraryProvider
+        val provider = track.playbackProvider
         val account = musicAccounts.enabledAccounts.firstOrNull { it.provider == provider }
         val member = account?.let { musicAccounts.statuses[it.provider to it.id]?.membership } in SearchMemberships
         if (provider == MusicProvider.Netease) track.fee != 4 && (track.fee != 1 || member)
@@ -201,7 +202,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         LyricRepository(ProviderLyricGateway(), lyricCache, localLyrics::available, connected = lyricConnectivity::connected),
         AndroidLyricPreferences(library.preferences))
     internal val lyricFiles = LyricFileActions(viewModelScope, localLyrics, lyricCache, lyricsStore)
-    private val lx = LxSource(app)
+    internal val qishuiDiscovery = QishuiDiscoveryStore(viewModelScope, library.preferences)
+    internal val qishuiQueue = QishuiQueueContinuation(viewModelScope)
+    internal val customSources = LxSource.obtain(app)
+    internal val qishuiLibrary = QishuiLibraryStore(viewModelScope) { accountID ->
+        musicAccounts.markExpired(MusicProvider.Qishui, accountID)
+    }
+    internal val playbackSources = PlaybackSourceControls(library.preferences, viewModelScope, customSources,
+        QishuiAudioCache.obtain(app.cacheDir)) { controller }
     private val handoff = PlaybackSync(app)
     private var handoffJob: Job? = null
     private val work = WorkManager.getInstance(app)
@@ -334,10 +342,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     internal var startupUpdate by mutableStateOf<AndroidRelease?>(null)
         private set
     private var checkedUpdatesAtStartup = false
-    var cloudLibraryStatus by mutableStateOf<String?>(null)
-        private set
-    var cloudLibraryUpdating by mutableStateOf(false)
-        private set
+    private var libraryMessage by mutableStateOf<String?>(null)
+    private var writingLibrary by mutableStateOf(false)
+    val cloudLibraryStatus get() = libraryMessage ?: qishuiLibrary.message
+    val cloudLibraryUpdating get() = writingLibrary || qishuiLibrary.busy
     var cloudLikedIDs by mutableStateOf<Set<Long>>(emptySet())
         private set
     var favorites by mutableStateOf(library.tracks(Library.FAVORITES))
@@ -352,16 +360,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     var handoffWorking by mutableStateOf(false)
         private set
-    var alternateStreams by mutableStateOf(library.preferences.getBoolean("alternate-streams", true))
-        private set
-    var customAvailable by mutableStateOf(lx.available())
-        private set
-    var customEnabled by mutableStateOf(lx.enabled())
-        private set
-    var customError by mutableStateOf<String?>(null)
-        private set
-    var customWorking by mutableStateOf(false)
-        private set
     var audioQuality by mutableStateOf(AudioQuality.fromWire(library.preferences.getString("audio-quality", null)))
         private set
     internal var alwaysHighestQuality by mutableStateOf(library.preferences.getBoolean("always-highest-quality", false))
@@ -371,13 +369,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     internal var playbackOutput by mutableStateOf(PlaybackOutput.current)
         private set
-    private var qualityOptions by mutableStateOf<List<DetectedQuality>?>(null)
-    private var qualityFailed by mutableStateOf(false)
-    private data class QualityQuery(
-        val trackId: String, val origin: PlaybackOrigin, val account: String?, val output: AudioOutputCapabilities,
-    )
-    private var qualityTrack by mutableStateOf<QualityQuery?>(null)
-    private var qualityOptionsJob: Job? = null
     private var qualityCommand: ListenableFuture<SessionResult>? = null
     internal var playbackNotice by mutableStateOf<String?>(null)
         private set
@@ -431,6 +422,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             Library.HISTORY -> history = library.tracks(Library.HISTORY)
             "sleep-deadline" -> sleepDeadline = preferences.getLong("sleep-deadline", 0L)
             MIX_AUDIO -> mixAudio = preferences.getBoolean(MIX_AUDIO, false)
+            QISHUI_HISTORY_REVISION -> if ((MusicProvider.Qishui to ListeningPeriod.Recent) in listeningPages) {
+                if (pageProvider == MusicProvider.Qishui) loadListening(ListeningPeriod.Recent, refresh = true)
+                else listeningPages.remove(MusicProvider.Qishui to ListeningPeriod.Recent)
+            }
             NETEASE_HISTORY_REVISION -> if (pageProvider == MusicProvider.Netease && account != null) {
                 ListeningPeriod.entries.filter { (MusicProvider.Netease to it) in listeningPages }
                     .forEach { loadListening(it, refresh = true) }
@@ -455,6 +450,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 delay(60 * 60 * 1000L)
                 if (account != null && !loginWorking) refreshAccount()
                 if (profileNickname(MusicProvider.QQ) != null) refreshProviderAccount(MusicProvider.QQ)
+                if (profileNickname(MusicProvider.Qishui) != null) refreshProviderAccount(MusicProvider.Qishui)
             }
         }
         viewModelScope.launch {
@@ -477,13 +473,22 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         updatePlayer(player, events.contains(Player.EVENT_POSITION_DISCONTINUITY))
                     }
 
+                    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,
+                        newPosition: Player.PositionInfo, reason: Int,
+                    ) {
+                        if (qishuiQueue.isActive && oldPosition.mediaItemIndex != newPosition.mediaItemIndex) {
+                            qishuiQueue.record(oldPosition.mediaItem?.track(), oldPosition.positionMs)
+                        }
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
                         viewModelScope.launch {
                             // The service clears recoverable errors when it prepares the next source.
                             delay(500)
                             if (connected.playerError !== error) return@launch
+                            val cause = connected.currentMediaItem?.playbackResourceId()?.let(PlaybackFailures::get)
                             val unavailable = generateSequence<Throwable>(error) { it.cause }.any { it is TrackUnavailable }
-                            playbackError = if (unavailable) "找不到可用的完整音频"
+                            playbackError = cause ?: if (unavailable) "找不到可用的完整音频"
                             else "播放失败，请检查网络或本地文件后重试"
                         }
                     }
@@ -501,8 +506,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             songComments?.close()
             songComments = null
             lyricOffset = track?.id?.let { library.preferences.getLong("lyric-offset:$it", 0L) } ?: 0L
-            qualityOptionsJob?.cancel()
-            qualityTrack = null
+            playbackSources.resetQualities()
         }
         if (track != current) {
             current = track
@@ -518,6 +522,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         if (player.playerError == null) playbackError = null
         updatePosition(discontinuity || trackChanged)
         if (trackChanged || player.isPlaying) refillRadio(player)
+        if (qishuiQueue.isActive && (trackChanged || discontinuity || player.isPlaying ||
+                player.playbackState == Player.STATE_ENDED)) {
+            qishuiQueue.update(player, track, playbackQueue.slots.map { it.track })
+        }
     }
 
     private fun updateQueue(player: Player) {
@@ -578,7 +586,16 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         applyProviderCredentials(provider, stored)
                         withContext(Dispatchers.IO) { QQMusic.renewSession() }
                     }
-                    loadProviderAccount(provider, if (provider == MusicProvider.QQ) QQMusic.credentials else stored)
+                    val effective = when (provider) {
+                        MusicProvider.QQ -> QQMusic.credentials
+                        MusicProvider.Qishui -> withContext(Dispatchers.IO) {
+                            val profile = Qishui.profile(stored)
+                            if (stored == profile) stored
+                            else if (vault.updateQishuiSession(stored, profile)) profile else vault.providerSession(provider)
+                        }
+                        else -> stored
+                    }
+                    if (effective.isNotEmpty()) loadProviderAccount(provider, effective)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -587,7 +604,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     homeQQExpired = true
                     musicAccounts.markExpired(provider, provider.accountID(QQMusic.credentials))
                 }
-                updateProviderAccount(provider) { it.copy(status = "${provider.label}歌单加载失败") }
+                if (provider == MusicProvider.Qishui && error is QishuiSessionExpired) {
+                    musicAccounts.markExpired(provider, provider.accountID(Qishui.credentials))
+                }
+                updateProviderAccount(provider) { it.copy(status = if (error is QishuiSessionExpired)
+                    error.localizedMessage else "${provider.label}歌单加载失败") }
             } finally {
                 if (provider == MusicProvider.QQ) homeRestoringAccounts -= provider
             }
@@ -616,6 +637,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         updateProviderAccount(provider) {
             it.copy(playlists = playlists, status = if (playlists.isEmpty()) "暂无云端歌单" else null)
         }
+        if (provider == MusicProvider.Qishui) qishuiLibrary.loadLikes()
         if (provider == MusicProvider.QQ) {
             homeQQExpired = false
             val profile = withContext(Dispatchers.IO) { runCatching { QQLibrary().profile() }.getOrNull() }
@@ -707,7 +729,9 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         providerJobs[provider]?.cancel()
         providerJobs[provider] = viewModelScope.launch {
             try {
+                val qishuiAccount = Qishui.credentials["userid"].takeIf { provider == MusicProvider.Qishui }
                 musicAccounts.clearActive(provider)
+                qishuiAccount?.let(ThirdPartyServices::clearAccount)
                 applyProviderCredentials(provider, emptyMap())
                 providerAccounts = providerAccounts - provider
                 resetProviderViews(provider)
@@ -730,8 +754,15 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 refreshDownloadSnapshot()
             }
             MusicProvider.Qishui -> if (Qishui.credentials != credentials) {
+                val sessionChanged = !Qishui.hasSameSession(credentials)
                 Qishui.credentials = credentials
-                qishuiCommentsRevision += 1
+                if (sessionChanged) {
+                    qishuiLibrary.reset()
+                    qishuiDiscovery.resetAccount()
+                    qishuiQueue.reset()
+                    subscriptionSessionVersion++
+                    qishuiCommentsRevision += 1
+                }
             }
             else -> Unit
         }
@@ -931,18 +962,20 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun removeSavedMusicAccount(item: SavedMusicAccount) {
-        if (!item.active) musicAccounts.removeSaved(item)
-        else if (item.provider == MusicProvider.Netease) signOut() else signOutProvider(item.provider)
+        if (!item.active) {
+            musicAccounts.removeSaved(item)
+            if (item.provider == MusicProvider.Qishui) ThirdPartyServices.clearAccount(item.id)
+        } else if (item.provider == MusicProvider.Netease) signOut() else signOutProvider(item.provider)
     }
 
     private fun resetProviderViews(provider: MusicProvider) {
         libraryUpdateJob?.cancel()
-        cloudLibraryUpdating = false
-        cloudLibraryStatus = null
-        if (playbackQueue.slots.any { it.track.libraryProvider == provider }) {
+        writingLibrary = false
+        libraryMessage = null
+        if (playbackQueue.slots.any { it.track.libraryProvider == provider } ||
+            playbackQuality.resource?.platform == provider) {
             qualityCommand?.cancel(false)
-            qualityOptionsJob?.cancel()
-            qualityTrack = null
+            playbackSources.resetQualities()
             fmMore?.cancel()
             fmSource = null
             personalFmPlaying = false
@@ -1004,7 +1037,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            cloudLibraryStatus = "网易云喜欢列表加载失败"
+            libraryMessage = "网易云喜欢列表加载失败"
         }
     }
 
@@ -1027,8 +1060,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         handoffJob?.cancel()
         handoffOffers = emptyList()
         handoffWorking = false
-        cloudLibraryUpdating = false
-        cloudLibraryStatus = null
+        writingLibrary = false
+        libraryMessage = null
         cloudLikedIDs = emptySet()
         accountJob = viewModelScope.launch {
             try {
@@ -1140,6 +1173,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         provider == MusicProvider.Netease && account == null && accountStatus?.startsWith("登录已失效") == true ->
             HomeAccountState.Expired
         provider == MusicProvider.QQ && homeQQExpired -> HomeAccountState.Expired
+        provider == MusicProvider.Qishui && musicAccounts.statuses[provider to Qishui.credentials["userid"]]?.validity ==
+            AccountValidity.Expired -> HomeAccountState.Expired
         profileNickname(provider) != null && musicAccounts.requestContext(provider).accountID != null -> HomeAccountState.SignedIn
         provider in homeRestoringAccounts -> HomeAccountState.Restoring
         else -> HomeAccountState.Guest
@@ -1539,9 +1574,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    internal fun subscriptionContent(kind: CatalogKind): DiscoveryState =
-        if (pageProvider == MusicProvider.QQ) qqSubscriptions[kind] ?: DiscoveryState(loading = profileNickname(MusicProvider.QQ) != null)
-        else subscriptions[kind] ?: DiscoveryState(loading = account != null)
+    internal fun subscriptionContent(kind: CatalogKind): DiscoveryState = when (pageProvider) {
+        MusicProvider.QQ -> qqSubscriptions[kind] ?: DiscoveryState(loading = profileNickname(MusicProvider.QQ) != null)
+        MusicProvider.Qishui -> qishuiLibrary.collections[kind] ?: DiscoveryState(loading = profileNickname(MusicProvider.Qishui) != null)
+        else -> subscriptions[kind] ?: DiscoveryState(loading = account != null)
+    }
 
     private fun clearDiscovery() {
         discoveryJobs.values.forEach(Job::cancel)
@@ -1702,7 +1739,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             }
             val apply: () -> Unit = {
                 if (uploaded > 0) loadMusicCloud(refresh = true)
-                cloudLibraryStatus = when (uploaded) {
+                libraryMessage = when (uploaded) {
                     0 -> "上传失败，请检查音频文件、云盘容量或网络后重试"
                     files.size -> "已上传 ${uploaded} 首到网易云盘"
                     else -> "已上传 ${uploaded} 首，${files.size - uploaded} 首上传失败"
@@ -1713,6 +1750,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun loadSubscriptions(kind: CatalogKind, refresh: Boolean = false) {
+        if (pageProvider == MusicProvider.Qishui) {
+            qishuiLibrary.load(kind, refresh)
+            return
+        }
         if (pageProvider == MusicProvider.QQ) {
             val session = QQMusic.credentials.takeIf { QQCredential.parse(it) != null } ?: return
             val existing = qqSubscriptions[kind]
@@ -1750,6 +1791,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun toggleSubscription(entry: CatalogEntry) {
+        if (entry.provider == MusicProvider.Qishui) {
+            qishuiLibrary.setSaved(entry)
+            return
+        }
         if (entry.provider == MusicProvider.QQ) {
             val current = qqSubscriptions[entry.kind]?.takeIf { !it.loading && it.error == null } ?: return
             val target = current.entries.none { it.matches(entry) }
@@ -1785,7 +1830,21 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
+    internal fun cloudLikeStatus(track: Track): Boolean? = when (track.libraryProvider) {
+        MusicProvider.QQ -> track.id in qqLikedIDs
+        MusicProvider.Qishui -> qishuiLibrary.liked?.contains(track.id)
+        MusicProvider.Netease -> track.id.toLongOrNull() in cloudLikedIDs
+        else -> null
+    }
+
     fun toggleCloudLike(track: Track) {
+        if (track.playbackProvider == MusicProvider.Qishui) {
+            qishuiLibrary.setLiked(track) {
+                collections.keys.filter { it.provider == MusicProvider.Qishui && it.likedList }
+                    .forEach { loadCollection(it, refresh = true) }
+            }
+            return
+        }
         if (track.id.startsWith("qq:")) {
             val target = track.id !in qqLikedIDs
             updateQQLibrary("已更新 QQ 音乐喜欢列表") { api ->
@@ -1809,13 +1868,24 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun canSubscribePlaylist(entry: CatalogEntry): Boolean =
-        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ) && entry.kind == CatalogKind.Playlists && !entry.isChart &&
+        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ, MusicProvider.Qishui) && entry.kind == CatalogKind.Playlists && !entry.isChart &&
             !entry.owned && !entry.likedList && accountPlaylists(entry.provider).none { it.id == entry.id && (it.owned || it.likedList) }
 
     internal fun isPlaylistSubscribed(entry: CatalogEntry): Boolean =
         accountPlaylists(entry.provider).any { it.id == entry.id && !it.owned }
 
     internal fun togglePlaylistSubscription(entry: CatalogEntry) {
+        if (entry.provider == MusicProvider.Qishui) {
+            if (!canSubscribePlaylist(entry)) return
+            val target = !isPlaylistSubscribed(entry)
+            qishuiLibrary.write(if (target) "已收藏歌单" else "已取消收藏歌单", { it.setSaved(entry, target) }) {
+                updateProviderAccount(MusicProvider.Qishui) { state ->
+                    val remaining = state.playlists.filterNot { it.id == entry.id }
+                    state.copy(playlists = if (target) listOf(entry) + remaining else remaining)
+                }
+            }
+            return
+        }
         if (entry.provider == MusicProvider.QQ) {
             if (!canSubscribePlaylist(entry)) return
             val target = !isPlaylistSubscribed(entry)
@@ -1843,6 +1913,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     fun createCloudPlaylist(name: String, isPrivate: Boolean, provider: MusicProvider = pageProvider) {
         val title = name.trim()
         if (title.isEmpty() || title.length > 100) return
+        if (provider == MusicProvider.Qishui) {
+            updateQishuiPlaylists("已创建歌单") { it.create(title, isPrivate) }
+            return
+        }
         if (provider == MusicProvider.QQ) {
             updateQQPlaylists("已创建歌单") { it.create(title, isPrivate) }
             return
@@ -1857,6 +1931,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun deleteCloudPlaylist(entry: CatalogEntry, onDeleted: (CatalogEntry) -> Unit) {
         if (!canEditPlaylist(entry)) return
+        if (entry.provider == MusicProvider.Qishui) {
+            updateQishuiPlaylists("已删除歌单", after = { onDeleted(entry) }) { it.delete(entry) }
+            return
+        }
         if (entry.provider == MusicProvider.QQ) {
             updateQQPlaylists("已删除歌单", after = { onDeleted(entry) }) { it.delete(entry.id) }
             return
@@ -1874,6 +1952,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun changeCloudPlaylist(entry: CatalogEntry, track: Track, add: Boolean) {
         if (!canEditPlaylist(entry)) return
+        if (entry.provider == MusicProvider.Qishui) {
+            if (track.playbackProvider != MusicProvider.Qishui) return
+            updateQishuiPlaylists(if (add) "已加入歌单" else "已移除歌曲", after = {
+                collections.keys.filter { it.matches(entry) }.forEach { loadCollection(it, refresh = true) }
+            }) { it.changeSongs(entry, track, add) }
+            return
+        }
         if (entry.provider == MusicProvider.QQ) {
             if (!track.id.startsWith("qq:")) return
             updateQQPlaylists(if (add) "已加入歌单" else "已移除歌曲", after = {
@@ -1895,12 +1980,24 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         if (provider == MusicProvider.Netease) cloudPlaylists else providerAccounts[provider]?.playlists.orEmpty()
 
     internal fun canEditPlaylist(entry: CatalogEntry) =
-        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ) && profileNickname(entry.provider) != null &&
+        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ, MusicProvider.Qishui) && profileNickname(entry.provider) != null &&
             entry.owned && !entry.likedList && accountPlaylists(entry.provider).any { it.id == entry.id && it.owned }
 
-    internal fun renameQQPlaylist(entry: CatalogEntry, name: String) {
-        if (entry.provider != MusicProvider.QQ || !canEditPlaylist(entry)) return
-        updateQQPlaylists("已修改歌单", after = { loadCollection(entry, refresh = true) }) { it.rename(entry.id, name) }
+    internal fun renameCloudPlaylist(entry: CatalogEntry, name: String) {
+        if (!canEditPlaylist(entry)) return
+        when (entry.provider) {
+            MusicProvider.QQ -> updateQQPlaylists("已修改歌单", after = { loadCollection(entry, refresh = true) }) { it.rename(entry.id, name) }
+            MusicProvider.Qishui -> updateQishuiPlaylists("已修改歌单", after = { loadCollection(entry, refresh = true) }) { it.rename(entry, name) }
+            else -> Unit
+        }
+    }
+
+    private fun updateQishuiPlaylists(label: String, after: () -> Unit = {}, action: (QishuiLibrary) -> Unit) {
+        libraryMessage = null
+        qishuiLibrary.write(label, action) {
+            refreshProviderAccount(MusicProvider.Qishui)
+            after()
+        }
     }
 
     private fun updateQQPlaylists(success: String, after: () -> Unit = {}, write: suspend (QQLibrary) -> Unit) =
@@ -1918,21 +2015,21 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         val session = QQMusic.credentials
         val identity = QQCredential.parse(session)?.id ?: return
         if (cloudLibraryUpdating) return
-        cloudLibraryStatus = null
-        cloudLibraryUpdating = true
+        libraryMessage = null
+        writingLibrary = true
         libraryUpdateJob = viewModelScope.launch {
             try {
                 val apply = withContext(Dispatchers.IO) { operation(QQLibrary(session)) }
                 if (QQCredential.parse(QQMusic.credentials)?.id == identity) {
                     apply()
-                    cloudLibraryStatus = success
+                    libraryMessage = success
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                cloudLibraryStatus = error.localizedMessage ?: "QQ 音乐曲库操作失败"
+                libraryMessage = error.localizedMessage ?: "QQ 音乐曲库操作失败"
             } finally {
-                if (isActive) cloudLibraryUpdating = false
+                if (isActive) writingLibrary = false
             }
         }
     }
@@ -1958,21 +2055,21 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         val profile = account ?: return
         val cookies = Netease.session
         if (cookies.isEmpty() || cloudLibraryUpdating) return
-        cloudLibraryStatus = null
-        cloudLibraryUpdating = true
+        libraryMessage = null
+        writingLibrary = true
         libraryUpdateJob = viewModelScope.launch {
             try {
                 val apply = withContext(Dispatchers.IO) { operation(profile, cookies) }
                 if (account?.id == profile.id && Netease.session == cookies) {
-                    cloudLibraryStatus = success
+                    libraryMessage = success
                     apply()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                cloudLibraryStatus = error.localizedMessage ?: "操作失败"
+                libraryMessage = error.localizedMessage ?: "操作失败"
             } finally {
-                if (isActive) cloudLibraryUpdating = false
+                if (isActive) writingLibrary = false
             }
         }
     }
@@ -2217,8 +2314,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun play(tracks: List<Track>, index: Int, source: Long = 0) {
+    internal fun startQishuiFeed(feed: QishuiFeed) {
+        if (controller == null) return
+        qishuiQueue.start(feed) { play(it, 0) }
+    }
+
+    internal fun play(tracks: List<Track>, index: Int, source: Long = 0, intent: PlaybackIntent = PlaybackIntent.Normal) {
         if (index !in tracks.indices) return
+        qishuiQueue.reset()
         heartbeatJob?.cancel()
         radioStartJob?.cancel()
         fmMore?.cancel()
@@ -2227,7 +2330,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         cancelSidebarPlayback()
         val player = controller ?: run { playbackError = "播放器正在连接，请稍后重试"; return }
         playbackError = null
-        player.setMediaItems(tracks.map { if (source > 0) it.mediaItemFrom(source) else it.mediaItem() }, index, 0)
+        player.setMediaItems(tracks.map { it.mediaItemFrom(source, intent) }, index, 0)
         player.prepare()
         player.play()
     }
@@ -2245,9 +2348,11 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             if (player.playerError != null) {
                 val index = player.currentMediaItemIndex
                 val position = if (playingPreview) 0L else player.contentPosition
-                val track = player.currentMediaItem?.track()
+                val item = player.currentMediaItem
+                val track = item?.track()
                 if (track != null && track.localUri == null) {
-                    player.replaceMediaItem(index, track.mediaItem())
+                    player.replaceMediaItem(index, track.mediaItemFrom(item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID) ?: 0,
+                        item.playbackIntent()))
                     player.seekTo(index, position)
                 }
             }
@@ -2267,15 +2372,16 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         player.play()
     }
 
-    fun append(track: Track) {
+    internal fun append(track: Track, intent: PlaybackIntent = PlaybackIntent.Normal) {
         val player = controller ?: return
-        if (player.mediaItemCount == 0) play(listOf(track), 0) else player.addMediaItem(track.mediaItem())
+        if (player.mediaItemCount == 0) play(listOf(track), 0, intent = intent)
+        else player.addMediaItem(track.mediaItemFrom(0, intent))
     }
 
-    fun playNext(track: Track) {
+    internal fun playNext(track: Track, intent: PlaybackIntent = PlaybackIntent.Normal) {
         val player = controller ?: return
-        if (player.mediaItemCount == 0) play(listOf(track), 0)
-        else player.addMediaItem((player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount), track.mediaItem())
+        if (player.mediaItemCount == 0) play(listOf(track), 0, intent = intent)
+        else player.addMediaItem((player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount), track.mediaItemFrom(0, intent))
     }
 
     internal fun moveInQueue(snapshot: PlaybackQueue, from: Int, to: Int) {
@@ -2527,52 +2633,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    fun changeAlternateStreams(enabled: Boolean) {
-        alternateStreams = enabled
-        library.preferences.edit().putBoolean("alternate-streams", enabled).apply()
-    }
-
-    fun importCustomFile(uri: Uri?) {
-        if (uri != null) importCustom { lx.importFile(uri) }
-    }
-
-    fun importCustomUrl(url: String) {
-        importCustom { lx.importUrl(url) }
-    }
-
-    private fun importCustom(action: () -> Unit) {
-        if (customWorking) return
-        customWorking = true
-        customError = null
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { action() }
-                customAvailable = lx.available()
-                customEnabled = lx.enabled()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                customError = "音源导入失败，请检查文件或 HTTPS 链接"
-            } finally {
-                if (isActive) customWorking = false
-            }
-        }
-    }
-
-    fun changeCustomSource(enabled: Boolean) {
-        if (!customAvailable || customWorking) return
-        lx.setEnabled(enabled)
-        customEnabled = enabled
-    }
-
-    fun removeCustomSource() {
-        if (customWorking) return
-        lx.remove()
-        customAvailable = false
-        customEnabled = false
-        customError = null
-    }
-
     fun changeAudioQuality(quality: AudioQuality) {
         if (playbackQuality.switching || qualityCommand?.isDone == false) return
         if (audioQuality == quality && !alwaysHighestQuality) return
@@ -2591,41 +2651,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         library.preferences.edit().putBoolean("always-highest-quality", alwaysHighestQuality)
             .putBoolean("sync-highest-quality-dirty", true).apply()
         switchAudioResource()
-    }
-
-    internal fun qualityOrigin(track: Track): PlaybackOrigin =
-        playbackQuality.origin?.takeIf { playbackQuality.trackId == track.id }
-            ?: PlaybackOrigin(track, local = track.localUri != null)
-
-    private fun qualityQuery(track: Track): QualityQuery {
-        val origin = qualityOrigin(track)
-        return QualityQuery(track.id, origin, PlaybackStreams.accountScope(origin.track.playbackProvider), playbackOutput)
-    }
-
-    internal fun qualityOptionsFor(track: Track): List<DetectedQuality>? = qualityOptions.takeIf { qualityTrack == qualityQuery(track) }
-
-    internal fun qualityFailedFor(track: Track): Boolean = qualityFailed && qualityTrack == qualityQuery(track)
-
-    internal fun loadQualityOptions(track: Track, retry: Boolean = false) {
-        val key = qualityQuery(track)
-        if (!retry && qualityTrack == key) return
-        qualityOptionsJob?.cancel()
-        qualityTrack = key
-        qualityFailed = false
-        qualityOptions = null
-        qualityOptionsJob = viewModelScope.launch {
-            try {
-                val options = runInterruptible(Dispatchers.IO) { PlaybackStreams.options(key.origin, lx, key.output) }
-                if (current?.id == track.id && qualityTrack == key && qualityQuery(track) == key) qualityOptions = options
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                if (current?.id == track.id && qualityTrack == key && qualityQuery(track) == key) {
-                    qualityOptions = emptyList()
-                    qualityFailed = true
-                }
-            }
-        }
     }
 
     private fun switchAudioResource() {

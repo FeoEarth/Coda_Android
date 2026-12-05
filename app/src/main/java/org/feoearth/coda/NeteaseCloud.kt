@@ -23,14 +23,14 @@ internal data class NeteaseCloudSnapshot(val songs: List<CloudSong>, val size: L
 internal object NeteaseCloud {
     suspend fun list(uid: Long, cookies: Map<String, String>): NeteaseCloudSnapshot {
         val checkSession = sessionGuard(uid, cookies)
-        return fetch { offset, limit ->
+        return fetch(uid) { offset, limit ->
             checkSession()
             Netease.request("/v1/cloud/get", JSONObject().put("offset", offset).put("limit", limit), cookies)
                 .also { checkSession() }
         }
     }
 
-    internal fun fetch(page: (offset: Int, limit: Int) -> JSONObject): NeteaseCloudSnapshot {
+    internal fun fetch(owner: Long? = null, page: (offset: Int, limit: Int) -> JSONObject): NeteaseCloudSnapshot {
         val limit = 100
         val songs = linkedMapOf<Long, CloudSong>()
         var size: Long? = null
@@ -44,7 +44,7 @@ internal object NeteaseCloud {
             val previous = songs.size
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
-                val song = cloudSong(row) ?: continue
+                val song = cloudSong(row, owner) ?: continue
                 songs.putIfAbsent(song.cloudId, song)
             }
             val more = result.optBoolean("hasMore", rows.length() >= limit)
@@ -56,7 +56,7 @@ internal object NeteaseCloud {
         return NeteaseCloudSnapshot(songs.values.toList(), size, capacity)
     }
 
-    private fun cloudSong(row: JSONObject): CloudSong? {
+    private fun cloudSong(row: JSONObject, owner: Long?): CloudSong? {
         val simple = row.optJSONObject("simpleSong")
         val privateCloud = row.optJSONObject("privateCloud")
         val id = row.optLong("songId").takeIf { it > 0 }
@@ -68,6 +68,7 @@ internal object NeteaseCloud {
         val artist = row.string("artist") ?: privateCloud?.string("artist") ?: song?.artist.orEmpty()
         return CloudSong(id, (song ?: Track(id.toString(), "", "")).copy(
             title = name?.ifBlank { "未知歌曲" } ?: "未知歌曲", artist = artist,
+            privateCloud = true, cloudAccount = owner?.toString(),
         ))
     }
 

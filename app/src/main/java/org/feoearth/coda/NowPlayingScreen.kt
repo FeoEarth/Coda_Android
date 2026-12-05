@@ -658,6 +658,11 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
     var manualLyrics by remember(track.id) { mutableStateOf(false) }
     if (similar) SimilarSongsDialog(track, model) { similar = false }
     if (manualLyrics) ManualLyricsDialog(model, track) { manualLyrics = false }
+    var sourcePicker by remember(track.id) { mutableStateOf<Boolean?>(null) }
+    sourcePicker?.let { platforms ->
+        PlaybackSourcePicker(model.playbackSources, track, model.playbackQuality, platforms,
+            PlaybackPreference(model.audioQuality, model.alwaysHighestQuality)) { sourcePicker = null }
+    }
     val lyricState = model.lyricsStore.forTrack(track)
     val lyricLines = lyricState.document?.lines.orEmpty()
     val report = rememberCodaToast()
@@ -692,6 +697,16 @@ internal fun PlayerTrackMenu(model: CodaModel, track: Track, tint: Color = Color
                     }
                     if (model.personalFmPlaying && track.libraryProvider == MusicProvider.Netease) {
                         CodaMenuItem("不喜欢这首歌", destructive = true) { menu = false; model.trashRadioSong() }
+                    }
+                    if (track.localUri == null && track.playbackProvider != null) {
+                        CodaMenuItem("播放平台", icon = disclosure, subtitle = model.playbackQuality.resource?.platform?.label) {
+                            menu = false
+                            sourcePicker = true
+                        }
+                        CodaMenuItem("音源优选", icon = disclosure) {
+                            menu = false
+                            sourcePicker = false
+                        }
                     }
                     CodaMenuItem(PlayerMenu.LyricSource.title, icon = disclosure, subtitle = lyricState.subtitle) {
                         section = PlayerMenu.LyricSource

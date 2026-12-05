@@ -373,6 +373,7 @@ internal class QQLibrary(saved: Map<String, String> = QQMusic.credentials) {
                 val title = runCatching { Base64.getDecoder().decode(fileName).toString(Charsets.UTF_8) }.getOrNull()
                     ?.takeIf { it.isNotBlank() && it.none(Char::isISOControl) && '\uFFFD' !in it } ?: fileName
                 val track = QQMusic.tracks(JSONArray().put(row.optJSONObject("song_info"))).firstOrNull()
+                    ?.copy(privateCloud = true, cloudAccount = original?.id)
                 result.putIfAbsent(id, QQCloudFile(id, title.ifEmpty { track?.title.orEmpty() }, track.takeUnless { row.optInt("matched") == 2 }))
             }
             if (data.optInt("has_more") != 1) break

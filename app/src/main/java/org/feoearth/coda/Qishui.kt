@@ -31,6 +31,14 @@ internal object Qishui {
     }
 
     @Volatile var credentials: Map<String, String> = emptyMap()
+        set(value) {
+            val changed = !hasSameSession(value)
+            field = value
+            if (changed) ThirdPartyServices.accountChanged()
+        }
+
+    internal fun hasSameSession(account: Map<String, String>): Boolean =
+        qishuiSessionIdentity(credentials) == qishuiSessionIdentity(account)
 
     private const val keywordAgent = "LunaPC/3.3.0(359450208)"
     private val keywordQuery = mapOf("aid" to "386088", "app_name" to "luna_pc",
@@ -62,12 +70,12 @@ internal object Qishui {
         var position = if (cursor == "0") 0 else page
         val visited = mutableSetOf<String>()
         while (position <= page && position < 200 && visited.add(cursor)) {
-            val body = QishuiSearchTransport.fetch(entity, keyword, cursor)
+            val body = QishuiSigner.client.search(entity, keyword, cursor)
             if (!body.has("result_groups")) throw IOException("汽水音乐搜索响应不完整")
             val groups = body.rows("result_groups")
-            val pagination = groups.firstOrNull { it.flag("has_more") } ?: groups.firstOrNull()
+            val pagination = groups.firstOrNull { it.qishuiFlag("has_more") } ?: groups.firstOrNull()
             val nextCursor = pagination?.string("next_cursor") ?: body.string("next_cursor", "cursor")
-            val more = if (pagination?.has("has_more") == true) pagination.flag("has_more") else body.flag("has_more")
+            val more = if (pagination?.has("has_more") == true) pagination.qishuiFlag("has_more") else body.qishuiFlag("has_more")
             val next = (position + 1).takeIf { more && nextCursor != null && nextCursor != cursor && it < 200 }
             if (next != null) synchronized(searchCursors) {
                 searchCursors[SearchCursor(keyword, kind, next)] = requireNotNull(nextCursor)
@@ -87,17 +95,30 @@ internal object Qishui {
                 ?: resource.optJSONObject("track") else resource.optJSONObject(entity)
         }
         if (kind == CatalogKind.Songs) return CatalogResults(tracks = objects.mapNotNull(::song), nextOffset = next)
-        val cards = objects.mapNotNull { item ->
-            val id = item.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
-            val title = item.string("public_title", "title", "name", "simple_display_name") ?: return@mapNotNull null
-            val credit = item.rows("artists").mapNotNull { it.string("name", "simple_display_name") }.joinToString(" / ")
-            val art = image(item.opt("url_cover") ?: item.opt("cover_url") ?: item.opt("url_avatar") ?: item.opt("avatar_url"))
-            val date = item.optLong("release_date").let { if (it in 1..9_999_999_999L) it * 1000 else it }
-            CatalogEntry(id, title, credit, art, kind, MusicProvider.Qishui, remoteKey = id.toString(),
-                providerSource = item.optInt("type", item.optInt("playlist_type")),
-                trackCount = item.optInt("count_tracks", item.optInt("track_count")), releaseTime = date)
-        }
-        return CatalogResults(entries = cards, nextOffset = next)
+        return CatalogResults(entries = objects.mapNotNull { catalogEntry(it, kind) }, nextOffset = next)
+    }
+
+    internal fun catalogEntry(item: JSONObject, kind: CatalogKind): CatalogEntry? {
+        if (kind == CatalogKind.Playlists) return playlistEntry(item)
+        val id = item.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+        val title = item.string("public_title", "title", "name", "simple_display_name") ?: return null
+        val credit = item.rows("artists").mapNotNull { it.string("name", "simple_display_name") }.joinToString(" / ")
+        val art = image(item.opt("url_cover") ?: item.opt("cover_url") ?: item.opt("url_avatar") ?: item.opt("avatar_url"))
+        val date = item.optLong("release_date").let { if (it in 1..9_999_999_999L) it * 1000 else it }
+        return CatalogEntry(id, title, credit, art, kind, MusicProvider.Qishui, remoteKey = id.toString(),
+            trackCount = item.optInt("count_tracks", item.optInt("track_count")), releaseTime = date)
+    }
+
+    internal fun playlistEntry(item: JSONObject, account: String? = null): CatalogEntry? {
+        val id = item.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+        val title = item.string("public_title", "title", "name") ?: return null
+        val creator = item.optJSONObject("owner") ?: item.optJSONObject("creator")
+        val owner = creator?.string("id", "user_id") ?: item.string("owner_id", "creator_id")
+        val type = item.optInt("type", item.optInt("playlist_type"))
+        return CatalogEntry(id, title, creator?.string("nickname", "name").orEmpty(),
+            image(item.opt("url_cover") ?: item.opt("cover_url")), CatalogKind.Playlists, MusicProvider.Qishui,
+            remoteKey = id.toString(), providerSource = type, owned = account != null && (account == owner || item.qishuiFlag("is_owner")),
+            likedList = type == 1, trackCount = item.optInt("count_tracks", item.optInt("track_count")))
     }
 
     internal fun keywordRows(body: JSONObject): List<SearchKeyword> = buildList {
@@ -154,22 +175,56 @@ internal object Qishui {
             return chart.rows("track_ranks").mapNotNull { song(it.optJSONObject("track")) }.distinctBy(Track::id)
         }
         val session = credentials
-        val result = mutableListOf<Track>()
-        val visited = mutableSetOf<String>()
+        return try {
+            loadPlaylist(entry, session, desktop = true)
+        } catch (expired: QishuiSessionExpired) {
+            throw expired
+        } catch (_: IOException) {
+            checkAudioRequest()
+            if (!hasSameSession(session)) throw SignerConfigurationChanged()
+            loadPlaylist(entry, session, desktop = false)
+        }
+    }
+
+    private fun loadPlaylist(entry: CatalogEntry, session: Map<String, String>, desktop: Boolean): List<Track> {
+        val result = linkedMapOf<String, Track>()
+        val visited = mutableSetOf("")
+        val id = entry.remoteKey ?: entry.id.toString()
         var cursor = ""
         repeat(200) {
-            val parameters = chartQuery + mapOf("playlist_id" to entry.id.toString(), "cursor" to cursor, "count" to "50")
-            val body = get("$pc/luna/pc/playlist/detail", parameters, account = session)
+            checkAudioRequest()
+            if (!hasSameSession(session)) throw SignerConfigurationChanged()
+            val body = if (desktop) officialRequest("/luna/pc/playlist/detail",
+                mapOf("playlist_id" to id, "cursor" to cursor, "count" to "50"), session)
+                else get("$app/luna/playlist/detail", emptyMap(), account = session,
+                    payload = JSONObject().put("playlist_id", id).put("playlist_type", entry.providerSource)
+                        .put("cursor", cursor).put("count", 50))
+            if (!hasSameSession(session)) throw SignerConfigurationChanged()
             val page = body.optJSONObject("data") ?: body
-            result += page.rows("media_resources").mapNotNull { resource ->
-                val entity = resource.optJSONObject("entity") ?: resource
-                song(entity.optJSONObject("track_wrapper")?.optJSONObject("track") ?: entity.optJSONObject("track"))
+            val rows = page.optJSONArray("media_resources")
+            val more = page.qishuiFlag("has_more")
+            val total = page.optJSONObject("playlist")?.optInt("count_tracks", -1) ?: -1
+            if (rows == null && (more || total != 0 && (cursor.isEmpty() || result.isEmpty()))) {
+                throw IOException("汽水歌单响应不完整")
             }
-            if (!page.flag("has_more")) return result.distinctBy(Track::id)
-            cursor = page.text("next_cursor") ?: throw IOException("汽水歌单分页数据不完整")
-            if (!visited.add(cursor)) throw IOException("汽水歌单分页未推进")
+            val resources = rows.objects()
+            resources.mapNotNull(::resourceSong).forEach { result.putIfAbsent(it.id, it) }
+            if (!more) {
+                val videoOnly = resources.any {
+                    val element = it.optJSONObject("entity") ?: it
+                    element.has("video") || element.has("ugc_video")
+                }
+                if (result.isEmpty() && total > 0 && !videoOnly) throw IOException("汽水歌单未返回曲目")
+                return result.values.toList()
+            }
+            cursor = page.string("next_cursor")?.takeIf(visited::add) ?: throw IOException("汽水歌单分页未推进")
         }
         throw IOException("汽水歌单超出分页限制")
+    }
+
+    internal fun resourceSong(resource: JSONObject): Track? {
+        val entity = resource.optJSONObject("entity") ?: resource
+        return song(entity.optJSONObject("track_wrapper")?.optJSONObject("track") ?: entity.optJSONObject("track"))
     }
 
     private fun publicDetail(entry: CatalogEntry): List<Track> {
@@ -204,7 +259,7 @@ internal object Qishui {
         val returnedCursor = body.text("next_cursor")
         val status = body.optJSONObject("status_info")
         if (!body.has("albums") && status != null && status.optInt("status_code") == 0 && body.optInt("status_code") == 0 &&
-            !body.flag("has_more") && (returnedCursor == null || returnedCursor == "0" || returnedCursor == cursor)) {
+            !body.qishuiFlag("has_more") && (returnedCursor == null || returnedCursor == "0" || returnedCursor == cursor)) {
             return CatalogPage(emptyList())
         }
         val albums = body.optJSONArray("albums") ?: throw IOException("汽水音乐专辑列表响应不完整")
@@ -217,7 +272,7 @@ internal object Qishui {
                 releaseTime = if (date in 1 until 10_000_000_000L) date * 1000 else date)
         }.distinctBy(CatalogEntry::id)
         val next = returnedCursor?.takeIf {
-            it != "0" && it != cursor && albums.length() > 0 && (!body.has("has_more") || body.flag("has_more"))
+            it != "0" && it != cursor && albums.length() > 0 && (!body.has("has_more") || body.qishuiFlag("has_more"))
         }
         return CatalogPage(entries, next)
     }
@@ -229,15 +284,18 @@ internal object Qishui {
 
     fun profile(session: Map<String, String>): Map<String, String> {
         require(validToken(session["sessionid"]))
-        val result = get("$pc/luna/pc/me", mapOf("aid" to "386088"), account = session)
+        var rotated = emptyMap<String, String>()
+        val result = get("$pc/luna/pc/me", mapOf("aid" to "386088"), account = session, onCookies = { cookies ->
+            rotated = profileCookieUpdates(cookies)
+        })
         val user = result.optJSONObject("my_info") ?: result.optJSONObject("user_info") ?: result.optJSONObject("user")
             ?: result.optJSONObject("me") ?: result
-        val id = user.text("id") ?: user.text("user_id") ?: throw IOException("汽水账号已失效")
+        val id = user.text("id") ?: user.text("user_id") ?: throw QishuiSessionExpired()
         val storedID = session["userid"]
         if (storedID != null && storedID != id) throw IOException("汽水账号与导入凭证不一致")
         val account = buildMap {
             put("userid", id)
-            put("sessionid", session["sessionid"].orEmpty())
+            putAll(qishuiLoginCredentials(qishuiCookies(session) + rotated) ?: throw QishuiSessionExpired())
             user.opt("is_vip")?.takeUnless { it == JSONObject.NULL }?.let { put("is_vip", it.toString()) }
             put("nickname", user.text("nickname") ?: user.text("name") ?: "汽水音乐账号")
             val avatar = sequenceOf("medium_avatar_url", "large_avatar_url", "avatar_url", "avatar_medium",
@@ -257,18 +315,24 @@ internal object Qishui {
                 "aid" to "386088", "iid" to "27960026095955", "version_code" to "30020100",
                 "cursor" to cursor, "count" to "50",
             ), account = session)
-            result += body.rows("playlists").mapNotNull { item ->
-                val id = item.text("id")?.toLongOrNull() ?: return@mapNotNull null
-                val title = item.text("public_title") ?: item.text("title") ?: item.text("name") ?: return@mapNotNull null
-                CatalogEntry(id, title, "", image(item.opt("url_cover") ?: item.opt("cover_url")), CatalogKind.Playlists,
-                    MusicProvider.Qishui, remoteKey = id.toString(), likedList = item.optInt("type", item.optInt("playlist_type")) == 1,
-                    trackCount = item.optInt("count_tracks"))
-            }
-            if (!body.flag("has_more")) return result.distinctBy(CatalogEntry::id)
+            if (body.optJSONArray("playlists") == null &&
+                (body.qishuiFlag("has_more") || !QishuiLibrary.success(body))) throw IOException("汽水歌单未返回列表")
+            result += body.rows("playlists").mapNotNull { playlistEntry(it, session["userid"]) }
+            if (!body.qishuiFlag("has_more")) return result.distinctBy(CatalogEntry::id)
             cursor = body.text("next_cursor") ?: throw IOException("汽水歌单分页数据不完整")
             if (!visited.add(cursor)) throw IOException("汽水歌单分页未推进")
         }
         throw IOException("汽水歌单超出分页限制")
+    }
+
+    internal fun appendRecentPlay(track: Track, session: Map<String, String>) {
+        require(track.playbackProvider == MusicProvider.Qishui)
+        val id = track.id.substringAfter(':').takeIf { it.matches(Regex("[0-9]{1,20}")) } ?: throw TrackUnavailable()
+        if (!hasSameSession(session) || !validToken(session["sessionid"])) throw SignerConfigurationChanged()
+        val response = officialRequest("/luna/pc/me/recently-played-media",
+            mapOf("iid" to "27960026095955"), session,
+            JSONObject().put("media", JSONArray().put(JSONObject().put("id", id).put("type", "track"))))
+        if (!QishuiLibrary.success(response)) throw IOException("汽水音乐未确认播放记录")
     }
 
     fun recentPlays(session: Map<String, String>): List<ListeningEntry> {
@@ -284,7 +348,7 @@ internal object Qishui {
                 "device_platform" to "windows", "cursor" to cursor, "count" to "50", "media_type" to "track", "scene" to "",
             ), agent = "LunaPC/3.3.0(359450208)", account = session)
             val rows = response.optJSONArray("media")
-            val more = response.flag("has_more")
+            val more = response.qishuiFlag("has_more")
             if (rows == null && (more || response.optInt("total_num") != 0 || !response.text("next_cursor").isNullOrEmpty())) {
                 throw IOException("汽水历史记录格式无法识别")
             }
@@ -307,7 +371,7 @@ internal object Qishui {
             "count" to "20", "cursor" to cursor.orEmpty(), "sort_type" to (if (hot) "hot" else "time"),
             "image_strategy" to "2"), account = cookies)
         val total = body.commentCount("count")
-        val more = body.flag("has_more")
+        val more = body.qishuiFlag("has_more")
         val comments = body.optJSONArray("comments")
         if (comments == null && (total != 0 || more)) throw IOException("汽水评论暂时无法读取")
         val next = body.string("cursor")?.takeIf { it != cursor }
@@ -326,7 +390,7 @@ internal object Qishui {
         val items = comments.objects()
         val rows = items.mapNotNull { item ->
             commentRow(item.string("id"), author(item.optJSONObject("user")), item.string("content"),
-                item.commentCount("count_digged") ?: 0, item.flag("user_digged"), commentTime(item.string("time_created")),
+                item.commentCount("count_digged") ?: 0, item.qishuiFlag("user_digged"), commentTime(item.string("time_created")),
                 item.commentReplies("beReplied", "reply_comments", "replies") { author(it.optJSONObject("user")) },
                 fallbackName = "汽水音乐用户")
         }
@@ -366,118 +430,84 @@ internal object Qishui {
             else runCatching { song(track(trackInfo(hit.id.substringAfter(':'), true))) }.getOrNull() ?: hit
         }
 
-    fun stream(id: String): URI = resolveStream(id) { resource, _ ->
-        if (resource.playAuth == null) resource.url else throw TrackUnavailable()
-    }
+    internal fun playbackTrackInfo(id: String, session: Map<String, String>): JSONObject =
+        QishuiSigner.client.request("/luna/pc/track_v2", account = session, payload = JSONObject()
+            .put("track_id", id).put("media_type", "track")
+            .put("queue_type", "favorite_track_playlist").put("scene_name", "library"))
 
-    fun resolveStream(id: String, prepare: (QishuiStream, Map<String, String>) -> URI): URI =
-        audioResource(id, null, prepare).url
-
-    fun audioResource(
-        id: String, requested: AudioQuality?, prepare: (QishuiStream, Map<String, String>) -> URI,
-        highest: Boolean = requested == null, rejected: RejectedAudio = RejectedAudio(), duration: Long = 0,
-    ): OfficialAudio {
-        val session = credentials
-        val order = AudioQualityPolicy.order(MusicProvider.Qishui, requested ?: AudioQuality.Standard, highest)
-        val candidates = AudioCandidates(order, rejected)
-        val resources = playbackBatches(id, session).flatten().distinctBy(QishuiStream::url).toList()
-            .sortedWith(compareBy<QishuiStream> { order.indexOf(it.quality).takeIf { rank -> rank >= 0 } ?: order.size }
-                .thenBy { it.playAuth != null }.thenByDescending(QishuiStream::bitrate))
-        for (resource in resources.take(12)) {
-            checkAudioRequest()
-            if (credentials != session) throw TrackUnavailable("汽水音乐账号已切换")
-            val variant = "qishui/${resource.url.rawPath}"
-            if (variant in rejected.variants) continue
-            val media = candidates.tryResource {
-                val probed = inspect(resource, duration) ?: return@tryResource null
-                if (probed.quality != null && probed.quality !in order || probed.specification?.hasDecoder() == false) {
-                    return@tryResource null
-                }
-                if (!rejected.accepts(probed)) return@tryResource null
-                val url = prepare(resource, session)
-                if (url.scheme == "file") OfficialAudioProbe.local(url, duration)?.copy(tierCode = variant, fileId = probed.fileId)
-                else probed.copy(url = url)
-            }
-            candidates.offer(media, fallback = resource.playAuth == null &&
-                resource.quality in setOf(null, AudioQuality.Standard))
-            if (candidates.canStop(order.first())) break
-        }
-        if (credentials != session) throw TrackUnavailable("汽水音乐账号已切换")
-        return candidates.result()
-    }
-
-    fun qualityOptions(id: String, duration: Long): List<DetectedQuality> {
-        val account = credentials
-        val media = playbackBatches(id, account).flatten().distinctBy(QishuiStream::url).take(12).mapNotNull {
-            checkAudioRequest()
-            inspect(it, duration)
-        }.toList()
-        if (credentials != account) throw TrackUnavailable("汽水音乐账号已切换")
-        return media.qualityOptions()
-    }
-
-    private fun inspect(resource: QishuiStream, duration: Long): OfficialAudio? =
-        OfficialAudioProbe.remote(resource.url, "https://qishui.douyin.com/", duration, bitrateBps(resource.bitrate))
-            ?.copy(fileId = resource.url.rawPath, tierCode = "qishui/${resource.url.rawPath}")
-
-    private fun playbackBatches(id: String, session: Map<String, String>): Sequence<List<QishuiStream>> = sequence {
-        fun allowed(items: List<QishuiStream>) = items.filter { it.playAuth == null || validToken(session["sessionid"]) }
-        for (fromPC in listOf(true, false)) {
-            if (credentials != session || Thread.currentThread().isInterrupted) break
-            val body = runCatching { trackInfo(id, fromPC, session) }.getOrNull() ?: continue
-            val track = track(body) ?: continue
-            val player = body.optJSONObject("track_player") ?: body.optJSONObject("seo_track")?.optJSONObject("track_player")
-                ?: continue
-            val direct = runCatching { playable(track, player) }.getOrDefault(emptyList())
-            if (direct.isNotEmpty()) yield(allowed(direct))
-            val playerLink = mediaURI(player.text("url_player_info")) ?: continue
-            val external = runCatching { http(playerLink, browser) }.getOrNull() ?: continue
-            val result = external.optJSONObject("Result") ?: external.optJSONObject("result") ?: continue
-            val data = result.optJSONObject("Data") ?: result.optJSONObject("data") ?: continue
-            val streams = data.opt("PlayInfoList") ?: data.opt("play_info_list")
-            yield(allowed(runCatching { playable(track, JSONObject().put("video_model", streams)) }.getOrDefault(emptyList())))
-        }
-        if (credentials != session) throw TrackUnavailable()
-    }
-
-    private fun playable(track: JSONObject, player: JSONObject): List<QishuiStream> {
-        val full = track.optLong("duration")
+    internal fun playbackResources(
+        id: String, body: JSONObject, expectedDuration: Long, signed: Boolean,
+        fetchPlayerInfo: (URI) -> JSONObject = { http(it, browser) },
+    ): List<QishuiStream> {
+        val track = track(body) ?: throw TrackUnavailable("汽水接口未返回歌曲身份")
+        if (track.string("id") != id) throw TrackUnavailable("汽水接口返回了不同歌曲")
+        val player = body.optJSONObject("track_player") ?: body.optJSONObject("seo_track")?.optJSONObject("track_player")
+            ?: throw TrackUnavailable("汽水音乐未提供播放资源")
+        val full = track.optLong("duration", track.optLong("duration_ms")).takeIf { it > 0 } ?: expectedDuration
+        if (expectedDuration > 0 && !PlaybackDuration.matches(expectedDuration, full)) throw TrackUnavailable("汽水歌曲时长不符")
         val expires = player.optLong("expire_at")
-        if (full <= 0 || expires > 0 && expires <= System.currentTimeMillis() / 1000) return emptyList()
-        val range = track.optJSONObject("playable_range")
-        val granted = range?.optLong("duration") ?: 0L
-        if ((range?.optLong("start") ?: 0L) != 0L || granted > 0 && granted < full - 1000L) return emptyList()
+        if (full <= 0 || expires > 0 && expires <= System.currentTimeMillis() / 1000) throw TrackUnavailable()
+        if (isRestricted(track, full) || isRestricted(player, full)) throw TrackUnavailable("汽水音乐仅提供试听或无整曲权益")
+        val result = mutableListOf<QishuiStream>()
         var model = player.opt("video_model")
-        repeat(3) { if (model is String) model = JSONTokener(model as String).nextValue() }
-        val matches = mutableListOf<QishuiStream>()
-        collectStreams(model, 0L, null, full, matches, 0)
-        return matches.distinctBy { it.url }.sortedWith(compareBy<QishuiStream> { it.playAuth != null }
-            .thenByDescending { it.bitrate })
+        repeat(3) { if (model is String) model = runCatching { JSONTokener(model as String).nextValue() }.getOrNull() }
+        collectStreams(model, 0, null, full, result, 0)
+        if (result.isEmpty()) {
+            val address = mediaURI(player.text("url_player_info"))
+            if (address != null) {
+                val external = fetchPlayerInfo(address)
+                val envelope = external.optJSONObject("Result") ?: external.optJSONObject("result")
+                val data = envelope?.optJSONObject("Data") ?: envelope?.optJSONObject("data")
+                val streams = data?.opt("PlayInfoList") ?: data?.opt("play_info_list")
+                collectStreams(streams, 0, null, full, result, 0)
+            }
+        }
+        val allowed = result.filter { it.playAuth == null || signed }.distinctBy(QishuiStream::url)
+        if (allowed.isEmpty()) throw TrackUnavailable("汽水音乐没有可核验的整曲资源")
+        return allowed
+    }
+
+    private fun isRestricted(row: JSONObject, full: Long): Boolean {
+        val range = row.optJSONObject("playable_range")
+        if (listOf("is_preview", "preview_only", "is_trial").any { row.qishuiFlag(it) }) return true
+        if (listOf("can_play", "playable").any { row.has(it) && !row.isNull(it) && !row.qishuiFlag(it) }) return true
+        val start = range?.optLong("start", range.optLong("start_ms")) ?: 0L
+        val playable = range?.optLong("duration", range.optLong("duration_ms")) ?: 0L
+        val end = range?.optLong("end", range.optLong("end_ms")) ?: 0L
+        return start != 0L || playable > 0 && playable < full - minOf(1000, full / 20) ||
+            end > 0 && end < full - minOf(1000, full / 20)
     }
 
     private fun collectStreams(
         node: Any?, inheritedDuration: Long, inheritedAuth: String?, full: Long,
         result: MutableList<QishuiStream>, depth: Int,
     ) {
-        if (depth >= 12 || result.size >= 80) return
+        if (depth >= 12 || result.size >= 40) return
         if (node is JSONArray) {
             for (index in 0 until node.length()) collectStreams(node.opt(index), inheritedDuration, inheritedAuth, full, result, depth + 1)
             return
         }
-        if (node !is JSONObject) return
+        if (node !is JSONObject || isRestricted(node, full)) return
         val meta = node.optJSONObject("video_meta")
         val expiry = node.optLong("expire_at")
         if (expiry > 0 && expiry <= System.currentTimeMillis() / 1000) return
         val time = number(node, "video_duration", "duration", "Duration") ?: meta?.optDouble("duration")?.takeIf { it.isFinite() }
-        val duration = if (time != null && time > 0) (if (time > 1000) time else time * 1000).toLong() else inheritedDuration
+        val milliseconds = number(node, "duration_ms", "durationMS")
+        val duration = when {
+            milliseconds != null && milliseconds > 0 -> milliseconds.toLong()
+            time != null && time > 0 -> if (time >= 1_000) time.toLong() else (time * 1_000).toLong()
+            else -> inheritedDuration
+        }
         val ownAuth = authKeys.firstNotNullOfOrNull { node.text(it) } ?: listOf("encrypt_info", "EncryptInfo", "encryptInfo")
             .firstNotNullOfOrNull { name -> node.optJSONObject(name)?.let { item -> authKeys.firstNotNullOfOrNull { item.text(it) } } }
             ?: inheritedAuth
-        if (duration > 0 && duration >= full - 1000) {
+        if (duration > 0 && kotlin.math.abs(duration - full) <= minOf(1000, full / 20)) {
             val rate = (number(node, "bitrate", "Bitrate", "BitRate") ?: meta?.optDouble("bitrate") ?: 0.0).toLong()
-            val size = number(node, "size", "Size", "FileSize")?.toLong()?.takeIf { it > 0 }
-            val format = node.string("format", "Format", "codec", "Codec")?.lowercase()
-            val name = node.string("quality", "Quality", "definition", "Definition")?.lowercase().orEmpty()
+            val size = (number(node, "size", "Size", "FileSize", "file_size") ?: meta?.optDouble("size"))?.toLong()?.takeIf { it > 0 }
+            val format = (node.string("codec_type", "format", "Format", "codec", "Codec", "vtype")
+                ?: meta?.string("codec_type", "format"))?.lowercase()
+            val name = (node.string("quality", "Quality", "definition", "Definition", "gear_des_key")
+                ?: meta?.string("quality"))?.lowercase().orEmpty()
             val quality = when {
                 format in setOf("flac", "alac", "wav") -> if (node.optInt("sample_rate") > 48_000 || node.optInt("bit_depth") > 16)
                     AudioQuality.HiRes else AudioQuality.Lossless
@@ -486,12 +516,12 @@ internal object Qishui {
                 else -> (bitrateBps(rate) ?: estimatedBitrate(size, duration))?.let(AudioHeader::lossyTier)
             }
             val url = addresses.firstNotNullOfOrNull { key -> mediaURI(node.text(key)) }
-            if (url != null) result += QishuiStream(url, rate, ownAuth, quality, size)
+            if (url != null) result += QishuiStream(url, rate, ownAuth, quality, size, duration)
         }
         node.keys().forEach { collectStreams(node.opt(it), duration, ownAuth, full, result, depth + 1) }
     }
 
-    private fun trackInfo(id: String, fromPC: Boolean, session: Map<String, String> = credentials): JSONObject {
+    internal fun trackInfo(id: String, fromPC: Boolean, session: Map<String, String> = credentials): JSONObject {
         require(id.matches(Regex("[0-9]{1,20}")))
         val query = mapOf("track_id" to id, "device_platform" to "web")
         return if (fromPC) get("$pc/luna/pc/track_v2", query + mapOf("media_type" to "track", "aid" to "386088",
@@ -499,8 +529,8 @@ internal object Qishui {
         else get("$app/luna/h5/seo_track", query, agent = browser, account = session)
     }
 
-    private fun track(body: JSONObject) = body.optJSONObject("track") ?: body.optJSONObject("track_info")
-        ?: body.optJSONObject("seo_track")?.optJSONObject("track")
+    private fun track(body: JSONObject) = sequenceOf(body.optJSONObject("track"), body.optJSONObject("track_info"),
+        body.optJSONObject("seo_track")?.optJSONObject("track")).firstOrNull { it?.string("id") != null }
 
     private fun song(track: JSONObject?): Track? {
         val id = track?.text("id") ?: return null
@@ -517,7 +547,7 @@ internal object Qishui {
             isrc = track.text("isrc"))
     }
 
-    private fun image(value: Any?, size: Int = 960): String? {
+    internal fun image(value: Any?, size: Int = 960): String? {
         if (value is String) return value.takeIf { it.startsWith("https://") }
         if (value !is JSONObject) return null
         val path = value.text("uri")
@@ -530,6 +560,18 @@ internal object Qishui {
         return if (first != null && path != null && first.endsWith('/') && !first.contains(path)) first + path else first
     }
 
+    internal fun decodeResponse(body: String): JSONObject {
+        if (body.isBlank()) throw IOException("汽水音乐返回空响应")
+        return try { JSONObject(body) } catch (_: org.json.JSONException) { throw IOException("汽水音乐响应格式无效") }
+    }
+
+    internal fun profileCookieUpdates(headers: List<String>): Map<String, String> {
+        val cookies = headers.flatMap { runCatching { java.net.HttpCookie.parse(it) }.getOrDefault(emptyList()) }
+            .filter { it.name in qishuiCookieNames && it.maxAge != 0L && validToken(it.value) }.associate { it.name to it.value }
+        val token = cookies["sessionid"] ?: cookies["sessionid_ss"] ?: return cookies
+        return cookies + ("sessionid" to token)
+    }
+
     internal fun validToken(value: String?) = value != null && value.length in 1..4096 &&
         value.all { it.code in 33..126 && it !in ";," }
 
@@ -538,17 +580,25 @@ internal object Qishui {
         it.scheme == "https" && it.userInfo == null && mediaDomains.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
+    internal fun officialRequest(path: String, query: Map<String, String>, session: Map<String, String> = emptyMap(),
+        payload: JSONObject? = null): JSONObject {
+        require(path.startsWith("/luna/") && path.matches(Regex("[/a-zA-Z0-9_-]+")))
+        return get("$pc$path", keywordQuery + query, keywordAgent, session, payload)
+    }
+
     private fun get(
         address: String, query: Map<String, String>, agent: String = "LunaPC/3.0.0(290101097)",
         account: Map<String, String> = emptyMap(), payload: JSONObject? = null,
+        onCookies: ((List<String>) -> Unit)? = null,
     ): JSONObject {
         val encoded = query.entries.sortedBy { it.key }.joinToString("&") {
             "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
         }
-        return http(URI("$address?$encoded"), agent, payload, account["sessionid"])
+        return http(URI("$address?$encoded"), agent, payload, account, onCookies)
     }
 
-    private fun http(uri: URI, agent: String, payload: JSONObject? = null, session: String? = null): JSONObject {
+    private fun http(uri: URI, agent: String, payload: JSONObject? = null, session: Map<String, String> = emptyMap(),
+        onCookies: ((List<String>) -> Unit)? = null): JSONObject {
         val connection = uri.toURL().openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 8_000
@@ -556,8 +606,9 @@ internal object Qishui {
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("User-Agent", agent)
             connection.setRequestProperty("Accept", "application/json")
-            if (validToken(session) && uri.host in listOf("api.qishui.com", "beta-luna.douyin.com")) {
-                connection.setRequestProperty("Cookie", "sessionid=$session")
+            val authenticated = validToken(session["sessionid"])
+            if (authenticated && uri.scheme == "https" && uri.host in listOf("api.qishui.com", "beta-luna.douyin.com")) {
+                connection.setRequestProperty("Cookie", qishuiCookieHeader(qishuiCookies(session)))
             }
             if (payload != null) {
                 connection.requestMethod = "POST"
@@ -566,11 +617,27 @@ internal object Qishui {
                 connection.outputStream.use { it.write(payload.toString().toByteArray()) }
             }
             val status = connection.responseCode
+            if (status == 401 && authenticated) throw QishuiSessionExpired()
             if (status !in 200..299) throw IOException("汽水音乐请求失败（HTTP $status）")
-            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { input ->
+                val text = StringBuilder()
+                val buffer = CharArray(8192)
+                while (true) {
+                    checkAudioRequest()
+                    val size = input.read(buffer)
+                    if (size < 0) break
+                    if (text.length + size > 4 * 1024 * 1024) throw IOException("汽水音乐响应过大")
+                    text.append(buffer, 0, size)
+                }
+                decodeResponse(text.toString())
+            }
             val statusInfo = body.optJSONObject("status_info")
             val code = statusInfo?.optInt("status_code") ?: body.optInt("status_code")
+            if (authenticated && code == 1000016) throw QishuiSessionExpired()
             if (code != 0) throw IOException("汽水音乐请求失败（$code）")
+            if (onCookies != null && uri.host == "api.qishui.com" && uri.path == "/luna/pc/me") {
+                onCookies(connection.headerFields.entries.firstOrNull { it.key.equals("set-cookie", true) }?.value.orEmpty())
+            }
             return body
         } finally {
             connection.disconnect()
@@ -581,7 +648,6 @@ internal object Qishui {
         keys.firstNotNullOfOrNull { objectValue.optDouble(it).takeIf { value -> value.isFinite() } }
 
     private fun JSONObject.text(key: String) = if (isNull(key)) null else optString(key).takeIf(String::isNotBlank)
-    private fun JSONObject.flag(key: String) = optString(key) in listOf("true", "1")
     private fun JSONObject.rows(key: String): List<JSONObject> {
         val array = optJSONArray(key) ?: return emptyList()
         return (0 until array.length()).mapNotNull(array::optJSONObject)
@@ -591,6 +657,33 @@ internal object Qishui {
     private val addresses = listOf("main_url", "main_play_url", "MainPlayUrl", "MainUrl", "url", "backup_url",
         "backup_play_url", "BackupPlayUrl", "BackupUrl", "backup_url_1")
 }
+
+private val qishuiCookieNames = setOf("sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt",
+    "uid_tt_ss", "ssid_ucp_v1", "session_tlb_tag", "passport_csrf_token", "passport_csrf_token_default")
+
+private fun qishuiCookies(credentials: Map<String, String>): Map<String, String> {
+    val saved = credentials["cookie"].orEmpty().split(';').mapNotNull { entry ->
+        val key = entry.substringBefore('=').trim()
+        val value = entry.substringAfter('=', "").trim()
+        if (key in qishuiCookieNames && Qishui.validToken(value)) key to value else null
+    }.toMap()
+    return saved + credentials.filter { (name, value) -> name in qishuiCookieNames && Qishui.validToken(value) }
+}
+
+private fun qishuiCookieHeader(cookies: Map<String, String>) =
+    cookies.toSortedMap().entries.joinToString("; ") { "${it.key}=${it.value}" }
+
+internal fun qishuiLoginCredentials(cookies: Map<String, String>): Map<String, String>? {
+    val filtered = qishuiCookies(cookies)
+    val token = filtered["sessionid"] ?: filtered["sessionid_ss"] ?: return null
+    val extra = qishuiCookieHeader(filtered - "sessionid")
+    return if (extra.isEmpty()) mapOf("sessionid" to token) else mapOf("sessionid" to token, "cookie" to extra)
+}
+
+internal fun qishuiSessionIdentity(credentials: Map<String, String>) =
+    credentials["userid"] to qishuiCookieHeader(qishuiCookies(credentials))
+
+internal fun JSONObject.qishuiFlag(key: String): Boolean = optString(key) in listOf("true", "1")
 
 internal fun readQishuiTransfer(text: CharSequence?): Map<String, String> {
     if (text == null || text.length !in 1..1_000_000) throw IOException("剪贴板中没有有效的 Coda 登录数据")
@@ -613,5 +706,6 @@ internal fun readQishuiTransfer(text: CharSequence?): Map<String, String> {
     if (uid.isBlank() || account.optString("id") != "qishui:$uid" ||
         credentials.optString("userid") != uid || !Qishui.validToken(session)
     ) throw IOException("汽水凭证中的账号不一致")
-    return mapOf("userid" to uid, "sessionid" to session)
+    val imported = mapOf("sessionid" to session, "cookie" to credentials.optString("cookie"))
+    return requireNotNull(qishuiLoginCredentials(imported)) + ("userid" to uid)
 }

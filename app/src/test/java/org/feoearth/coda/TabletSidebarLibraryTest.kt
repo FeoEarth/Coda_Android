@@ -35,15 +35,16 @@ class TabletSidebarLibraryTest {
     }
 
     @Test
-    fun providersWithUnclassifiedPlaylistsKeepThemTogether() {
+    fun qishuiSeparatesOwnedFromSavedAndSupportsCreatingWithoutShowingCloud() {
         val qishui = MusicProvider.Qishui
-        val playlist = saved.copy(provider = qishui)
-        val liked = liked.copy(provider = qishui)
-        val library = tabletSidebarLibrary(qishui, true, listOf(liked, playlist))
-
-        assertEquals(listOf(PhonePage.LikedSongs, PhonePage.OnlineHistory), library.shortcuts)
-        assertEquals(listOf(playlist), library.owned)
-        assertTrue(library.saved.isEmpty())
-        assertFalse(library.canCreate)
+        val qishuiOwned = owned.copy(provider = qishui)
+        val qishuiSaved = saved.copy(provider = qishui)
+        val qishuiLiked = liked.copy(provider = qishui)
+        val library = tabletSidebarLibrary(qishui, true, listOf(qishuiLiked, qishuiSaved, qishuiOwned))
+        assertEquals(listOf(PhonePage.LikedSongs, PhonePage.OnlineHistory, PhonePage.Collections), library.shortcuts)
+        assertEquals(qishuiLiked, library.liked)
+        assertEquals(listOf(qishuiOwned), library.owned)
+        assertEquals(listOf(qishuiSaved), library.saved)
+        assertTrue(library.canCreate)
     }
 }

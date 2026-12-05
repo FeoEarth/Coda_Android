@@ -79,61 +79,60 @@ internal class AggregateSearch(
     private val playable: (Track) -> Boolean = { it.fee == 0 },
     private val fetch: suspend (MusicProvider, String, CatalogKind, Int?) -> CatalogResults = ::fetchSearchPage,
     private val grace: Long = 2500,
+    private val publishVersions: (Track, List<Track>) -> Unit = { track, versions -> playbackVersions.remember(track, versions, aggregate = true) },
 ) {
-    private data class Request(val keyword: String, val providers: List<MusicProvider>)
-    private var request by mutableStateOf<Request?>(null)
-    private var session: Job? = null
-    private val feeds = mutableMapOf<CatalogKind, Feed>()
-    private val results = mutableStateMapOf<CatalogKind, CatalogSearchResult>()
+    private data class Request(val keyword: String, val order: List<MusicProvider>, val source: MusicProvider?) {
+        val providers: List<MusicProvider> get() = source?.let(::listOf) ?: order
+    }
+
+    private inner class Session(key: Request) {
+        val token = Job(scope.coroutineContext[Job])
+        val results = mutableStateMapOf<CatalogKind, CatalogSearchResult>()
+        val feeds = CatalogKind.entries.associateWith { Feed(key, it, token, results) }
+    }
+
+    private var query by mutableStateOf<Pair<String, List<MusicProvider>>?>(null)
+    private val sessions = mutableStateMapOf<MusicProvider?, Session>()
     var provider by mutableStateOf<MusicProvider?>(null)
         private set
 
-    fun select(source: MusicProvider?) {
-        if (source == provider) return
-        clear()
-        provider = source
-    }
+    fun select(source: MusicProvider?) { provider = source }
 
     fun clear() {
-        session?.cancel()
-        session = null
-        request = null
-        feeds.clear()
-        results.clear()
+        sessions.values.forEach { it.token.cancel() }
+        sessions.clear()
+        query = null
     }
 
-    private fun target(raw: String) = Request(raw.trim(), provider?.let(::listOf) ?: order())
+    private fun target(raw: String) = raw.trim() to order()
 
     fun result(raw: String, kind: CatalogKind): CatalogSearchResult =
-        if (request == target(raw)) results[kind] ?: CatalogSearchResult() else CatalogSearchResult()
+        if (query == target(raw)) sessions[provider]?.results?.get(kind) ?: CatalogSearchResult() else CatalogSearchResult()
 
     fun search(raw: String, kind: CatalogKind?) {
         val next = target(raw)
-        if (next.keyword.isEmpty()) return
-        if (request != next) {
+        if (next.first.isEmpty()) return
+        if (query != next) {
             clear()
-            request = next
-            session = Job(scope.coroutineContext[Job])
+            query = next
         }
-        for (category in kind?.let(::listOf) ?: CatalogKind.entries) {
-            feeds.getOrPut(category) { Feed(next, category, requireNotNull(session)) }.initial()
-        }
+        val active = sessions.getOrPut(provider) { Session(Request(next.first, next.second, provider)) }
+        for (category in kind?.let(::listOf) ?: CatalogKind.entries) active.feeds.getValue(category).initial()
     }
 
     fun more(raw: String, kind: CatalogKind, retry: Boolean = false) {
-        if (target(raw) == request) feeds[kind]?.load(retry)
+        if (target(raw) == query) sessions[provider]?.feeds?.get(kind)?.load(retry)
     }
 
     fun invalidate(raw: String) {
-        if (request != null && request != target(raw)) clear()
+        if (query != null && query != target(raw)) clear()
     }
 
     suspend fun versions(track: Track): List<Track> {
-        val identity = SearchIdentity.song(track) ?: return emptyList()
-        val keyword = "${track.title} ${LyricMatching.artists(track).firstOrNull()?.name.orEmpty()}".trim()
-        return lookup(track.libraryProvider, listOf(keyword, LyricTitle(track.title).searchTitle).distinct(), CatalogKind.Songs) { result ->
-            result.tracks.firstOrNull { SearchIdentity.song(it)?.matches(identity) == true }
-        }
+        if (!track.canMatchPlaybackSource() || SearchIdentity.song(track) == null) return emptyList()
+        return lookup(track.playbackProvider, PlaybackIdentity.queries(track), CatalogKind.Songs) { result ->
+            result.tracks.firstOrNull { PlaybackIdentity.matches(track, it) }
+        }.also { playbackVersions.remember(track, it) }
     }
 
     suspend fun versions(entry: CatalogEntry): List<CatalogEntry> {
@@ -165,12 +164,17 @@ internal class AggregateSearch(
             attempts.mapNotNull { it.getOrNull() }
         }
 
-    private inner class Feed(val key: Request, val kind: CatalogKind, val token: Job) {
-        private val songs = SearchGroups(key.providers, SearchIdentity::song, playable, mergeWithinProvider = true)
-        private val cards = SearchGroups(key.providers, SearchIdentity::collection, { it.artwork != null })
+    private inner class Feed(
+        val key: Request, val kind: CatalogKind, val token: Job, val results: MutableMap<CatalogKind, CatalogSearchResult>,
+    ) {
+        private val songs = SearchGroups<Track>(key.providers,
+            { if (key.source == null) SearchIdentity.song(it) else null }, playable, mergeWithinProvider = true)
+        private val cards = SearchGroups<CatalogEntry>(key.providers,
+            { if (key.source == null) SearchIdentity.collection(it) else null }, { it.artwork != null })
         private val sources = key.providers.associateWith { SearchSource() }
         private val pendingSongs = mutableListOf<SearchGroups.Hit<Track>>()
         private val pendingCards = mutableListOf<SearchGroups.Hit<CatalogEntry>>()
+        private var batchTimer: Job? = null
         private var graceExpired = false
         private var batch = false
         private var page = 0
@@ -186,7 +190,8 @@ internal class AggregateSearch(
             batch = true
             graceExpired = false
             for (source in eligible.values) { source.failed = false; source.running = true }
-            val timer = work.launch {
+            batchTimer?.cancel()
+            batchTimer = work.launch {
                 delay(grace)
                 graceExpired = true
                 flushWhenReady()
@@ -202,7 +207,7 @@ internal class AggregateSearch(
                 } finally {
                     source.running = false
                     if (token.isActive) {
-                        if (sources.values.none { it.running }) timer.cancel()
+                        if (sources.values.none { it.running }) batchTimer?.cancel()
                         flushWhenReady()
                     }
                 }
@@ -219,13 +224,13 @@ internal class AggregateSearch(
             pendingSongs += tracks.mapIndexed { i, item -> SearchGroups.Hit(provider, item, source.rank + i) }
             pendingCards += entries.mapIndexed { i, item -> SearchGroups.Hit(provider, item, source.rank + i) }
             source.rank += response.tracks.size + response.entries.size
-            source.more = response.nextOffset != null && response.nextOffset != source.offset &&
-                (tracks.isNotEmpty() || entries.isNotEmpty())
+            source.more = response.nextOffset?.let { it != source.offset && source.cursors.add(it) } == true
             source.offset = response.nextOffset
         }
 
         private fun flushWhenReady() {
             if (batch && sources.values.any { it.running } && (!graceExpired || !loaded)) return
+            batchTimer?.cancel()
             batch = false
             songs.append(pendingSongs)
             cards.append(pendingCards)
@@ -238,6 +243,9 @@ internal class AggregateSearch(
         private fun publish(loading: Boolean = false) {
             val songRows = songs.results
             val cardRows = cards.results
+            if (key.source == null) songRows.filter { it.second.size > 1 }.forEach { (track, versions) ->
+                publishVersions(track, versions)
+            }
             val failed = sources.filterValues { it.failed }.keys
             val next = page.takeIf { sources.values.any { it.more && !it.failed && !it.running } }
             val data = CatalogResults(songRows.map { it.first }, cardRows.map { it.first }, next)
@@ -255,11 +263,12 @@ internal class AggregateSearch(
         var more = true
         var running = false
         var failed = false
+        val cursors = mutableSetOf<Int>()
         val seen = mutableSetOf<String>()
     }
 }
 
-private suspend fun fetchSearchPage(provider: MusicProvider, keyword: String, kind: CatalogKind, offset: Int?) =
+internal suspend fun fetchSearchPage(provider: MusicProvider, keyword: String, kind: CatalogKind, offset: Int?) =
     runInterruptible(Dispatchers.IO) {
         when (provider) {
             MusicProvider.Netease -> Netease.search(keyword, kind, offset ?: 0, if (kind == CatalogKind.Songs) 30 else 20, anonymous = true)

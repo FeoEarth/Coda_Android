@@ -16,6 +16,7 @@ import javax.crypto.spec.SecretKeySpec
 
 internal data class QishuiStream(
     val url: URI, val bitrate: Long, val playAuth: String?, val quality: AudioQuality? = null, val bytes: Long? = null,
+    val durationMs: Long = 0,
 )
 
 internal object QishuiAudio {
@@ -163,19 +164,36 @@ internal object QishuiAudio {
     private class InvalidAudio : IOException("无法解码汽水音乐授权音频")
 }
 
-internal class QishuiAudioCache(private val cacheDir: File) {
-    @Synchronized
+internal class QishuiAudioCache private constructor(private val cacheDir: File) {
+    private val locks = List(4) { Any() }
+
     fun prepare(stream: QishuiStream, account: Map<String, String>): URI {
         val auth = stream.playAuth ?: return stream.url
-        if (!Qishui.validToken(account["sessionid"]) || Qishui.credentials != account) throw TrackUnavailable()
+        if (!Qishui.validToken(account["sessionid"]) || !Qishui.hasSameSession(account)) throw TrackUnavailable()
+        fun checkAccount() {
+            checkAudioRequest()
+            if (!Qishui.hasSameSession(account)) throw TrackUnavailable("汽水音乐账号已切换")
+            ThirdPartyServices.acquire(SignerPurpose.Account, account["userid"])
+        }
+        checkAccount()
         val key = QishuiAudio.key(auth)
         val id = digestOf(account["sessionid"].orEmpty().toByteArray() +
             stream.url.rawPath.orEmpty().toByteArray() + key)
+        return synchronized(locks[(id.hashCode() and Int.MAX_VALUE) % locks.size]) {
+            checkAccount()
+            prepareFile(stream, key, id, ::checkAccount)
+        }
+    }
+
+    private fun prepareFile(stream: QishuiStream, key: ByteArray, id: String, checkAccount: () -> Unit): URI {
         val folder = File(cacheDir, "qishui-audio").apply { mkdirs() }
         val output = File(folder, "$id.m4a")
         val threshold = System.currentTimeMillis() - 600_000
-        folder.listFiles().orEmpty().filter { it.lastModified() < threshold }.forEach(File::delete)
-        if (output.isFile && output.length() > 0) return output.toURI()
+        folder.listFiles().orEmpty().filter { it.extension in setOf("m4a", "part") && it.lastModified() < threshold }.forEach(File::delete)
+        if (output.isFile && output.length() > 0) {
+            output.setLastModified(System.currentTimeMillis())
+            return output.toURI()
+        }
         val temp = File.createTempFile("pending-", ".part", folder)
         try {
             val connection = stream.url.toURL().openConnection() as HttpURLConnection
@@ -188,7 +206,7 @@ internal class QishuiAudioCache(private val cacheDir: File) {
                     val output = java.io.ByteArrayOutputStream()
                     val buffer = ByteArray(65536)
                     while (true) {
-                        if (Thread.currentThread().isInterrupted || Qishui.credentials != account) throw TrackUnavailable()
+                        checkAccount()
                         val count = input.read(buffer)
                         if (count < 0) break
                         if (output.size() + count > 48 * 1024 * 1024) throw IOException("授权音频过大")
@@ -200,12 +218,25 @@ internal class QishuiAudioCache(private val cacheDir: File) {
                 connection.disconnect()
             }
             temp.outputStream().buffered().use { QishuiAudio.decrypt(bytes, it, key) }
-            if (Qishui.credentials != account || !temp.renameTo(output)) throw TrackUnavailable()
-            folder.listFiles().orEmpty().filter { it != output }.sortedByDescending(File::lastModified).drop(3).forEach(File::delete)
+            checkAccount()
+            if (!temp.renameTo(output)) throw TrackUnavailable()
+            prune(folder, output)
             return output.toURI()
         } finally {
             temp.delete()
         }
+    }
+
+    @Synchronized
+    private fun prune(folder: File, retained: File) {
+        folder.listFiles().orEmpty().filter { it.extension == "m4a" && it != retained }
+            .sortedByDescending(File::lastModified).drop(3).forEach(File::delete)
+    }
+
+    companion object {
+        private var cache: QishuiAudioCache? = null
+        @Synchronized fun obtain(directory: File): QishuiAudioCache =
+            cache ?: QishuiAudioCache(directory).also { cache = it }
     }
 
     private fun digestOf(value: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(value)

@@ -8,29 +8,17 @@ internal enum class PlaybackAttempt(val provider: MusicProvider? = null) {
     QQ(MusicProvider.QQ),
     Kugou(MusicProvider.Kugou),
     Bodian(MusicProvider.Bodian),
+    Qishui(MusicProvider.Qishui),
     Preview;
 
-    fun next(
-        track: Track, unavailable: Boolean, customEnabled: Boolean, alternatesEnabled: Boolean,
-    ): PlaybackAttempt? {
-        if (track.localUri != null) return null
-        val original = when (track.id.substringBefore(':', "")) {
-            "qq" -> MusicProvider.QQ
-            "kugou" -> MusicProvider.Kugou
-            "bodian" -> MusicProvider.Bodian
-            "qishui" -> MusicProvider.Qishui
-            else -> MusicProvider.Netease
-        }
-        return entries.drop(ordinal + 1).firstOrNull { attempt ->
-            when (attempt) {
-                Official -> false
-                Refresh -> !unavailable
-                Custom -> customEnabled && original != MusicProvider.Qishui
-                Preview -> original == MusicProvider.Netease && track.id.toLongOrNull()?.let { it > 0 } == true
-                else -> alternatesEnabled && track.canMatchPlaybackSource() && attempt.provider != original
-            }
-        }
+    companion object {
+        fun forProvider(provider: MusicProvider): PlaybackAttempt = entries.first { it.provider == provider }
     }
+
 }
 
-internal fun Track.canMatchPlaybackSource() = duration > 0 && artist.isNotBlank() && title.isNotBlank()
+internal fun Track.canMatchPlaybackSource() = localUri == null && !privateCloud && playbackProvider != null && duration > 0 && artist.isNotBlank() && title.isNotBlank()
+
+
+internal fun Track.canPlayOfficialPreview() = !privateCloud && localUri == null &&
+    playbackProvider == MusicProvider.Netease && id.toLongOrNull()?.let { it > 0 } == true

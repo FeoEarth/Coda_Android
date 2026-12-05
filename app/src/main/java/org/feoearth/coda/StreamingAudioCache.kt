@@ -80,6 +80,13 @@ internal class StreamingAudioCache private constructor(context: Context) {
         return resolved.buildUpon().setKey(key).build()
     }
 
+    fun discard(key: String) {
+        if (key.startsWith(FILE_PREFIX)) cache.removeResource(key)
+        val editor = index.edit()
+        index.all.filterValues { it == key }.keys.forEach { editor.remove(it) }
+        editor.apply()
+    }
+
     fun clear() {
         cache.keys.forEach(cache::removeResource)
         index.edit().clear().apply()

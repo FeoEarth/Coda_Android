@@ -4,6 +4,7 @@ package org.feoearth.coda
 import android.content.Context
 import android.net.Uri
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +16,9 @@ import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.Function
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
@@ -32,72 +36,188 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-internal class LxSource(private val context: Context) {
-    private val file = android.util.AtomicFile(java.io.File(context.filesDir, "lx-source.js"))
-    private val preferences = context.getSharedPreferences("coda", Context.MODE_PRIVATE)
+internal data class CustomAudioSource(
+    val id: String, val name: String, val importedFrom: String?, val enabled: Boolean,
+    val origins: Set<String> = emptySet(),
+)
 
-    fun available() = file.baseFile.isFile
-    fun enabled() = available() && preferences.getBoolean("lx-enabled", false)
+internal class CustomSourceApprovalRequired(val origin: String) : IOException("请先授权音源访问 $origin")
 
-    fun setEnabled(enabled: Boolean) {
-        preferences.edit().putBoolean("lx-enabled", enabled).apply()
+internal class LxSource private constructor(private val context: Context) {
+    private val legacy = android.util.AtomicFile(File(context.filesDir, "lx-source.js"))
+    private val folder = File(context.filesDir, "audio-sources")
+    private val prefs = context.getSharedPreferences("audio-sources", Context.MODE_PRIVATE)
+    private val items = MutableStateFlow(read())
+    val sources = items.asStateFlow()
+    private val blocked = MutableStateFlow<Map<String, String>>(emptyMap())
+    val pendingOrigins = blocked.asStateFlow()
+    private val calls = mutableMapOf<String, MutableSet<okhttp3.Call>>()
+
+    init {
+        if (legacy.baseFile.isFile && prefs.getString("items", null) == null) {
+            runCatching { install(legacy.readFully(), "LX 自定义音源", null) }
+                .onSuccess { legacy.delete() }
+        }
     }
 
-    fun remove() {
-        setEnabled(false)
-        file.delete()
+    fun find(id: String): CustomAudioSource? = sources.value.firstOrNull { it.id == id }
+
+    @Synchronized
+    fun move(id: String, direction: Int) {
+        val list = items.value.toMutableList()
+        val from = list.indexOfFirst { it.id == id }
+        val to = from + direction
+        if (from in list.indices && to in list.indices) {
+            val item = list.removeAt(from)
+            list.add(to, item)
+            save(list)
+        }
+    }
+
+    @Synchronized
+    fun setEnabled(id: String, enabled: Boolean) {
+        save(items.value.map { if (it.id == id) it.copy(enabled = enabled) else it })
+        if (!enabled) cancel(id)
+    }
+
+    @Synchronized
+    fun grant(id: String, address: String) {
+        val origin = originOf(publicUrl(address.trim()))
+        save(items.value.map { if (it.id == id) it.copy(origins = it.origins + origin) else it })
+        if (blocked.value[id] == origin) blocked.value = blocked.value - id
+    }
+
+    @Synchronized
+    fun revoke(id: String, origin: String) {
+        save(items.value.map { if (it.id == id) it.copy(origins = it.origins - origin) else it })
+        cancel(id)
+    }
+
+    @Synchronized
+    fun remove(id: String) {
+        if (find(id) == null) return
+        save(items.value.filterNot { it.id == id })
+        blocked.value = blocked.value - id
+        cancel(id)
+        scriptFile(id).delete()
     }
 
     fun importFile(uri: Uri) {
+        val name = context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
         val input = context.contentResolver.openInputStream(uri) ?: throw IOException("无法读取音源文件")
-        install(input.use { readLimit(it, MAX_SCRIPT) })
+        install(input.use { readLimit(it, MAX_SCRIPT) }, name ?: "LX 音源", null)
     }
 
     fun importUrl(address: String) {
         val uri = publicUrl(address.trim())
-        val response = client.newCall(Request.Builder().url(uri.toASCIIString()).build()).execute()
-        response.use {
+        client.newCall(Request.Builder().url(uri.toASCIIString()).build()).execute().use {
             if (!it.isSuccessful) throw IOException("音源下载失败（HTTP ${it.code}）")
             val stream = it.body?.byteStream() ?: throw IOException("音源为空")
-            install(readLimit(stream, MAX_SCRIPT))
+            install(readLimit(stream, MAX_SCRIPT), uri.path.substringAfterLast('/').ifBlank { uri.host }, uri.toASCIIString())
         }
     }
 
-    private fun install(bytes: ByteArray) {
+    @Synchronized
+    private fun install(bytes: ByteArray, label: String, address: String?) {
         val script = bytes.toString(Charsets.UTF_8)
-        if (script.isBlank() || !script.contains("lx.") || script.contains('\uFFFD')) throw IOException("无法识别 LX 音源文件")
+        if (script.isBlank() || !script.contains("lx.") || script.contains('�')) throw IOException("无法识别 LX 音源文件")
+        if (items.value.size >= 16) throw IOException("最多保存 16 个自定义音源")
+        val id = UUID.randomUUID().toString()
+        val name = Regex("""(?m)^\s*\*?\s*@name\s+([^\r\n]+)""").find(script.take(4096))?.groupValues?.get(1)
+            ?.trim()?.takeIf(String::isNotBlank) ?: label
+        check(folder.isDirectory || folder.mkdirs())
+        val file = scriptFile(id)
         val output = file.startWrite()
         try {
             output.write(bytes)
             file.finishWrite(output)
-            setEnabled(false)
+            save(items.value + CustomAudioSource(id, name.take(80), address, enabled = false))
         } catch (error: Exception) {
             file.failWrite(output)
+            file.delete()
             throw error
         }
     }
 
-    fun audioResource(track: Track, quality: AudioQuality, exact: Boolean = false): OfficialAudio? {
-        val url = runtime(track)?.resolve(quality, exact) ?: return null
-        val audio = OfficialAudioProbe.remote(url, referer = null, track.duration, imported = true)
-        return audio
+    private fun scriptFile(id: String) = android.util.AtomicFile(File(folder, "$id.js"))
+
+    private fun read(): List<CustomAudioSource> {
+        val data = prefs.getString("items", null) ?: return emptyList()
+        return runCatching { org.json.JSONArray(data).objects().mapNotNull {
+            val id = it.string("id")?.takeIf { value -> runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false) }
+                ?: return@mapNotNull null
+            if (!scriptFile(id).baseFile.isFile) return@mapNotNull null
+            val hosts = it.optJSONArray("origins")?.let { array ->
+                (0 until array.length()).mapNotNull { index -> signerEndpoint(array.optString(index))?.let { url ->
+                    originOf(URI(url.toString()))
+                } }.toSet()
+            }.orEmpty()
+            CustomAudioSource(id, it.optString("name"), it.string("address"), it.optBoolean("enabled"), hosts)
+        } }.getOrDefault(emptyList())
     }
 
-    private fun runtime(track: Track): LxRuntime? {
-        if (!enabled()) return null
+    private fun save(records: List<CustomAudioSource>) {
+        val entries = org.json.JSONArray(records.map {
+            JSONObject().put("id", it.id).put("name", it.name).put("address", it.importedFrom)
+                .put("enabled", it.enabled).put("origins", org.json.JSONArray(it.origins.toList()))
+        })
+        check(prefs.edit().putString("items", entries.toString()).commit())
+        items.value = records
+    }
+
+    @Synchronized
+    fun checkAddress(id: String, uri: URI) {
+        val source = find(id)?.takeIf(CustomAudioSource::enabled) ?: throw IOException("此自定义音源已停用")
+        val origin = originOf(uri)
+        if (origin !in source.origins) {
+            blocked.value = blocked.value + (id to origin)
+            throw CustomSourceApprovalRequired(origin)
+        }
+    }
+
+    @Synchronized
+    private fun begin(id: String, uri: URI, call: okhttp3.Call) {
+        checkAddress(id, uri)
+        calls.getOrPut(id, ::linkedSetOf).add(call)
+    }
+
+    @Synchronized
+    private fun end(id: String, call: okhttp3.Call) { calls[id]?.remove(call) }
+
+    private fun cancel(id: String) { calls.remove(id)?.forEach(okhttp3.Call::cancel) }
+
+    fun audioResource(id: String, track: Track, quality: AudioQuality, exact: Boolean = false): OfficialAudio? {
+        val started = System.nanoTime()
+        val url = runtime(id, track)?.resolve(quality, exact) ?: return null
+        checkAddress(id, url)
+        val probeClient = mediaHttpClient.newBuilder().callTimeout(8, TimeUnit.SECONDS).addInterceptor { chain ->
+            val call = chain.call()
+            begin(id, chain.request().url.toUri(), call)
+            chain.proceed(chain.request())
+        }.eventListener(object : okhttp3.EventListener() {
+            override fun callEnd(call: okhttp3.Call) = end(id, call)
+            override fun callFailed(call: okhttp3.Call, ioe: IOException) = end(id, call)
+        }).build()
+        val audio = OfficialAudioProbe.remote(url, referer = null, track.duration, importedClient = probeClient)
+        checkAddress(id, url)
+        return audio?.copy(responseMs = (System.nanoTime() - started) / 1_000_000)
+    }
+
+    private fun runtime(sourceId: String, track: Track): LxRuntime? {
+        if (find(sourceId)?.enabled != true || track.privateCloud) return null
         val info = JSONObject().put("name", track.title).put("singer", track.artist).put("albumName", track.album)
             .put("interval", String.format(Locale.ROOT, "%02d:%02d", track.duration / 60_000, track.duration / 1000 % 60))
             .put("img", track.artwork.orEmpty()).put("albumId", "").put("types", org.json.JSONArray())
             .put("_types", JSONObject()).put("typeUrl", JSONObject())
-        val parts = track.id.split(':', limit = 2)
-        val source = when {
-            parts.size == 1 && track.id.toLongOrNull() != null -> "wy"
-            parts[0] == "qq" -> "tx"
-            parts[0] == "kugou" -> "kg"
-            parts[0] == "bodian" -> "kw"
+        val source = when (track.playbackProvider) {
+            MusicProvider.Netease -> "wy"
+            MusicProvider.QQ -> "tx"
+            MusicProvider.Kugou -> "kg"
+            MusicProvider.Bodian -> "kw"
             else -> return null
         }
-        val id = parts.last()
+        val id = track.id.substringAfter(':', track.id)
         info.put("source", source).put("songmid", id)
         when (source) {
             "tx" -> info.put("strMediaMid", track.mediaMid ?: id)
@@ -105,19 +225,29 @@ internal class LxSource(private val context: Context) {
                 .put("songmid", track.mediaMid ?: id.uppercase(Locale.ROOT))
         }
         val prelude = context.assets.open("lx-host.js").bufferedReader().use { it.readText() }
-        val script = file.readFully().toString(Charsets.UTF_8)
-        return LxRuntime(prelude, script, source, info)
+        val script = scriptFile(sourceId).readFully().toString(Charsets.UTF_8)
+        return LxRuntime(prelude, script, source, info, { uri, call -> begin(sourceId, uri, call) },
+            { call -> end(sourceId, call) })
     }
 
     companion object {
         private const val MAX_SCRIPT = 1_048_576
+        private var instance: LxSource? = null
+        @Synchronized fun obtain(context: Context): LxSource =
+            instance ?: LxSource(context.applicationContext).also { instance = it }
         val mediaHttpClient: OkHttpClient = client.newBuilder().callTimeout(0, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS).build()
     }
 }
 
+private fun originOf(uri: URI): String = uri.toASCIIString().toHttpUrlOrNull()
+    ?.newBuilder()?.encodedPath("/")?.query(null)?.fragment(null)?.build()?.toString()?.removeSuffix("/")
+    ?: throw IOException("HTTPS 地址无效")
+
 internal class LxRuntime(
     private val prelude: String, private val script: String, private val source: String, private val info: JSONObject,
+    private val beginCall: (URI, okhttp3.Call) -> Unit = { _, _ -> },
+    private val endCall: (okhttp3.Call) -> Unit = {},
 ) {
     private val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
     private val secret = UUID.randomUUID().toString()
@@ -274,6 +404,8 @@ internal class LxRuntime(
             }
             val network = client.newCall(request.build())
             network.timeout().timeout(TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceIn(1, 5_000), TimeUnit.MILLISECONDS)
+            beginCall(uri, network)
+            try {
             network.execute().use { reply ->
                 val bytes = reply.body?.byteStream()?.let { readLimit(it, 2_000_000) } ?: ByteArray(0)
                 response.put("response", JSONObject().put("statusCode", reply.code).put("statusMessage", reply.message)
@@ -281,14 +413,17 @@ internal class LxRuntime(
                     .put(if (input.optBoolean("binary")) "bodyBase64" else "body",
                         if (input.optBoolean("binary")) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8)))
             }
-        } catch (error: Exception) {
+            } finally { endCall(network) }
+        } catch (error: CustomSourceApprovalRequired) {
+            throw error
+        } catch (_: Exception) {
             response.put("error", "音源网络请求失败")
         }
         return response
     }
 }
 
-private val blockedHeaders = setOf("host", "connection", "content-length", "transfer-encoding", "proxy-authorization")
+private val blockedHeaders = setOf("host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "cookie")
 private val publicDns = object : Dns {
     override fun lookup(hostname: String): List<InetAddress> = Dns.SYSTEM.lookup(hostname).also { addresses ->
         if (addresses.isEmpty() || addresses.any(::localAddress)) throw UnknownHostException("音源地址必须指向公网")

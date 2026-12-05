@@ -215,7 +215,10 @@ private fun LazyListScope.settingsOverview(
     openLicenses: () -> Unit, openDisclaimer: () -> Unit,
 ) {
     item(key = "accounts") { SettingsAccounts(model) }
-    item(key = "sources") { CustomSourcesSection(model) }
+    item(key = "sources") { CustomSourcesSection(model.customSources, model.playbackSources) }
+    item(key = "third-party") {
+        ThirdPartyServiceSettings(model.musicAccounts.enabledAccounts.firstOrNull { it.provider == MusicProvider.Qishui }?.id)
+    }
     item(key = "general") {
         SettingsSection("杂项") {
             SettingsToggle("播放页常亮", model.stayAwake, model::changeStayAwake,
@@ -328,57 +331,6 @@ private fun SettingsAccounts(model: CodaModel) {
 }
 
 @Composable
-private fun CustomSourcesSection(model: CodaModel) {
-    val pickSource = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::importCustomFile)
-    var editingLink by rememberSaveable { mutableStateOf(false) }
-    var url by rememberSaveable { mutableStateOf("") }
-    var confirmRemoval by rememberSaveable { mutableStateOf(false) }
-    SettingsSection("自定义音源") {
-        if (model.customAvailable) {
-            SettingsToggle("LX 自定义音源", model.customEnabled, model::changeCustomSource, icon = SettingsIcons.Code,
-                enabled = !model.customWorking)
-            SettingsDivider(withIcon = true)
-        }
-        SettingsLine("从文件导入", icon = SettingsIcons.FileAdd, enabled = !model.customWorking, accent = true,
-            action = { pickSource.launch(arrayOf("*/*")) })
-        SettingsDivider(withIcon = true)
-        SettingsLine("从链接导入", icon = SettingsIcons.LinkAdd, enabled = !model.customWorking, accent = true, action = {
-            url = ""
-            editingLink = true
-        })
-        if (model.customAvailable) {
-            SettingsDivider(withIcon = true)
-            SettingsLine("移除音源", icon = SettingsIcons.Remove, enabled = !model.customWorking, accent = true,
-                action = { confirmRemoval = true })
-        }
-        if (model.customWorking) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
-        model.customError?.let {
-            Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
-        }
-    }
-    if (editingLink) AlertDialog(
-        onDismissRequest = { editingLink = false },
-        title = { Text("从链接导入音源") },
-        text = { OutlinedTextField(url, { if (it.length <= 2048) url = it }, label = { Text("HTTPS 音源链接") }, singleLine = true) },
-        confirmButton = {
-            TextButton(enabled = url.isNotBlank() && !model.customWorking, onClick = {
-                editingLink = false
-                model.importCustomUrl(url)
-            }) { Text("导入") }
-        },
-        dismissButton = { TextButton(onClick = { editingLink = false }) { Text("取消") } },
-    )
-    if (confirmRemoval) AlertDialog(
-        onDismissRequest = { confirmRemoval = false }, title = { Text("移除自定义音源？") },
-        confirmButton = { TextButton(onClick = {
-            confirmRemoval = false
-            model.removeCustomSource()
-        }) { Text("移除") } },
-        dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("取消") } },
-    )
-}
-
-@Composable
 internal fun rememberSleepTimerRemaining(deadline: Long): Long {
     var remaining by remember(deadline) {
         mutableLongStateOf((deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
@@ -408,7 +360,8 @@ private fun PlaybackSettingsSection(model: CodaModel) {
                 AudioQualityMenu(model, qualityMenu, onDismissRequest = { qualityMenu = false })
             }
             SettingsDivider()
-            SettingsToggle("官方音源失败时尝试其他平台", model.alternateStreams, model::changeAlternateStreams)
+            val alternate by model.playbackSources.alternates.collectAsState()
+            SettingsToggle("允许优先播放或回退到其他平台", alternate, model.playbackSources::setAlternates)
             SettingsDivider()
             Box {
                 val remaining = rememberSleepTimerRemaining(model.sleepDeadline)

@@ -23,7 +23,9 @@ internal const val NETEASE_HISTORY_REVISION = "netease-history-revision"
 internal const val PLAYBACK_SOURCE_ID = "coda.playback-source"
 
 @OptIn(UnstableApi::class)
-internal class NeteaseHistoryReporter(context: Context, private val player: ExoPlayer) : Player.Listener {
+internal class NeteaseHistoryReporter(context: Context, private val player: ExoPlayer,
+    private val resource: () -> ResolvedPlayback?,
+) : Player.Listener {
     private data class Account(val id: Long, val token: String)
     private data class Session(
         val identity: String, val account: Account, val song: NeteasePlaybackLog.Song, val startedAt: Long,
@@ -85,16 +87,17 @@ internal class NeteaseHistoryReporter(context: Context, private val player: ExoP
     private fun onSample() {
         val item = player.currentMediaItem
         val account = activeAccount()
-        val preview = item?.mediaMetadata?.extras?.getBoolean(PREVIEW_KEY) == true
-        if (current != null && (current?.account != account || current?.identity != item?.mediaId || preview)) finish(false)
+        val origin = resource()?.takeIf { it.origin.track.playbackProvider == MusicProvider.Netease &&
+            it.account == account?.id?.toString() }?.origin
+        if (current != null && (current?.account != account || current?.identity != item?.mediaId ||
+                origin != null && origin.track.id != current?.song?.id?.toString() ||
+                player.playbackState == Player.STATE_READY && player.isPlaying && origin == null)) finish(false)
         if (player.playbackState == Player.STATE_ENDED) {
             current?.let { sample(it, player.currentPosition) }
             finish(true)
             return
         }
-        if (account == null || preview || item == null) return
-        val track = item.track()?.takeUnless { it.localUri != null } ?: return
-        val id = track.id.toLongOrNull()?.takeIf { it > 0 } ?: return
+        if (account == null || item == null) return
         val previous = current
         if (previous != null) {
             sample(previous, player.currentPosition)
@@ -102,11 +105,14 @@ internal class NeteaseHistoryReporter(context: Context, private val player: ExoP
             return
         }
         if (!player.isPlaying) return
+        val track = origin?.track ?: return
+        val id = track.id.toLongOrNull()?.takeIf { it > 0 } ?: return
         val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: track.duration
         val audio = PlaybackAudioFacts.get("netease/" + account.id, id.toString())
         val served = PlayerQuality.state.value.takeIf { it.item == item.playbackResourceId() }?.served
         val rate = served?.bitrate ?: audio?.bitrate ?: player.audioFormat?.bitrate?.takeIf { it > 0 }
-        val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID)?.takeIf { it > 0 } ?: track.albumId ?: 0
+        val source = item.mediaMetadata.extras?.getLong(PLAYBACK_SOURCE_ID)?.takeIf { it > 0 && track.id == item.mediaId }
+            ?: track.albumId ?: 0
         val song = NeteasePlaybackLog.Song(id, source, (duration / 1000).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
             served?.quality ?: audio?.quality, track.fee, rate?.div(1000))
         val session = Session(item.mediaId, account, song, System.currentTimeMillis(), player.currentPosition,

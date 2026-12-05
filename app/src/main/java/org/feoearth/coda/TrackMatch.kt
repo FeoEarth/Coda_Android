@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Follows Coda's official → custom → other platforms playback order.
+// Same-provider metadata reconciliation for older Kugou collection results.
 package org.feoearth.coda
 
 import java.text.Normalizer
@@ -24,20 +24,4 @@ internal object TrackMatch {
     private fun normalized(value: String): String =
         Normalizer.normalize(value, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
             .filter(Char::isLetterOrDigit)
-}
-
-internal object AlternatePlayback {
-    fun match(track: Track, provider: MusicProvider): Track? {
-        if (!track.canMatchPlaybackSource()) return null
-        val keyword = "${track.title} ${track.artist.substringBefore(" / ")}"
-        val matches = when (provider) {
-            MusicProvider.Netease -> Netease.search(keyword, CatalogKind.Songs).tracks
-            MusicProvider.QQ -> QQMusic.search(keyword)
-            MusicProvider.Kugou -> Kugou.search(keyword)
-            MusicProvider.Bodian -> Bodian.search(keyword, CatalogKind.Songs).tracks
-            MusicProvider.Qishui -> emptyList()
-        }
-        if (Thread.currentThread().isInterrupted) return null
-        return TrackMatch.find(track, matches.take(12))
-    }
 }

@@ -241,7 +241,10 @@ class CompatibilityTest {
         val offer = requireNotNull(HandoffCodec.parseOffer(raw, device, 12))
         assertEquals(10100L, offer.position)
         assertEquals(1, HandoffCodec.decodeQueue(queue, offer).currentIndex)
-        assertEquals(tracks, HandoffCodec.decodeQueue(queue, offer).tracks)
+        assertEquals(tracks.map { it.copy(artists = listOf(TrackArtist(it.artist))) }, HandoffCodec.decodeQueue(queue, offer).tracks)
+        assertThrows(java.io.IOException::class.java) {
+            HandoffCodec.encodeQueue(listOf(first.copy(privateCloud = true, cloudAccount = "12")), 12)
+        }
         assertNull(HandoffCodec.parseOffer(raw, device, 13))
         assertThrows(java.io.IOException::class.java) {
             HandoffCodec.decodeQueue(queue.put("orderedQueue", org.json.JSONArray("[0,0,0]")), offer)

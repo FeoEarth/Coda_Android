@@ -225,7 +225,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                 delay(400)
                 model.catalogSearch.search(query, searchTab.kind)
             }
-        } else model.catalogSearch.clear()
+        }
     }
     LaunchedEffect(model.playing, expanded) {
         while (model.playing || expanded) {
@@ -747,7 +747,7 @@ internal fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 internal fun TrackRow(
     track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
     removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false, rank: ChartRank? = null,
-    homeStyle: Boolean = false, searchVersions: List<Track>? = null,
+    homeStyle: Boolean = false, searchVersions: List<Track>? = null, playbackIntent: PlaybackIntent = PlaybackIntent.Normal,
 ) {
     val selected = model.current?.id == track.id
     val trackProvider = track.libraryProvider
@@ -760,7 +760,7 @@ internal fun TrackRow(
     var versionsOpen by remember(track.id) { mutableStateOf(false) }
     if (tabVisible && versionsOpen) {
         SearchVersionsDialog("歌曲版本", searchVersions.orEmpty(), { model.catalogSearch.versions(track) },
-            { it.libraryProvider }, { version -> model.play(listOf(version), 0) }) { versionsOpen = false }
+            { it.playbackProvider }, { version -> model.play(listOf(version), 0, intent = PlaybackIntent.Version) }) { versionsOpen = false }
     }
     if (tabVisible && related) SimilarSongsDialog(track, model) { related = false }
     if (tabVisible && choosePlaylist) {
@@ -812,13 +812,13 @@ internal fun TrackRow(
             }
             CodaMenuItem("下一首播放", icon = PlayerIcons.Next) {
                 actions = false
-                model.playNext(track)
+                model.playNext(track, playbackIntent)
             }
             CodaMenuItem("加入待播", icon = Icons.AutoMirrored.Filled.List) {
                 actions = false
-                model.append(track)
+                model.append(track, playbackIntent)
             }
-            if (searchVersions != null && trackProvider != null) {
+            if (searchVersions != null && track.playbackProvider != null) {
                 CodaMenuItem("跨平台版本") { actions = false; versionsOpen = true }
             }
             if (trackProvider == MusicProvider.Netease) {
@@ -828,11 +828,10 @@ internal fun TrackRow(
             }
             if (trackProvider != null && model.profileNickname(trackProvider) != null) {
                 CodaMenuDivider()
-                val liked = if (trackProvider == MusicProvider.QQ) track.id in model.qqLikedIDs
-                    else track.id.toLongOrNull()?.let { it in model.cloudLikedIDs } == true
-                CodaMenuItem(if (liked) "从喜欢的歌曲移除" else "加入喜欢的歌曲",
-                    icon = if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                    enabled = !model.cloudLibraryUpdating) {
+                val liked = model.cloudLikeStatus(track)
+                CodaMenuItem(if (liked == true) "从喜欢的歌曲移除" else "加入喜欢的歌曲",
+                    icon = if (liked == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    enabled = liked != null && !model.cloudLibraryUpdating) {
                     actions = false
                     model.toggleCloudLike(track)
                 }

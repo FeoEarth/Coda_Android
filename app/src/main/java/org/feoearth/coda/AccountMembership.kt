@@ -25,6 +25,8 @@ internal object AccountMembership {
                     if (profile["userid"] == item.id) AccountValidity.Valid else AccountValidity.Expired
                 }
             }
+        } catch (_: QishuiSessionExpired) {
+            AccountValidity.Expired
         } catch (_: Exception) {
             AccountValidity.Unknown
         }

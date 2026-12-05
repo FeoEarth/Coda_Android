@@ -31,6 +31,8 @@ internal data class OfficialAudio(
     val estimatedBitrate: Boolean = false,
     val preview: Boolean = false,
     val specification: AudioSpecification? = null,
+    val durationMs: Long? = null,
+    val responseMs: Long? = null,
 )
 
 internal data class DetectedQuality(val quality: AudioQuality, val bitrate: Int? = null, val estimated: Boolean = false) {
@@ -181,6 +183,7 @@ internal object OfficialAudioProbe {
         val result: Result, val tier: AudioQuality? = null, val length: Long? = null,
         val specification: AudioSpecification? = null, val bitrate: Int? = null, val estimated: Boolean = false,
         val duration: Long? = null,
+        val responseMs: Long? = null,
     )
     private val client = OkHttpClient.Builder().callTimeout(6, TimeUnit.SECONDS).followRedirects(false)
         .followSslRedirects(false).build()
@@ -189,40 +192,45 @@ internal object OfficialAudioProbe {
     private fun call(uri: URI, referer: String): Call = client.newCall(Request.Builder().url(uri.toASCIIString())
         .header("Range", "bytes=0-4095").header("Referer", referer).build())
 
-    private fun probe(call: Call, bitrate: Int? = null, duration: Long = 0): Response = try {
-        call.execute().use { answer ->
-            if (answer.code in listOf(401, 403, 404, 410)) return@use Response(Result.Forbidden)
-            if (!answer.isSuccessful) return@use Response(Result.Unknown)
-            val type = answer.header("Content-Type")
-            val header = answer.body?.byteStream()?.let { stream ->
-                val buffer = ByteArray(4096)
-                var read = 0
-                while (read < buffer.size) {
-                    val count = stream.read(buffer, read, buffer.size - read)
-                    if (count < 0) break
-                    read += count
-                }
-                buffer.copyOf(read)
-            } ?: return@use Response(Result.Unknown)
-            val length = answer.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
-                ?: answer.header("Content-Length")?.toLongOrNull()?.takeIf { answer.code == 200 }
-            val extracted = if (header.startsWithAscii("ftyp", 4) || header.startsWithAscii("OggS") ||
-                header.startsWithAscii("ID3") && AudioHeader.specification(header) == null) {
-                extractRemote(call.request(), header, length)?.takeIf { it.specification.mime.startsWith("audio/") }
-            } else null
-            val info = extracted?.specification ?: AudioHeader.specification(header)
-            val mediaDuration = extracted?.duration ?: duration
-            val estimated = estimatedBitrate(length, mediaDuration)
-            val rate = extracted?.specification?.bitrate ?: estimated ?: info?.bitrate ?: bitrate
-            val tier = info?.tier(rate)
-            if (info != null) {
-                Response(Result.Playable, tier, length?.takeIf { it > 0 }, info, rate,
-                    estimated = extracted?.specification?.bitrate == null && estimated != null, duration = extracted?.duration)
-            } else if (AudioHeader.isLossy(header, type) || type?.startsWith("audio/") == true || header.startsWithAscii("ftyp", 4)) {
-                Response(Result.Unknown, length = length?.takeIf { it > 0 })
-            } else Response(Result.Unknown)
-        }
-    } catch (_: IOException) { Response(Result.Unknown) }
+    private fun probe(call: Call, bitrate: Int? = null, duration: Long = 0, requireDuration: Boolean = false,
+        followUpClient: OkHttpClient = client): Response {
+        val start = System.nanoTime()
+        val parsed = try {
+            call.execute().use { answer ->
+                if (answer.code in listOf(401, 403, 404, 410)) return@use Response(Result.Forbidden)
+                if (!answer.isSuccessful) return@use Response(Result.Unknown)
+                val type = answer.header("Content-Type")
+                val header = answer.body?.byteStream()?.let { stream ->
+                    val buffer = ByteArray(4096)
+                    var read = 0
+                    while (read < buffer.size) {
+                        val count = stream.read(buffer, read, buffer.size - read)
+                        if (count < 0) break
+                        read += count
+                    }
+                    buffer.copyOf(read)
+                } ?: return@use Response(Result.Unknown)
+                val length = answer.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                    ?: answer.header("Content-Length")?.toLongOrNull()?.takeIf { answer.code == 200 }
+                val extracted = if (requireDuration || header.startsWithAscii("ftyp", 4) || header.startsWithAscii("OggS") ||
+                    header.startsWithAscii("ID3") && AudioHeader.specification(header) == null) {
+                    extractRemote(call.request(), header, length, followUpClient)?.takeIf { it.specification.mime.startsWith("audio/") }
+                } else null
+                val info = extracted?.specification ?: AudioHeader.specification(header)
+                val mediaDuration = extracted?.duration ?: duration
+                val estimated = estimatedBitrate(length, mediaDuration)
+                val rate = extracted?.specification?.bitrate ?: estimated ?: info?.bitrate ?: bitrate
+                val tier = info?.tier(rate)
+                if (info != null) {
+                    Response(Result.Playable, tier, length?.takeIf { it > 0 }, info, rate,
+                        estimated = extracted?.specification?.bitrate == null && estimated != null, duration = extracted?.duration)
+                } else if (AudioHeader.isLossy(header, type) || type?.startsWith("audio/") == true || header.startsWithAscii("ftyp", 4)) {
+                    Response(Result.Unknown, length = length?.takeIf { it > 0 })
+                } else Response(Result.Unknown)
+            }
+        } catch (_: IOException) { Response(Result.Unknown) }
+        return parsed.copy(responseMs = (System.nanoTime() - start) / 1_000_000)
+    }
 
     fun netease(uri: URI, bitrate: Int?, duration: Long = 0): Pair<URI, Response> {
         val addressed = NeteaseCdn.preferred(uri)
@@ -244,24 +252,25 @@ internal object OfficialAudioProbe {
         return addressed to first
     }
 
-    fun remote(url: URI, referer: String?, duration: Long, bitrate: Int? = null, imported: Boolean = false): OfficialAudio? {
+    fun remote(url: URI, referer: String?, duration: Long, bitrate: Int? = null, importedClient: OkHttpClient? = null): OfficialAudio? {
         val request = Request.Builder().url(url.toASCIIString()).header("Range", "bytes=0-4095").apply {
             referer?.let { header("Referer", it) }
         }.build()
-        val http = if (imported) LxSource.mediaHttpClient else client
-        val response = probe(http.newCall(request), bitrate, duration)
+        val http = importedClient ?: client
+        val response = probe(http.newCall(request), bitrate, duration, requireDuration = importedClient != null, followUpClient = http)
         if (response.result == Result.Forbidden) return null
-        if (duration > 0 && response.duration?.let { it + maxOf(2000, duration / 33) < duration } == true) return null
+        if (duration > 0 && response.duration?.let { !PlaybackDuration.matches(duration, it) } == true) return null
+        if (importedClient != null && (response.result != Result.Playable || response.duration == null || duration <= 0)) return null
         return OfficialAudio(url, response.tier, response.length, response.bitrate,
             verified = response.result == Result.Playable, estimatedBitrate = response.estimated,
-            specification = response.specification)
+            specification = response.specification, durationMs = response.duration, responseMs = response.responseMs)
     }
 
     fun local(url: URI, expectedDuration: Long): OfficialAudio? {
         val file = java.io.File(url)
         if (!file.isFile || file.length() <= 0) return null
         val info = extract { setDataSource(file.path) } ?: return null
-        if (expectedDuration > 0 && info.duration?.let { it + maxOf(2000, expectedDuration / 33) < expectedDuration } == true) return null
+        if (expectedDuration > 0 && info.duration?.let { !PlaybackDuration.matches(expectedDuration, it) } == true) return null
         val header = runCatching {
             file.inputStream().use { input ->
                 val buffer = ByteArray(4096)
@@ -272,7 +281,7 @@ internal object OfficialAudioProbe {
         val knownRate = info.specification.bitrate
         val bitrate = knownRate ?: estimatedBitrate(file.length(), info.duration ?: expectedDuration) ?: spec.bitrate
         return OfficialAudio(url, spec.tier(bitrate), file.length(), bitrate,
-            estimatedBitrate = knownRate == null && bitrate != null, specification = spec)
+            estimatedBitrate = knownRate == null && bitrate != null, specification = spec, durationMs = info.duration)
     }
 
     private data class Extracted(val specification: AudioSpecification, val duration: Long?)
@@ -300,7 +309,7 @@ internal object OfficialAudioProbe {
         }
     }.getOrNull()
 
-    private fun extractRemote(request: Request, prefix: ByteArray, length: Long?): Extracted? {
+    private fun extractRemote(request: Request, prefix: ByteArray, length: Long?, http: OkHttpClient): Extracted? {
         if (length == null || length <= 0) return null
         // Inspect container headers without fetching the whole song. The
         // extractor may seek to the end of an MP4 to locate its sample table.
@@ -320,7 +329,7 @@ internal object OfficialAudioProbe {
                     val end = minOf(length - 1, position + 32_767)
                     val next = request.newBuilder().header("Range", "bytes=$position-$end").build()
                     val data = try {
-                        client.newCall(next).execute().use { answer ->
+                        http.newCall(next).execute().use { answer ->
                             if (answer.code != 206 || !answer.header("Content-Range").orEmpty().startsWith("bytes $position-")) return -1
                             val input = answer.body?.byteStream() ?: return -1
                             val chunk = ByteArray((end - position + 1).toInt())

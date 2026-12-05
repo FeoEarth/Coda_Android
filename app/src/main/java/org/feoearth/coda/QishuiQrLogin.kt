@@ -70,13 +70,13 @@ internal object QishuiQrLogin {
             var scanned = false
             var failures = 0
             var processing = 0
-            var confirmedSession: String? = null
+            var confirmedSession: Map<String, String>? = null
             val form = mapOf("token" to token, "need_logo" to "false", "need_short_url" to "false",
                 "is_frontier" to "true", "is_new_login" to "1", "next" to PassportOrigin)
             while (confirmedSession == null) {
                 foreground.pause(3_000)
                 if (now() >= deadline) throw LoginQrExpired()
-                val response = try {
+                var response = try {
                     session.send("/passport/web/check_qrconnect/", form).also { failures = 0 }
                 } catch (error: PassportNetworkFailure) {
                     if (++failures >= 8) throw error
@@ -105,6 +105,7 @@ internal object QishuiQrLogin {
                     }
                     val retry = session.send("/passport/web/check_qrconnect/",
                         verificationFields(decision.opt("biz_params")) + form, mapOf("isResend" to "true"))
+                    response = retry
                     answer = retry.optJSONObject("data") ?: retry
                     resultCode = answer.optInt("error_code", retry.optInt("error_code", retry.optInt("status_code")))
                 }
@@ -125,7 +126,7 @@ internal object QishuiQrLogin {
                 when {
                     confirmed -> {
                         val cookies = session.cookies() + parsePassportCookies(answer.optString("session_cookie"))
-                        confirmedSession = (cookies["sessionid"] ?: cookies["sessionid_ss"])?.takeIf(Qishui::validToken)
+                        confirmedSession = qishuiLoginCredentials(cookies)
                         status(QrLoginPhase.Confirming, "正在验证汽水账号")
                     }
                     scanned -> status(QrLoginPhase.Confirming, "已扫码，请在汽水音乐中确认")
@@ -134,7 +135,7 @@ internal object QishuiQrLogin {
                 }
             }
             val authenticated = checkNotNull(confirmedSession)
-            foreground.finish { withContext(Dispatchers.IO) { Qishui.profile(mapOf("sessionid" to authenticated)) } }
+            foreground.finish { withContext(Dispatchers.IO) { Qishui.profile(authenticated) } }
         } finally {
             verification(null)
             session.close()

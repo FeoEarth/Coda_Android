@@ -39,7 +39,7 @@ internal fun LibraryProfile(
 ) {
     val provider = model.pageProvider
     val netease = provider == MusicProvider.Netease
-    val canManageCollections = netease || provider == MusicProvider.QQ
+    val canManageCollections = netease || provider == MusicProvider.QQ || provider == MusicProvider.Qishui
     val tabVisible = LocalPhoneTabVisible.current
     val nickname = model.profileNickname(provider).takeIf { model.musicAccounts.requestContext(provider).accountID != null }
     val playlists = model.profilePlaylists()
@@ -86,6 +86,9 @@ internal fun LibraryProfile(
                     }
                 }
                 if (nickname != null) {
+                    if (provider == MusicProvider.Qishui) item("qishui library permission") {
+                        QishuiAccountPermissionLink(model.musicAccounts.requestContext(provider).accountID)
+                    }
                     item(key = PhonePage.CreatedPlaylists.name) {
                         val created = playlists.forSection(PhonePage.CreatedPlaylists, classified)
                         ProfileShelf(
@@ -280,7 +283,7 @@ private fun profileCoverSubtitle(entry: CatalogEntry): String? = when (entry.kin
 }
 
 internal val MusicProvider.separatesSavedPlaylists: Boolean
-    get() = this == MusicProvider.Netease || this == MusicProvider.QQ || this == MusicProvider.Bodian
+    get() = this == MusicProvider.Netease || this == MusicProvider.QQ || this == MusicProvider.Bodian || this == MusicProvider.Qishui
 
 private fun List<CatalogEntry>.forSection(page: PhonePage, separatesSaved: Boolean): List<CatalogEntry> {
     if (page == PhonePage.SavedPlaylists) return filterNot { it.owned || it.likedList }

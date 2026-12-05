@@ -12,6 +12,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,13 +43,18 @@ internal fun NowPlayingQualityControl(
 ) {
     val track = model.current ?: return
     val display = model.playbackQuality
-    val origin = model.qualityOrigin(track)
+    val origin = display.origin?.takeIf { display.trackId == track.id } ?: PlaybackOrigin(track, local = track.localUri != null)
+    val source = model.playbackSources
+    val output = model.playbackOutput
+    val accountChange = model.subscriptionSessionVersion
+    val request = remember(track, origin, output, accountChange) { source.query(track, origin, output) }
+    val choices by source.qualityOptions.collectAsState()
     val switching = display.trackId == track.id && display.switching
     val badge = display.badge?.quality
     val title = badge?.label ?: "音质"
     val tint = Color.White.copy(alpha = .70f)
-    LaunchedEffect(expanded, track, origin, model.playbackOutput, model.subscriptionSessionVersion) {
-        if (expanded && !origin.local) model.loadQualityOptions(track)
+    LaunchedEffect(expanded, request) {
+        if (expanded && !origin.local) source.loadQualities(request)
     }
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(Modifier.fillMaxWidth().height(24.dp).testTag("nowPlayingAudioQuality")
@@ -67,8 +75,8 @@ internal fun NowPlayingQualityControl(
         }
         CodaMenu(expanded && enabled && !switching, { onExpanded(false) }, "可用音质", preferAbove = true,
             alignment = Alignment.CenterHorizontally, width = 204.dp) {
-            val available = model.qualityOptionsFor(track)
-            val failed = model.qualityFailedFor(track)
+            val available = choices.available.takeIf { choices.request == request }
+            val failed = choices.request == request && choices.failed
             val actual = display.served.takeIf { display.trackId == track.id }
             val options = PlayerQuality.menuOptions(available.orEmpty(), actual)
             Column(Modifier.selectableGroup()) {
@@ -83,7 +91,7 @@ internal fun NowPlayingQualityControl(
                 }
                 when {
                     available == null && !origin.local -> QualityMenuStatus("正在获取音质…")
-                    failed -> CodaMenuItem("重新获取音质列表") { model.loadQualityOptions(track, retry = true) }
+                    failed -> CodaMenuItem("重新获取音质列表") { source.loadQualities(request, reload = true) }
                     options.isEmpty() -> QualityMenuStatus("当前音源暂无可切换音质")
                 }
                 CodaMenuDivider()

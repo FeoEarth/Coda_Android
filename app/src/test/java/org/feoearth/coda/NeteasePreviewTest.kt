@@ -2,7 +2,8 @@ package org.feoearth.coda
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -22,15 +23,11 @@ class NeteasePreviewTest {
     }
 
     @Test
-    fun neteasePreviewFollowsEveryEnabledFullAudioOption() {
+    fun previewsAreOnlyAvailableForPublicNeteaseTracks() {
         val track = Track("42", "Song", "Artist", duration = 120_000)
-        val attempts = generateSequence(PlaybackAttempt.Official) {
-            it.next(track, unavailable = true, customEnabled = true, alternatesEnabled = true)
-        }.toList()
-        assertEquals(listOf(PlaybackAttempt.Official, PlaybackAttempt.Custom, PlaybackAttempt.QQ,
-            PlaybackAttempt.Kugou, PlaybackAttempt.Bodian, PlaybackAttempt.Preview), attempts)
-        assertEquals(PlaybackAttempt.Preview,
-            PlaybackAttempt.Official.next(track, unavailable = true, customEnabled = false, alternatesEnabled = false))
-        assertNull(PlaybackAttempt.Preview.next(track, unavailable = false, customEnabled = true, alternatesEnabled = true))
+        assertTrue(track.canPlayOfficialPreview())
+        assertFalse(track.copy(localUri = "content://music/42").canPlayOfficialPreview())
+        assertFalse(track.copy(privateCloud = true, cloudAccount = "12").canPlayOfficialPreview())
+        assertFalse(track.copy(id = "qishui:42").canPlayOfficialPreview())
     }
 }

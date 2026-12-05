@@ -68,7 +68,7 @@ internal fun CollectionScreen(
     }
     val artist = entry.kind == CatalogKind.Artists
     val subscriptionKind = entry.kind.takeIf {
-        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ) && (it == CatalogKind.Albums || it == CatalogKind.Artists)
+        entry.provider in listOf(MusicProvider.Netease, MusicProvider.QQ, MusicProvider.Qishui) && (it == CatalogKind.Albums || it == CatalogKind.Artists)
     }
     LaunchedEffect(current, subscriptionKind, model.subscriptionSessionVersion) {
         if (current && subscriptionKind != null) model.loadSubscriptions(subscriptionKind)
@@ -276,7 +276,7 @@ private fun CollectionActions(
             text = { OutlinedTextField(title, { if (it.length <= 20) title = it }, singleLine = true) },
             confirmButton = { TextButton(enabled = title.isNotBlank(), onClick = {
                 rename = false
-                model.renameQQPlaylist(entry, title)
+                model.renameCloudPlaylist(entry, title)
             }) { Text("保存") } }, dismissButton = { TextButton(onClick = { rename = false }) { Text("取消") } })
     }
 
@@ -312,7 +312,7 @@ private fun CollectionActions(
                 }
                 if (editable) {
                     if (downloadable) CodaMenuDivider()
-                    if (entry.provider == MusicProvider.QQ) CodaMenuItem("重命名歌单", enabled = !model.cloudLibraryUpdating) {
+                    if (entry.provider == MusicProvider.QQ || entry.provider == MusicProvider.Qishui) CodaMenuItem("重命名歌单", enabled = !model.cloudLibraryUpdating) {
                         menu = false
                         rename = true
                     }
