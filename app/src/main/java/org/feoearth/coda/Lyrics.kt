@@ -76,18 +76,14 @@ internal object Lyrics {
         var detailed = LyricTimelinePreparation.prepare(parseTimedRows(payload.timed).filterNot { isCredit(it.text) }, duration)
         for (fallback in payload.additionalTiming) {
             val valid = LyricTimelinePreparation.prepare(parseTimedRows(fallback, legacyTiming = true).filterNot { isCredit(it.text) }, duration)
-            // Prefer authored YRC words and retain independently valid KLYRIC rows.
-            detailed = LyricAlignment.mergeProviderRows(valid, detailed).map { row ->
-                if (row.hasPlayableWordTiming) row else valid.firstOrNull {
-                    it.text == row.text && kotlin.math.abs(it.time - row.time) <= 350 && it.hasPlayableWordTiming
-                } ?: row
-            }
+            // Match KLYRIC by sung occurrence before borrowing its timing.
+            detailed = LyricAlignment.mergeProviderRows(valid, detailed, duration)
         }
-        val primary = LyricTimelinePreparation.prepare(LyricAlignment.mergeProviderRows(basic, detailed), duration)
+        val primary = LyricTimelinePreparation.prepare(LyricAlignment.mergeProviderRows(basic, detailed, duration), duration)
         if (primary.size == 1 && instrumentalMarker.matches(primary.single().text.trim())) return LyricDocument(instrumental = true)
         val translations = LyricAlignment.annotations(primary, basic, parseLrcRows(payload.translation), 750) +
             LyricAlignment.annotations(primary, emptyList(), parseTimedRows(payload.timedTranslation), 180)
-        val readings = LyricAlignment.annotations(primary, basic, parseLrcRows(payload.romanization), 750) +
+        val readings = LyricAlignment.annotations(primary, basic, parseLrcRows(payload.romanization), 750, requireSameText = true) +
             LyricAlignment.annotations(primary, emptyList(), parseTimedRows(payload.timedRomanization), 180)
         val japanese = LyricRomanization.isJapanese(primary.map(LyricLine::text))
         val lines = primary.mapIndexed { index, line ->

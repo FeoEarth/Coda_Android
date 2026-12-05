@@ -208,6 +208,20 @@ class LyricRepositoryTest {
         assertEquals(document, cache.imported(song.id))
     }
 
+    @Test
+    fun oldFusionCacheIsIgnoredWhileUserImportsRemainAvailable() {
+        val root = folder.newFolder()
+        val cache = LyricCache(root)
+        val track = selection(LyricSource.Netease, Lyrics.parse("[00:01]一行"))
+        cache.keepImport(song.id, track.document)
+        cache.write("request", track, 1000)
+        assertTrue(root.resolve("matches-v3").renameTo(root.resolve("matches-v2")))
+
+        val reopened = LyricCache(root)
+        assertNull(reopened.read("request"))
+        assertEquals(track.document, reopened.imported(song.id))
+    }
+
     private fun selection(source: LyricSource, rows: List<LyricLine>): LyricSelection {
         val document = LyricDocument(rows)
         return LyricSelection(source, song, document, LyricMatch(104.0, LyricConfidence.Direct),

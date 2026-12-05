@@ -13,9 +13,9 @@ internal object LyricTimelinePreparation {
         val cleaned = input.asSequence().filter { it.time in 0..lastValid && it.text.isNotBlank() }
             .take(4_000).map { repair(it, lastValid) }.sortedBy(LyricLine::time).toList()
         val unique = cleaned.groupBy(LyricLine::time).values.flatMap { group ->
-            // Keep simultaneous voices. Only remove identical copies at the same timestamp.
-            group.groupBy(LyricLine::text).values.map { duplicates ->
-                val best = duplicates.maxBy { it.syllables.size }
+            // Two voices can start together and sing the same text with distinct timing.
+            group.groupBy { Triple(it.text, it.duration, it.syllables) }.values.map { duplicates ->
+                val best = duplicates.first()
                 best.copy(
                     translation = best.translation ?: duplicates.firstNotNullOfOrNull(LyricLine::translation),
                     romanization = best.romanization ?: duplicates.firstNotNullOfOrNull(LyricLine::romanization),
@@ -161,6 +161,11 @@ internal object LyricTimelinePreparation {
 }
 
 internal object LyricAlignment {
+    data class Link(val primary: Int, val secondary: Int) {
+        fun offset(primary: List<LyricLine>, secondary: List<LyricLine>) =
+            primary[this.primary].time - secondary[this.secondary].time
+    }
+
     /** Binary search followed by a narrow local scan, including simultaneous lines. */
     fun nearby(lines: List<LyricLine>, time: Long, tolerance: Long): IntRange {
         var low = 0
@@ -176,68 +181,194 @@ internal object LyricAlignment {
 
     fun keys(lines: List<LyricLine>) = lines.map { LyricTextIdentity.key(it.text) }
 
-    fun mergeProviderRows(base: List<LyricLine>, timed: List<LyricLine>): List<LyricLine> {
-        if (base.isEmpty()) return timed
-        if (timed.isEmpty()) return base
-        val keys = keys(base)
-        val used = mutableSetOf<Int>()
-        val detailed = timed.map { row ->
-            val label = LyricTextIdentity.key(row.text)
-            val index = nearby(base, row.time, 4_000).filter { it !in used && label.isNotEmpty() && keys[it] == label }
-                .minByOrNull { abs(base[it].time - row.time) }
-            if (index != null) {
-                used += index
-                row
-            } else {
-                val fuller = nearby(base, row.time, 300).firstOrNull {
-                    it !in used && label.length >= 2 && keys[it] != label && keys[it].contains(label) &&
-                        label.length * 2 >= keys[it].length
-                }
-                // A provider can split a duet or break the LRC line into two. Only
-                // replace a truncated row when no adjoining timed row supplies it.
-                if (fuller != null) {
-                    val nearby = nearby(timed, row.time, 2_500)
-                    val split = nearby.any { other ->
-                        val part = LyricTextIdentity.key(timed[other].text)
-                        part.isNotEmpty() && (label + part == keys[fuller] || part + label == keys[fuller])
-                    }
-                    used += fuller
-                    if (split) row else row.copy(text = base[fuller].text, syllables = emptyList())
-                } else row
+    fun exact(
+        primary: List<LyricLine>, secondary: List<LyricLine>, window: Long,
+        offset: Long = 0, minKeyLength: Int = 1,
+    ): List<Link> {
+        val a = keys(primary)
+        val b = keys(secondary)
+        var next = 0
+        return buildList {
+            for (i in primary.indices) {
+                val key = a[i]
+                if (key.length < minKeyLength) continue
+                val j = nearest(secondary, primary[i].time - offset, window) { b[it] == key } ?: continue
+                if (j < next || nearest(primary, secondary[j].time + offset, window) { a[it] == key } != i) continue
+                add(Link(i, j))
+                next = j + 1
             }
         }
-        val timedKeys = keys(timed)
-        val remaining = base.filterIndexed { index, line ->
-            index !in used && nearby(timed, line.time, 25).none { timedKeys[it] == keys[index] && keys[index].isNotEmpty() }
+    }
+
+    private fun nearest(lines: List<LyricLine>, time: Long, window: Long, accept: (Int) -> Boolean): Int? {
+        var best: Int? = null
+        var distance = Long.MAX_VALUE
+        for (i in nearby(lines, time, window)) {
+            if (!accept(i)) continue
+            val delta = abs(lines[i].time - time)
+            if (delta < distance) {
+                distance = delta
+                best = i
+            } else if (delta == distance) best = null
         }
-        return (detailed + remaining).sortedBy(LyricLine::time)
+        return best
+    }
+
+    /** Only a single unmatched row on each side of two exact anchors can be a text variant. */
+    fun includingVariants(
+        primary: List<LyricLine>, secondary: List<LyricLine>, anchors: List<Link>, tolerance: Long,
+    ): List<Link> = buildList {
+        for ((left, right) in anchors.zipWithNext()) {
+            add(left)
+            if (right.primary != left.primary + 2 || right.secondary != left.secondary + 2) continue
+            val candidate = Link(left.primary + 1, left.secondary + 1)
+            val expected = (left.offset(primary, secondary) + right.offset(primary, secondary)) / 2
+            if (abs(candidate.offset(primary, secondary) - expected) <= tolerance &&
+                minorVariant(LyricTextIdentity.key(primary[candidate.primary].text),
+                    LyricTextIdentity.key(secondary[candidate.secondary].text))) add(candidate)
+        }
+        anchors.lastOrNull()?.let(::add)
+    }
+
+    private fun minorVariant(a: String, b: String): Boolean {
+        val shorter = minOf(a.length, b.length)
+        if (shorter < 6) return false
+        val allowed = if (shorter >= 10) 2 else 1
+        if (abs(a.length - b.length) > allowed) return false
+        val prefix = a.commonPrefixWith(b).length
+        val suffix = a.substring(prefix).commonSuffixWith(b.substring(prefix)).length
+        return maxOf(a.length, b.length) - prefix - suffix <= allowed
+    }
+
+    private fun sungEnd(line: LyricLine): Long? {
+        val words = line.syllables.takeIf { line.hasPlayableWordTiming }
+        return words?.filter { it.spokenUnits > 0 }?.maxOfOrNull { it.time + it.duration }
+            ?: line.duration?.takeIf { it > 0 }?.let { line.time + it }
+    }
+
+    /** Only add an unpaired line when it lies in an unoccupied interval. */
+    fun fitsGap(line: LyricLine, offset: Long, previous: LyricLine?, following: LyricLine?): Boolean {
+        val time = line.time + offset
+        if (time < 0) return false
+        if (previous != null) {
+            val end = sungEnd(previous) ?: return false
+            if (time <= previous.time || time < end) return false
+        }
+        if (following != null && time >= following.time) return false
+        val end = sungEnd(line)
+        if (end != null) return following == null || end + offset <= following.time
+        val key = LyricTextIdentity.key(line.text)
+        return listOfNotNull(previous, following).none { neighbor ->
+            if (abs(neighbor.time - time) >= 900) return@none false
+            val other = LyricTextIdentity.key(neighbor.text)
+            key.isNotEmpty() && (key == other || minorVariant(key, other))
+        }
+    }
+
+    private data class Span(val start: Int, val end: Int, val word: LyricSyllable)
+
+    private fun spans(words: List<LyricSyllable>, trim: Int): List<Span> {
+        var index = -trim
+        return words.map { token ->
+            val end = index + token.text.length
+            Span(index, end, token).also { index = end }
+        }
+    }
+
+    fun borrowTiming(owner: LyricLine, donor: LyricLine, offset: Long): List<LyricSyllable> {
+        if (owner.isInterlude || owner.text.trim() != donor.text.trim() || !donor.hasPlayableWordTiming) return owner.syllables
+        val supplied = donor.syllables.map { unit ->
+            unit.copy(time = unit.time + offset, timing = if (unit.timing == LyricTimingOrigin.Original)
+                LyricTimingOrigin.AlignedSource else unit.timing, authoredOnset = false)
+        }
+        if (supplied.any { it.spokenUnits > 0 && it.time < 0 }) return owner.syllables
+        if (owner.syllables.isEmpty()) {
+            return supplied.takeIf { parts -> parts.none { it.spokenUnits > 0 && it.timing == LyricTimingOrigin.Inferred } }
+                ?: emptyList()
+        }
+        val local = spans(owner.syllables, owner.syllables.joinToString("") { it.text }.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0))
+        val external = spans(supplied, supplied.joinToString("") { it.text }.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0))
+        val original = local.filter { it.word.timing == LyricTimingOrigin.Original && it.word.spokenUnits > 0 }
+        val evidence = original.mapNotNull { stem ->
+            external.firstOrNull { it.start == stem.start && it.end == stem.end && it.word.wordTimed }
+                ?.let { abs(it.word.time - stem.word.time) }
+        }
+        if (evidence.any { it > 260 } || original.isNotEmpty() && evidence.isEmpty()) return owner.syllables
+        return local.flatMap { span ->
+            if (span.word.timing in setOf(LyricTimingOrigin.Original, LyricTimingOrigin.AlignedSource) || span.word.spokenUnits == 0)
+                return@flatMap listOf(span.word)
+            val replacement = external.filter { it.start >= span.start && it.end <= span.end }
+            val complete = replacement.firstOrNull()?.start == span.start && replacement.lastOrNull()?.end == span.end &&
+                replacement.joinToString("") { it.word.text } == span.word.text &&
+                replacement.all { it.word.timing == LyricTimingOrigin.AlignedSource || it.word.spokenUnits == 0 }
+            if (!complete) return@flatMap listOf(span.word)
+            val matched = replacement.map(Span::word)
+            if (!span.word.authoredOnset) matched else {
+                val first = matched.first()
+                val end = first.time + first.duration
+                if (abs(first.time - span.word.time) > 120 || end <= span.word.time) listOf(span.word)
+                else listOf(first.copy(time = span.word.time, duration = end - span.word.time, authoredOnset = true)) + matched.drop(1)
+            }
+        }
+    }
+
+    fun mergeProviderRows(base: List<LyricLine>, timed: List<LyricLine>, duration: Long): List<LyricLine> {
+        if (base.isEmpty()) return timed
+        if (timed.isEmpty()) return base
+        val anchors = exact(timed, base, 4_000)
+        if (anchors.isEmpty() || anchors.size * 2 < minOf(base.size, timed.size)) {
+            val timedQuality = LyricQuality.evaluate(LyricDocument(timed), duration)
+            val baseQuality = LyricQuality.evaluate(LyricDocument(base), duration)
+            return if (timedQuality.score >= baseQuality.score) timed else base
+        }
+        val matches = includingVariants(timed, base, anchors, 900)
+        val merged = timed.toMutableList()
+        for (link in matches) {
+            val line = timed[link.primary]
+            val alternate = base[link.secondary]
+            if (!line.hasPlayableWordTiming && alternate.hasPlayableWordTiming &&
+                abs(link.offset(timed, base)) <= 350) {
+                // Both provider formats already use the same recording's media clock.
+                val words = borrowTiming(line, alternate, 0)
+                merged[link.primary] = line.copy(syllables = words)
+            }
+        }
+        val first = matches.first()
+        if (first.primary == 0 && abs(first.offset(timed, base)) <= 900) {
+            merged += base.take(first.secondary).filter { fitsGap(it, 0, null, timed.first()) }
+        }
+        for ((left, right) in matches.zipWithNext()) {
+            if (right.primary != left.primary + 1 || abs(left.offset(timed, base) - right.offset(timed, base)) > 900) continue
+            merged += base.subList(left.secondary + 1, right.secondary).filter {
+                fitsGap(it, 0, timed[left.primary], timed[right.primary])
+            }
+        }
+        val last = matches.last()
+        if (last.primary == timed.lastIndex && abs(last.offset(timed, base)) <= 900) {
+            merged += base.drop(last.secondary + 1).filter { fitsGap(it, 0, timed.last(), null) }
+        }
+        return merged.sortedBy(LyricLine::time)
     }
 
     fun annotations(
         primary: List<LyricLine>, original: List<LyricLine>, secondary: List<LyricLine>, tolerance: Long,
+        requireSameText: Boolean = false,
     ): Map<Int, String> {
         if (primary.isEmpty() || secondary.isEmpty()) return emptyMap()
-        fun direct(rows: List<LyricLine>): Map<Int, String> = buildMap {
-            for (line in secondary) {
-                val index = nearby(rows, line.time, tolerance).minByOrNull { abs(rows[it].time - line.time) } ?: continue
+        fun direct(rows: List<LyricLine>, annotations: List<LyricLine>, window: Long): Map<Int, String> = buildMap {
+            for (line in annotations) {
+                val index = nearest(rows, line.time, window) { true } ?: continue
                 if (line.text != rows[index].text && line.text != "//") putIfAbsent(index, line.text)
             }
         }
-        val fallback = direct(primary)
-        if (original.isEmpty()) return fallback
-        val primaryKeys = keys(primary)
-        var nextIndex = 0
-        val canonical = buildMap {
-            for ((index, value) in direct(original)) {
-                val base = original[index]
-                val key = LyricTextIdentity.key(base.text)
-                val match = nearby(primary, base.time, 5_000).filter {
-                    it >= nextIndex && key.isNotEmpty() && primaryKeys[it] == key
-                }.minByOrNull { abs(primary[it].time - base.time) } ?: continue
-                put(match, value)
-                nextIndex = match + 1
-            }
-        }
-        return fallback.filter { (index, value) -> (index - 1..index + 1).none { canonical[it] == value } } + canonical
+        if (original.isEmpty()) return direct(primary, secondary, tolerance)
+        val values = direct(original, secondary, tolerance)
+        val anchors = exact(primary, original, 4_000)
+        val links = if (requireSameText) anchors else includingVariants(primary, original, anchors, 900)
+        val canonical = links.mapNotNull { link -> values[link.secondary]?.let { link.primary to it } }.toMap()
+        // Some providers supply annotations at the authored onset even when
+        // the corresponding line is absent from their independently edited LRC.
+        val unreferenced = secondary.filter { nearby(original, it.time, tolerance).isEmpty() }
+        return direct(primary, unreferenced, minOf(tolerance, 180)) + canonical
     }
 }

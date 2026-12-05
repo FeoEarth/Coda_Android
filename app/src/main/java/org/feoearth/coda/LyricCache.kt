@@ -38,7 +38,7 @@ internal class LyricCache(
     private val maxFiles: Int = 160,
     private val maxBytes: Long = 16L * 1024 * 1024,
 ) {
-    private val results = File(root, "matches-v2")
+    private val results = File(root, "matches-v3")
     private val imports = File(root, "imports")
 
     @Synchronized
