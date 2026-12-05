@@ -129,7 +129,7 @@ internal object QQMusic {
         return tracks(songs)
     }
 
-    fun searchCatalog(keyword: String, kind: CatalogKind, page: Int = 1): CatalogResults {
+    fun searchCatalog(keyword: String, kind: CatalogKind, page: Int = 1, anonymous: Boolean = false): CatalogResults {
         val (type, field) = when (kind) {
             CatalogKind.Songs -> 7 to "item_song"
             CatalogKind.Artists -> 1 to "singer"
@@ -141,13 +141,13 @@ internal object QQMusic {
         val params = JSONObject().put("search_id", searchID()).put("remoteplace", "search.android.keyboard")
             .put("query", keyword).put("search_type", type).put("num_per_page", 20).put("page_num", page.coerceAtLeast(1))
             .put("highlight", 0).put("nqc_flag", 0).put("page_id", 1).put("grp", 1)
-        val data = if (QQCredential.parse(credentials) != null) {
+        val data = if (!anonymous && QQCredential.parse(credentials) != null) {
             if (kind == CatalogKind.Songs) params.put("search_type", 0)
             accountOperation("music.search.SearchCgiService", "DoSearchForQQMusicLite", params)
         } else musicu("req_0", "music.search.SearchCgiService", "DoSearchForQQMusicLite", params, comm,
             agent = "okhttp/3.14.9", cookieHeader = "tmeLoginType=-1")
         val body = data.optJSONObject("body") ?: throw IOException("QQ 音乐分类搜索响应不完整")
-        val rows = body.optJSONArray(field)
+        val rows = body.optJSONArray(field) ?: if (kind == CatalogKind.Songs) body.optJSONArray("song") else null
         val meta = data.optJSONObject("meta")
         val next = meta?.optInt("nextpage")?.takeIf { it > page && (rows?.length() ?: 0) > 0 }
         return if (kind == CatalogKind.Songs) CatalogResults(tracks = tracks(rows), nextOffset = next)

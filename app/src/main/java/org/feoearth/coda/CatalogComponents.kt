@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
@@ -118,15 +119,19 @@ internal fun CatalogCoverCard(
     reserveTitleSpace: Boolean = false,
     homeStyle: Boolean = false,
     reserveSubtitleSpace: Boolean = false,
+    versions: (@Composable () -> Unit)? = null,
+    showVersions: (() -> Unit)? = null,
 ) {
     val artist = entry.kind == CatalogKind.Artists
     Column(
         if (homeStyle) modifier.homeCardClick { open(entry) }
-        else modifier.clip(RoundedCornerShape(8.dp)).clickable { open(entry) },
+        else modifier.clip(RoundedCornerShape(8.dp)).then(if (showVersions == null) Modifier.clickable { open(entry) }
+            else Modifier.combinedClickable(onClick = { open(entry) }, onLongClickLabel = "跨平台版本", onLongClick = showVersions)),
         horizontalAlignment = if (artist) Alignment.CenterHorizontally else Alignment.Start,
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
             Artwork(entry.displayTrack(), Modifier.fillMaxSize(), CatalogCoverRadius, circular = artist, continuous = homeStyle)
+            versions?.invoke()
             if (homeStyle) Box(Modifier.matchParentSize().border(
                 .5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .08f), ContinuousArtworkShape(CatalogCoverRadius),
             ))
@@ -163,6 +168,7 @@ internal fun LazyListScope.catalogGrid(
     open: (CatalogEntry) -> Unit,
     artistSize: Dp? = null,
     reserveTitleSpace: Boolean = false,
+    card: (@Composable (CatalogEntry, Modifier) -> Unit)? = null,
     subtitle: (CatalogEntry) -> String? = { null },
 ) {
     val columns = ((width - inset * 2 + 16.dp) / (CatalogCoverSize + 16.dp)).toInt().coerceAtLeast(2)
@@ -173,6 +179,7 @@ internal fun LazyListScope.catalogGrid(
                 val entry = entries.getOrNull(row * columns + column)
                 when {
                     entry == null -> Spacer(Modifier.weight(1f))
+                    card != null -> card(entry, Modifier.weight(1f))
                     entry.kind == CatalogKind.Artists && artistSize != null ->
                         Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                             CatalogCoverCard(entry, Modifier.width(artistSize), open)
@@ -187,6 +194,8 @@ internal fun LazyListScope.catalogGrid(
 @Composable
 internal fun CatalogTrackShelf(
     tracks: List<Track>, model: CodaModel, wide: Boolean, rowsPerColumn: Int = 7, fixedColumnWidth: Dp? = null,
+    searchVersions: Map<String, List<Track>>? = null, showDividers: Boolean = true,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val inset = catalogInset(wide) - 12.dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -206,11 +215,13 @@ internal fun CatalogTrackShelf(
                 val end = (first + rowsPerColumn).coerceAtMost(tracks.size)
                 Column(Modifier.width(columnWidth.coerceAtLeast(1.dp))) {
                     for (index in first until end) {
-                        TrackRow(tracks[index], model, { model.play(tracks, index) }, libraryStyle = true)
-                        if (index + 1 < end) CatalogTrackDivider()
+                        TrackRow(tracks[index], model, { model.play(tracks, index) }, libraryStyle = true,
+                            searchVersions = searchVersions?.get(tracks[index].id).orEmpty().takeIf { searchVersions != null })
+                        if (showDividers && index + 1 < end) CatalogTrackDivider()
                     }
                 }
             }
+            if (footer != null) item(key = "song-shelf-footer") { footer() }
         }
     }
 }
@@ -219,6 +230,7 @@ internal fun LazyListScope.catalogTrackList(
     tracks: List<Track>, model: CodaModel, width: Dp, wide: Boolean, remove: ((Track) -> Unit)? = null,
     ranks: Map<String, ChartRank> = emptyMap(),
     source: Long = 0,
+    searchVersions: Map<String, List<Track>>? = null,
 ) {
     val columns = if (wide && width >= 700.dp) 2 else 1
     val rows = (tracks.size + columns - 1) / columns
@@ -232,7 +244,7 @@ internal fun LazyListScope.catalogTrackList(
                 else Column(Modifier.weight(1f)) {
                     TrackRow(track, model, { model.play(tracks, index, source) },
                         remove = remove?.let { action -> { action(track) } }, removeLabel = "从歌单移除", libraryStyle = true,
-                        rank = ranks[track.id])
+                        rank = ranks[track.id], searchVersions = searchVersions?.get(track.id).orEmpty().takeIf { searchVersions != null })
                     if (row + 1 < rows && index + 1 < tracks.size) CatalogTrackDivider()
                 }
             }

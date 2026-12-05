@@ -40,17 +40,21 @@ internal object Bodian {
         return SearchKeywords.bodian(body, query.isBlank())
     }
 
-    fun search(keyword: String, kind: CatalogKind): CatalogResults {
+    fun search(keyword: String, kind: CatalogKind, page: Int = 0): CatalogResults {
         val type = when (kind) {
             CatalogKind.Songs -> "music"
             CatalogKind.Albums -> "album"
             CatalogKind.Artists -> "artist"
             CatalogKind.Playlists -> "playlist"
         }
-        val rows = data("search/$type/list", mapOf("keyword" to keyword, "correct" to "1", "pn" to "0", "rn" to "50"))
-            .rows("resultList")
-        return if (kind == CatalogKind.Songs) CatalogResults(tracks = rows.mapNotNull(::song).distinctBy(Track::id))
-        else CatalogResults(entries = rows.mapNotNull { entry(it, kind) }.distinctBy(CatalogEntry::id))
+        val limit = 20
+        val body = data("search/$type/list", mapOf("keyword" to keyword, "correct" to "1",
+            "pn" to page.toString(), "rn" to limit.toString()), account = emptyMap())
+        val rows = body.rows("resultList")
+        val total = body.optInt("total", -1)
+        val next = bodianSearchNext(kind, page, limit, rows.size, total)
+        return if (kind == CatalogKind.Songs) CatalogResults(tracks = rows.mapNotNull(::song).distinctBy(Track::id), nextOffset = next)
+        else CatalogResults(entries = rows.mapNotNull { entry(it, kind) }.distinctBy(CatalogEntry::id), nextOffset = next)
     }
 
     fun charts(): List<CatalogEntry> =
@@ -409,5 +413,13 @@ internal object Bodian {
     private fun JSONObject.rows(key: String): List<JSONObject> {
         val array = optJSONArray(key) ?: JSONArray()
         return (0 until array.length()).mapNotNull(array::optJSONObject)
+    }
+}
+
+// The songs endpoint advertises a one-page total even when the next page has new tracks.
+internal fun bodianSearchNext(kind: CatalogKind, page: Int, limit: Int, count: Int, total: Int): Int? {
+    val next = page + 1
+    return next.takeIf {
+        count > 0 && (total > next * limit || (kind == CatalogKind.Songs || total < 0) && count >= limit)
     }
 }

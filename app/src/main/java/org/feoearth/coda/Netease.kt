@@ -529,9 +529,10 @@ internal object Netease {
         return SearchKeywords.netease(request(path, payload, cookies = emptyMap()), query.isBlank())
     }
 
-    fun search(keyword: String, kind: CatalogKind, offset: Int = 0, limit: Int = 50): CatalogResults {
+    fun search(keyword: String, kind: CatalogKind, offset: Int = 0, limit: Int = 50, anonymous: Boolean = false): CatalogResults {
         val response = request("/cloudsearch/pc", JSONObject().put("s", keyword)
-            .put("type", kind.searchCode).put("limit", limit).put("offset", offset).put("total", true))
+            .put("type", kind.searchCode).put("limit", limit).put("offset", offset).put("total", true),
+            cookies = if (anonymous) emptyMap() else session)
         val result = response.optJSONObject("result")
         val items = result?.optJSONArray(kind.responseKey)
         val count = items?.length() ?: 0

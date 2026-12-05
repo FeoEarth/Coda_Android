@@ -48,33 +48,31 @@ internal object Kugou {
         return SearchKeywords.kugou(body, query.isBlank())
     }
 
-    fun search(keyword: String): List<Track> {
-        val query = mapOf(
-            "keyword" to keyword, "page" to "1", "pagesize" to "30", "platform" to "AndroidFilter",
-            "privilegefilter" to "0", "area_code" to "1", "dopicfull" to "1", "iscorrection" to "1", "nocollect" to "0",
-        )
-        val official = runCatching {
-            request("/v2/search/song", query, router = "complexsearch.kugou.com", useStandardProfile = true,
-                account = emptyMap()).optJSONObject("data")?.rows("lists", "list", "info").orEmpty()
-                .mapNotNull(::track)
-        }.getOrDefault(emptyList())
-        if (official.isNotEmpty()) return official.distinctBy(Track::id)
-        return get("https://songsearch.kugou.com/song_search_v2", query, mapOf("User-Agent" to webUA))
-            .optJSONObject("data")?.rows("lists", "list", "info").orEmpty().mapNotNull(::track).distinctBy(Track::id)
-    }
+    fun search(keyword: String): List<Track> = searchCatalog(keyword, CatalogKind.Songs).tracks
 
-    fun searchCatalog(keyword: String, kind: CatalogKind): CatalogResults = when (kind) {
-        CatalogKind.Songs -> CatalogResults(tracks = search(keyword))
-        CatalogKind.Albums -> CatalogResults(entries = albumsFrom(search(keyword)))
-        CatalogKind.Artists, CatalogKind.Playlists -> {
-            val type = if (kind == CatalogKind.Artists) "author" else "special"
-            val data = publicCatalogRequest("/v1/search/$type", mapOf(
-                "keyword" to keyword, "page" to "1", "pagesize" to "30", "platform" to "AndroidFilter",
-                "albumhide" to "0", "iscorrection" to "1", "nocollect" to "0",
-            ), router = "complexsearch.kugou.com")
-            val rows = (data.optJSONArray("lists") ?: data.optJSONArray("list") ?: data.optJSONArray("info"))
-                ?: throw IOException("酷狗分类搜索响应不完整")
-            CatalogResults(entries = rows.objects().mapNotNull { searchEntry(it, kind) }.distinctBy(CatalogEntry::id))
+    fun searchCatalog(keyword: String, kind: CatalogKind, page: Int = 1): CatalogResults {
+        val limit = 30
+        val query = mapOf("keyword" to keyword, "page" to page.toString(), "pagesize" to limit.toString(),
+            "platform" to "AndroidFilter", "privilegefilter" to "0", "area_code" to "1", "dopicfull" to "1",
+            "iscorrection" to "1", "nocollect" to "0", "albumhide" to "0")
+        val data = when (kind) {
+            CatalogKind.Songs, CatalogKind.Albums -> try {
+                publicCatalogRequest("/v2/search/song", query, router = "complexsearch.kugou.com")
+            } catch (error: IOException) {
+                get("https://songsearch.kugou.com/song_search_v2", query, mapOf("User-Agent" to webUA))
+                    .optJSONObject("data") ?: throw error
+            }
+            CatalogKind.Artists -> publicCatalogRequest("/v1/search/author", query, router = "complexsearch.kugou.com")
+            CatalogKind.Playlists -> publicCatalogRequest("/v1/search/special", query, router = "complexsearch.kugou.com")
+        }
+        val rows = (data.optJSONArray("lists") ?: data.optJSONArray("list") ?: data.optJSONArray("info"))
+            ?: throw IOException("酷狗分类搜索响应不完整")
+        val total = data.optInt("total", -1)
+        val next = (page + 1).takeIf { rows.length() > 0 && if (total >= 0) page * limit < total else rows.length() >= limit }
+        return when (kind) {
+            CatalogKind.Songs -> CatalogResults(tracks = rows.objects().mapNotNull(::track).distinctBy(Track::id), nextOffset = next)
+            CatalogKind.Albums -> CatalogResults(entries = albumsFrom(rows.objects().mapNotNull(::track)), nextOffset = next)
+            else -> CatalogResults(entries = rows.objects().mapNotNull { searchEntry(it, kind) }.distinctBy(CatalogEntry::id), nextOffset = next)
         }
     }
 

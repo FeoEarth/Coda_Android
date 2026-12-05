@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- The upstream anonymous Qishui search signer uses this HTTP endpoint. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">103.236.75.83</domain>
+    </domain-config>
+</network-security-config>

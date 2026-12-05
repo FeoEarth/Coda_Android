@@ -45,6 +45,61 @@ internal object Qishui {
         return keywordRows(get("$pc$path", parameters, agent = keywordAgent))
     }
 
+    private data class SearchCursor(val keyword: String, val kind: CatalogKind, val page: Int)
+    private val searchCursors = object : LinkedHashMap<SearchCursor, String>(32, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchCursor, String>?) = size > 256
+    }
+
+    fun searchCatalog(keyword: String, kind: CatalogKind, page: Int): CatalogResults {
+        val entity = when (kind) {
+            CatalogKind.Songs -> "track"
+            CatalogKind.Albums -> "album"
+            CatalogKind.Artists -> "artist"
+            CatalogKind.Playlists -> "playlist"
+        }
+        var cursor = synchronized(searchCursors) { searchCursors[SearchCursor(keyword, kind, page)] } ?: "0"
+        if (page == 0) cursor = "0"
+        var position = if (cursor == "0") 0 else page
+        val visited = mutableSetOf<String>()
+        while (position <= page && position < 200 && visited.add(cursor)) {
+            val body = QishuiSearchTransport.fetch(entity, keyword, cursor)
+            if (!body.has("result_groups")) throw IOException("汽水音乐搜索响应不完整")
+            val groups = body.rows("result_groups")
+            val pagination = groups.firstOrNull { it.flag("has_more") } ?: groups.firstOrNull()
+            val nextCursor = pagination?.string("next_cursor") ?: body.string("next_cursor", "cursor")
+            val more = if (pagination?.has("has_more") == true) pagination.flag("has_more") else body.flag("has_more")
+            val next = (position + 1).takeIf { more && nextCursor != null && nextCursor != cursor && it < 200 }
+            if (next != null) synchronized(searchCursors) {
+                searchCursors[SearchCursor(keyword, kind, next)] = requireNotNull(nextCursor)
+            }
+            if (position == page) return searchPage(groups, entity, kind, next)
+            if (next == null) break
+            cursor = requireNotNull(nextCursor)
+            position = next
+        }
+        return CatalogResults()
+    }
+
+    internal fun searchPage(groups: List<JSONObject>, entity: String, kind: CatalogKind, next: Int?): CatalogResults {
+        val objects = groups.flatMap { it.rows("data") }.mapNotNull {
+            val resource = it.optJSONObject("entity") ?: it
+            if (kind == CatalogKind.Songs) resource.optJSONObject("track_wrapper")?.optJSONObject("track")
+                ?: resource.optJSONObject("track") else resource.optJSONObject(entity)
+        }
+        if (kind == CatalogKind.Songs) return CatalogResults(tracks = objects.mapNotNull(::song), nextOffset = next)
+        val cards = objects.mapNotNull { item ->
+            val id = item.string("id")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            val title = item.string("public_title", "title", "name", "simple_display_name") ?: return@mapNotNull null
+            val credit = item.rows("artists").mapNotNull { it.string("name", "simple_display_name") }.joinToString(" / ")
+            val art = image(item.opt("url_cover") ?: item.opt("cover_url") ?: item.opt("url_avatar") ?: item.opt("avatar_url"))
+            val date = item.optLong("release_date").let { if (it in 1..9_999_999_999L) it * 1000 else it }
+            CatalogEntry(id, title, credit, art, kind, MusicProvider.Qishui, remoteKey = id.toString(),
+                providerSource = item.optInt("type", item.optInt("playlist_type")),
+                trackCount = item.optInt("count_tracks", item.optInt("track_count")), releaseTime = date)
+        }
+        return CatalogResults(entries = cards, nextOffset = next)
+    }
+
     internal fun keywordRows(body: JSONObject): List<SearchKeyword> = buildList {
         val payload = body.opt("sugs") ?: body.opt("suggest_words") ?: body.opt("data") ?: body
         SearchKeywords.visitObjects(payload, onText = { if (it.length <= 100) add(SearchKeyword(it)) }) { row ->

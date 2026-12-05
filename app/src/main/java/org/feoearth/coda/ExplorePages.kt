@@ -50,12 +50,14 @@ internal fun ExploreRoot(
     openCategory: (String) -> Unit, searchFocus: (() -> Unit)? = null, openCharts: () -> Unit,
 ) {
     val provider = model.pageProvider
-    val suggestionsOnly = provider == MusicProvider.Qishui
+    val searchScope = model.catalogSearch.provider
+    val sourceOrder = model.musicAccounts.directory.order
     val keyword = query.trim()
     val inset = catalogInset(wide)
     val scroll = rememberLazyListState()
     val searchRequester = remember { FocusRequester() }
     val focusRequested = searchFocus != null
+    LaunchedEffect(keyword, searchScope, searchTab) { scroll.scrollToItem(0) }
     LaunchedEffect(focusRequested) {
         if (focusRequested) scroll.scrollToItem(0)
     }
@@ -76,7 +78,7 @@ internal fun ExploreRoot(
                 }
             }
             val keywords = searchKeywords?.getOrNull().orEmpty().filter {
-                suggestionsOnly || it.text != keyword
+                it.text != keyword
             }.distinctBy(SearchKeyword::text).take(8)
             if (keywords.isNotEmpty()) item(key = "keywords") {
                 LazyRow(
@@ -138,20 +140,18 @@ internal fun ExploreRoot(
                         FeedStatus(model.loadingCharts, model.chartError, "暂无排行榜") { model.loadCharts(provider) }
                     } else catalogGrid(model.charts, width, inset, open)
                 }
-                suggestionsOnly -> item {
-                    when {
-                        searchKeywords == null -> FeedStatus(true, false, "") {}
-                        searchKeywords.isFailure -> MutedText("汽水音乐暂时无法返回搜索联想")
-                        keywords.isEmpty() -> MutedText("没有找到相关联想")
-                    }
-                }
                 else -> {
-                    val tabs = if (provider.hasCollections) SearchTab.entries else listOf(SearchTab.Songs)
+                    item(key = "search scope") {
+                        SearchScopePicker(sourceOrder, searchScope, Modifier.padding(horizontal = inset).padding(top = 16.dp)) {
+                            model.catalogSearch.select(it)
+                        }
+                    }
+                    val tabs = SearchTab.entries
                     val selected = searchTab.takeIf { it in tabs } ?: SearchTab.Songs
                     if (tabs.size > 1) item(key = "search tabs") {
                         SearchTabPicker(tabs, selected, selectTab, Modifier.padding(horizontal = inset).padding(top = 20.dp))
                     }
-                    searchResults(model, keyword, provider, selected, width, wide, open, selectTab)
+                    searchResults(model, keyword, searchScope, selected, width, wide, open, selectTab)
                 }
             }
         }
@@ -191,11 +191,11 @@ private fun SearchTabPicker(
 }
 
 private fun LazyListScope.searchResults(
-    model: CodaModel, keyword: String, provider: MusicProvider, tab: SearchTab, width: Dp, wide: Boolean,
+    model: CodaModel, keyword: String, provider: MusicProvider?, tab: SearchTab, width: Dp, wide: Boolean,
     open: (CatalogEntry) -> Unit, select: (SearchTab) -> Unit,
 ) {
     val sections = if (tab == SearchTab.All) SearchTab.entries.drop(1) else listOf(tab)
-    val results = sections.associateWith { model.searchResult(keyword, requireNotNull(it.kind), provider) }
+    val results = sections.associateWith { model.catalogSearch.result(keyword, requireNotNull(it.kind)) }
     val inset = catalogInset(wide)
     results.forEach { (section, result) ->
         val tracks = result.data?.tracks.orEmpty()
@@ -205,15 +205,18 @@ private fun LazyListScope.searchResults(
                 item(key = "heading:${section.name}") {
                     CatalogSectionHeader(section.title, Modifier.padding(start = inset, top = 16.dp)) { select(section) }
                 }
-                if (tracks.isNotEmpty()) item(key = "tracks") { CatalogTrackShelf(tracks, model, wide) }
+                if (tracks.isNotEmpty()) item(key = "tracks") {
+                    CatalogTrackShelf(tracks, model, wide, rowsPerColumn = 5, searchVersions = result.songVersions,
+                        showDividers = false, footer = if (result.data?.nextOffset != null) ({
+                            SearchContinuation(model, keyword, provider, CatalogKind.Songs, result)
+                        }) else null)
+                }
                 else item(key = "shelf:${section.name}") {
                     LazyRow(contentPadding = PaddingValues(horizontal = inset),
                         horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        items(entries, key = { it.remoteKey ?: it.id.toString() }) { entry ->
-                            val cardWidth = if (entry.kind == CatalogKind.Artists) 140.dp else CatalogCoverSize
-                            CatalogCoverCard(entry, Modifier.width(cardWidth), open, subtitle = entry.subtitle.takeIf {
-                                entry.kind == CatalogKind.Albums
-                            })
+                        items(entries, key = CatalogEntry::searchKey) { entry ->
+                            val cardWidth = if (entry.kind == CatalogKind.Artists) 128.dp else CatalogCoverSize
+                            SearchCollectionCard(entry, Modifier.width(cardWidth), model.catalogSearch, result, provider == null, open)
                         }
                         if (result.data?.nextOffset != null) item(key = "next") {
                             SearchContinuation(model, keyword, provider, requireNotNull(section.kind), result)
@@ -221,31 +224,46 @@ private fun LazyListScope.searchResults(
                     }
                 }
             } else {
-                if (tracks.isNotEmpty()) catalogTrackList(tracks, model, width, wide)
-                else catalogGrid(entries, width, inset, open) { entry ->
-                    entry.subtitle.takeIf { entry.kind == CatalogKind.Albums }
-                }
+                if (tracks.isNotEmpty()) catalogTrackList(tracks, model, width, wide, searchVersions = result.songVersions)
+                else catalogGrid(entries, width, inset, open, card = { entry, modifier ->
+                    SearchCollectionCard(entry, modifier, model.catalogSearch, result, provider == null, open)
+                })
                 if (result.data?.nextOffset != null) item(key = "next:${section.name}") {
                     SearchContinuation(model, keyword, provider, requireNotNull(section.kind), result)
                 }
             }
         }
     }
-    val loading = results.values.any { it.loading }
+    val failures = results.filterValues { it.failed.isNotEmpty() }
+    if (failures.isNotEmpty() && failures.values.any { it.data != null }) item(key = "search failures") {
+        val labels = failures.values.flatMap { it.failed }.distinct().joinToString("、") { it.label }
+        TextButton(
+            onClick = { failures.keys.forEach { model.catalogSearch.more(keyword, requireNotNull(it.kind), retry = true) } },
+            modifier = Modifier.padding(horizontal = inset),
+        ) { Text("$labels 搜索失败，重试") }
+    }
+    val songsLoading = results[SearchTab.Songs]?.loading == true
+    if (songsLoading) item(key = "search-song-skeleton") {
+        if (tab == SearchTab.All) CatalogSectionHeader("单曲", Modifier.padding(start = inset, top = 16.dp)) {
+            select(SearchTab.Songs)
+        }
+        SearchSongSkeleton(width, wide, if (tab == SearchTab.All) 5 else 7)
+    }
+    val loading = results.any { (section, value) -> section != SearchTab.Songs && value.loading }
     val error = results.values.any { it.data == null && it.error != null }
     val empty = results.values.none { !it.data?.tracks.isNullOrEmpty() || !it.data?.entries.isNullOrEmpty() }
-    if (loading || error || empty) item {
-        FeedStatus(loading, error, "没有找到相关结果") { model.search(keyword, tab, provider) }
+    if (loading || error || empty && !songsLoading) item {
+        FeedStatus(loading, error, "没有找到相关结果") { model.catalogSearch.search(keyword, tab.kind) }
     }
 }
 
 @Composable
-private fun SearchContinuation(model: CodaModel, query: String, provider: MusicProvider, kind: CatalogKind, result: CatalogSearchResult) {
+private fun SearchContinuation(model: CodaModel, query: String, provider: MusicProvider?, kind: CatalogKind, result: CatalogSearchResult) {
     if (result.error == null) LaunchedEffect(query, provider, kind, result.data?.nextOffset) {
-        model.loadNextSearch(query, kind, provider)
+        model.catalogSearch.more(query, kind)
     }
     FeedStatus(result.loadingMore || result.error == null, result.error != null, "") {
-        model.loadNextSearch(query, kind, provider)
+        model.catalogSearch.more(query, kind)
     }
 }
 

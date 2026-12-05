@@ -10,7 +10,7 @@ internal class LyricTitle(raw: String) {
     val base: String
     val versions: Set<String>
     val variantDetails: Map<String, Set<String>>
-    private val annotations: List<String>
+    val annotations: List<String>
 
     init {
         val outside = StringBuilder()

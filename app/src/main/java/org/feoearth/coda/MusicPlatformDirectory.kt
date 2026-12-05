@@ -54,7 +54,6 @@ internal enum class PlatformCapability {
 /** Capabilities of the Android adapters. Search endpoints stay independent of account activation. */
 internal object MusicPlatformCapabilities {
     fun supports(provider: MusicProvider, capability: PlatformCapability): Boolean = when (capability) {
-        PlatformCapability.Search -> provider != MusicProvider.Qishui
         PlatformCapability.Cloud -> provider == MusicProvider.Netease || provider == MusicProvider.QQ
         PlatformCapability.RecentPlays -> provider.hasOnlineHistory
         PlatformCapability.Charts -> provider.hasCharts

@@ -103,14 +103,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class CatalogSearch(val keyword: String, val provider: MusicProvider)
-
-internal data class CatalogSearchResult(
-    val data: CatalogResults? = null, val error: String? = null, val loadingMore: Boolean = false,
-) {
-    val loading: Boolean get() = data == null && error == null
-}
-
 data class DiscoveryState(
     val entries: List<CatalogEntry> = emptyList(), val tracks: List<Track> = emptyList(),
     val loading: Boolean = false, val error: String? = null,
@@ -190,6 +182,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val library = Library(app)
     private val vault = AccountVault(app)
     internal val musicAccounts = MusicAccounts(vault, library.preferences, viewModelScope)
+    internal val catalogSearch = AggregateSearch(viewModelScope, order = { musicAccounts.directory.order }, playable = { track ->
+        val provider = track.libraryProvider
+        val account = musicAccounts.enabledAccounts.firstOrNull { it.provider == provider }
+        val member = account?.let { musicAccounts.statuses[it.provider to it.id]?.membership } in SearchMemberships
+        if (provider == MusicProvider.Netease) track.fee != 4 && (track.fee != 1 || member)
+        else track.fee == 0 || member
+    })
     internal val loginForeground = AccountLoginForeground()
     private val accountQr = AccountQrLogin(app, loginForeground)
     internal var qishuiVerificationView by mutableStateOf<android.webkit.WebView?>(null)
@@ -213,9 +212,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private val controllerFuture = MediaController.Builder(
         app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
     ).buildAsync()
-    private val searchJobs = mutableMapOf<CatalogKind, Job>()
-    private val searchResults = mutableStateMapOf<CatalogKind, CatalogSearchResult>()
-    private var searchRequest by mutableStateOf<CatalogSearch?>(null)
+
     private var songComments: SongCommentsStore? = null
     private var neteaseCommentsRevision by mutableIntStateOf(0)
     private var qishuiCommentsRevision by mutableIntStateOf(0)
@@ -568,66 +565,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         heartbeatJob?.cancel()
         clearDiscovery()
         musicAccounts.filter(provider)
-        clearSearch()
         loadCharts(pageProvider)
-    }
-
-    fun clearSearch() {
-        searchJobs.values.forEach(Job::cancel)
-        searchJobs.clear()
-        searchRequest = null
-        searchResults.clear()
-    }
-
-    internal fun searchResult(raw: String, kind: CatalogKind, provider: MusicProvider): CatalogSearchResult =
-        searchResults[kind]?.takeIf { searchRequest == CatalogSearch(raw.trim(), provider) } ?: CatalogSearchResult()
-
-    internal fun search(raw: String, tab: SearchTab, provider: MusicProvider) {
-        val keyword = raw.trim()
-        if (keyword.isEmpty() || provider == MusicProvider.Qishui) return
-        val request = CatalogSearch(keyword, provider)
-        if (searchRequest != request) {
-            clearSearch()
-            searchRequest = request
-        }
-        val kinds = tab.kind?.let(::listOf) ?: CatalogKind.entries
-        kinds.forEach { kind ->
-            if (searchJobs[kind]?.isActive == true || searchResults[kind]?.data != null) return@forEach
-            loadSearchPage(request, kind, null)
-        }
-    }
-
-    internal fun loadNextSearch(raw: String, kind: CatalogKind, provider: MusicProvider) {
-        val request = CatalogSearch(raw.trim(), provider)
-        if (searchRequest != request || searchJobs[kind]?.isActive == true) return
-        val current = searchResults[kind]?.data?.takeIf { it.nextOffset != null } ?: return
-        loadSearchPage(request, kind, current)
-    }
-
-    private fun loadSearchPage(request: CatalogSearch, kind: CatalogKind, previous: CatalogResults?) {
-        val (keyword, provider) = request
-        val offset = previous?.nextOffset
-        searchResults[kind] = CatalogSearchResult(data = previous, loadingMore = previous != null)
-        searchJobs[kind] = viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    when (provider) {
-                        MusicProvider.Netease -> Netease.search(keyword, kind, offset ?: 0, if (kind == CatalogKind.Songs) 100 else 50)
-                        MusicProvider.QQ -> QQMusic.searchCatalog(keyword, kind, offset ?: 1)
-                        MusicProvider.Bodian -> Bodian.search(keyword, kind)
-                        MusicProvider.Kugou -> Kugou.searchCatalog(keyword, kind)
-                        MusicProvider.Qishui -> CatalogResults()
-                    }
-                }
-                if (searchRequest == request) searchResults[kind] = CatalogSearchResult(data = previous?.append(result) ?: result)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (searchRequest == request) searchResults[kind] = CatalogSearchResult(previous, error.localizedMessage ?: "搜索失败，请重试")
-            } finally {
-                if (isActive && searchRequest == request) searchJobs.remove(kind)
-            }
-        }
     }
 
     fun refreshProviderAccount(provider: MusicProvider) {
@@ -1016,7 +954,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             radioStartJob?.cancel()
             heartbeatJob?.cancel()
             cancelSidebarPlayback()
-            clearSearch()
             clearDiscovery()
         }
         collections.keys.filter { it.provider == provider }.forEach {

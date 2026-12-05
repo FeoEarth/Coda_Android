@@ -711,6 +711,11 @@ private fun HomeLoadingCrossfade(loading: Boolean, content: @Composable (Boolean
 }
 
 @Composable
+internal fun SearchSongSkeleton(width: Dp, wide: Boolean, rows: Int) {
+    HomeSongSkeleton(HomeLayout(catalogInset(wide), width, wide), rows, label = "正在搜索歌曲")
+}
+
+@Composable
 private fun HomeSongSkeleton(layout: HomeLayout, rows: Int = 3, label: String = "正在加载歌曲") {
     val width = layout.trackColumnWidth(hasMoreColumns = true)
     val columns = ceil((layout.available / (HomeSongColumnWidth + 24.dp)).toDouble()).toInt().coerceAtLeast(1) + 1

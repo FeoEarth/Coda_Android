@@ -216,13 +216,16 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             searchKeywords?.takeIf { it.isSuccess } ?: Result.failure(error)
         }
     }
-    LaunchedEffect(exploreRoot, query, searchTab, provider) {
+    val searchScope = model.catalogSearch.provider
+    val searchOrder = model.musicAccounts.directory.order
+    LaunchedEffect(exploreRoot, query, searchTab, searchScope, searchOrder) {
         if (exploreRoot) {
-            if (query.isBlank() || provider == MusicProvider.Qishui) model.clearSearch() else {
+            model.catalogSearch.invalidate(query)
+            if (query.isNotBlank()) {
                 delay(400)
-                model.search(query, searchTab, provider)
+                model.catalogSearch.search(query, searchTab.kind)
             }
-        }
+        } else model.catalogSearch.clear()
     }
     LaunchedEffect(model.playing, expanded) {
         while (model.playing || expanded) {
@@ -454,7 +457,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                                     }, openSection = {
                                                         focus.clearFocus()
                                                         navigation = navigation.replace(destination.copy(artistSection = ArtistSectionDestination(entry, it)))
-                                                    }, showBack = !sidebar || !destination.isSidebarRoot)
+                                                    }, showBack = !sidebar || !destination.isSidebarRoot, replacePlatform = { replacement ->
+                                                        focus.clearFocus()
+                                                        navigation = navigation.replace(destination.copy(collection = replacement, artistSection = null))
+                                                    })
                                             }
                                         } else if (destination.qqSong != null) {
                                             QQRelatedSongPage(destination.qqSong, model, bottom, sidebar,
@@ -473,8 +479,8 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                                 onQuery = { query = it }, onSearchTab = { searchTab = it }, onSubmit = { keyword ->
                                                     focus.clearFocus()
                                                     query = keyword
-                                                    if (keyword.isNotBlank() && provider != MusicProvider.Qishui) {
-                                                        model.search(keyword, searchTab, provider)
+                                                    if (keyword.isNotBlank()) {
+                                                        model.catalogSearch.search(keyword, searchTab.kind)
                                                     }
                                                 }, onProvider = selectProvider, onAccount = openAccount, onSettings = openSettings,
                                                 onSignOut = resetNavigation,
@@ -733,7 +739,7 @@ internal fun CenterMessage(content: @Composable ColumnScope.() -> Unit) {
 internal fun TrackRow(
     track: Track, model: CodaModel, play: () -> Unit, remove: (() -> Unit)? = null,
     removeLabel: String = "从本地列表移除", libraryStyle: Boolean = false, rank: ChartRank? = null,
-    homeStyle: Boolean = false,
+    homeStyle: Boolean = false, searchVersions: List<Track>? = null,
 ) {
     val selected = model.current?.id == track.id
     val trackProvider = track.libraryProvider
@@ -743,6 +749,11 @@ internal fun TrackRow(
     var choosePlaylist by remember(track.id) { mutableStateOf(false) }
     var creatingPlaylist by remember(track.id) { mutableStateOf(false) }
     var related by remember(track.id) { mutableStateOf(false) }
+    var versionsOpen by remember(track.id) { mutableStateOf(false) }
+    if (tabVisible && versionsOpen) {
+        SearchVersionsDialog("歌曲版本", searchVersions.orEmpty(), { model.catalogSearch.versions(track) },
+            { it.libraryProvider }, { version -> model.play(listOf(version), 0) }) { versionsOpen = false }
+    }
     if (tabVisible && related) SimilarSongsDialog(track, model) { related = false }
     if (tabVisible && choosePlaylist) {
         val available = trackProvider?.let(model::accountPlaylists).orEmpty().filter { it.owned && !it.likedList }
@@ -798,6 +809,9 @@ internal fun TrackRow(
             CodaMenuItem("加入待播", icon = Icons.AutoMirrored.Filled.List) {
                 actions = false
                 model.append(track)
+            }
+            if (searchVersions != null && trackProvider != null) {
+                CodaMenuItem("跨平台版本") { actions = false; versionsOpen = true }
             }
             if (trackProvider == MusicProvider.Netease) {
                 CodaMenuItem("相似歌曲", icon = PlayerIcons.PlaylistAdd) { actions = false; related = true }

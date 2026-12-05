@@ -57,6 +57,7 @@ internal fun CollectionScreen(
     origin: String, back: () -> Unit, onColorScheme: (Boolean) -> Unit, current: Boolean,
     onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit, openRelated: (CatalogEntry) -> Unit,
     openSection: (ArtistSection) -> Unit, showBack: Boolean = true,
+    replacePlatform: (CatalogEntry) -> Unit,
 ) {
     val content = model.collectionContent(entry)
     val dark = isSystemInDarkTheme()
@@ -102,7 +103,7 @@ internal fun CollectionScreen(
                                         { focus.clearFocus() }, Modifier.padding(horizontal = inset).padding(top = 8.dp),
                                         capsule = true, glass = true)
                                     CollectionHero(entry, content, artwork, width, wide) {
-                                        CollectionActions(model, entry, content.tracks, subscriptionKind, editable, onAccount, onDeleted)
+                                        CollectionActions(model, entry, content, subscriptionKind, editable, onAccount, onDeleted, replacePlatform)
                                     }
                                 }
                                 if (content.loading || content.error != null || tracks.isEmpty()) item(key = "track status") {
@@ -221,9 +222,23 @@ private fun collectionMetadata(entry: CatalogEntry, state: CollectionState): Str
 
 @Composable
 private fun CollectionActions(
-    model: CodaModel, entry: CatalogEntry, tracks: List<Track>, subscriptionKind: CatalogKind?, editable: Boolean,
-    onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit,
+    model: CodaModel, entry: CatalogEntry, content: CollectionState, subscriptionKind: CatalogKind?, editable: Boolean,
+    onAccount: () -> Unit, onDeleted: (CatalogEntry) -> Unit, replacePlatform: (CatalogEntry) -> Unit,
 ) {
+    val tracks = content.tracks
+    val canSwitch = entry.kind == CatalogKind.Artists || entry.kind == CatalogKind.Albums
+    var showPlatforms by remember(entry.searchKey()) { mutableStateOf(false) }
+    if (showPlatforms && LocalPhoneTabVisible.current) {
+        val credit = entry.subtitle.ifBlank {
+            tracks.mapNotNull { LyricMatching.artists(it).firstOrNull()?.name }
+                .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key.orEmpty()
+        }
+        val page = if (entry.kind == CatalogKind.Albums) entry.copy(subtitle = credit,
+            trackCount = maxOf(entry.trackCount, content.details.trackCount ?: 0, tracks.size)) else entry
+        SearchVersionsDialog("切换平台", listOf(entry), { model.catalogSearch.versions(page) },
+            CatalogEntry::provider, { if (it.provider != entry.provider) replacePlatform(it) },
+            autoLoad = true) { showPlatforms = false }
+    }
     val subscriptions = subscriptionKind?.let(model::subscriptionContent)
     val playlist = model.canSubscribePlaylist(entry)
     val saved = if (playlist) model.isPlaylistSubscribed(entry) else subscriptions?.entries?.any {
@@ -284,8 +299,9 @@ private fun CollectionActions(
         }
         Box {
             val heartbeat = entry.provider == MusicProvider.Netease && entry.likedList && tracks.isNotEmpty()
-            DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable || heartbeat) { menu = true }
-            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = tabVisible && (downloadable || editable || heartbeat), width = 206.dp) {
+            DetailIconButton(PlayerIcons.More, "更多操作", enabled = downloadable || editable || heartbeat || canSwitch) { menu = true }
+            CodaMenu(menu, { menu = false }, "更多操作", anchorVisible = tabVisible && (downloadable || editable || heartbeat || canSwitch), width = 206.dp) {
+                if (canSwitch) CodaMenuItem("切换平台") { menu = false; showPlatforms = true }
                 if (heartbeat) CodaMenuItem("心动模式", icon = Icons.Default.Favorite) {
                     menu = false
                     model.playHeartbeat(entry, tracks.first())
