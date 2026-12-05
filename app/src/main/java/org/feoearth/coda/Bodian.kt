@@ -115,6 +115,17 @@ internal object Bodian {
         })
     }
 
+    fun accountValidity(account: Map<String, String>): AccountValidity {
+        val id = account["userid"]?.takeIf(String::isNotBlank) ?: return AccountValidity.Expired
+        if (account["token"].isNullOrBlank()) return AccountValidity.Expired
+        return try {
+            call("/api/service/playlist/fond", mapOf("userId" to id, "fromUid" to id), signed = true, account = account)
+            AccountValidity.Valid
+        } catch (error: Business) {
+            if (error.code == 11012) AccountValidity.Expired else AccountValidity.Unknown
+        }
+    }
+
     fun playlists(account: Map<String, String> = credentials): List<CatalogEntry> {
         val uid = account["userid"] ?: return emptyList()
         val query = mapOf("userId" to uid, "fromUid" to uid)

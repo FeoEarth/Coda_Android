@@ -49,7 +49,7 @@ internal fun ExploreRoot(
     selectTab: (SearchTab) -> Unit, open: (CatalogEntry) -> Unit,
     openCategory: (String) -> Unit, searchFocus: (() -> Unit)? = null, openCharts: () -> Unit,
 ) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val suggestionsOnly = provider == MusicProvider.Qishui
     val keyword = query.trim()
     val inset = catalogInset(wide)

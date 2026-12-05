@@ -67,7 +67,7 @@ internal fun TabletNavigation(
     onDestination: (PhoneDestination, String) -> Unit, onProvider: (MusicProvider) -> Unit,
     onAccount: () -> Unit, onSettings: () -> Unit, onDeleted: (CatalogEntry) -> Unit, modifier: Modifier,
 ) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val nickname = model.profileNickname(provider)
     val playlists = model.profilePlaylists()
     val signedIn = nickname != null
@@ -279,7 +279,7 @@ private fun SidebarSettingsButton(active: Boolean, open: () -> Unit) {
 
 @Composable
 private fun TabletAccountMenu(model: CodaModel, onProvider: (MusicProvider) -> Unit, onAccount: () -> Unit, modifier: Modifier) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val nickname = model.profileNickname(provider)
     var expanded by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme

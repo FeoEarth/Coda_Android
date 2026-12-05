@@ -168,6 +168,11 @@ internal object Qishui {
     }
 
     fun account(session: Map<String, String>): Pair<Map<String, String>, List<CatalogEntry>> {
+        val profile = profile(session)
+        return profile to playlists(profile)
+    }
+
+    fun profile(session: Map<String, String>): Map<String, String> {
         require(validToken(session["sessionid"]))
         val result = get("$pc/luna/pc/me", mapOf("aid" to "386088"), account = session)
         val user = result.optJSONObject("my_info") ?: result.optJSONObject("user_info") ?: result.optJSONObject("user")
@@ -178,13 +183,14 @@ internal object Qishui {
         val account = buildMap {
             put("userid", id)
             put("sessionid", session["sessionid"].orEmpty())
+            user.opt("is_vip")?.takeUnless { it == JSONObject.NULL }?.let { put("is_vip", it.toString()) }
             put("nickname", user.text("nickname") ?: user.text("name") ?: "汽水音乐账号")
             val avatar = sequenceOf("medium_avatar_url", "large_avatar_url", "avatar_url", "avatar_medium",
                 "avatar_larger", "avatar_large", "thumb_avatar_url", "avatar_thumb", "url_avatar", "avatar")
                 .firstNotNullOfOrNull { image(user.opt(it)) }
             avatar?.let { put("avatar", it) }
         }
-        return account to playlists(account)
+        return account
     }
 
     fun playlists(session: Map<String, String>): List<CatalogEntry> {

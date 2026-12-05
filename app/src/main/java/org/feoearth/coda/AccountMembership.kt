@@ -12,15 +12,33 @@ internal data class MusicAccountStatus(val validity: AccountValidity, val member
 
 internal object AccountMembership {
     fun status(item: SavedMusicAccount, cookies: Map<String, String>): MusicAccountStatus {
-        val validity = if (item.provider == MusicProvider.Netease) {
-            try {
-                if (Netease.account(cookies)?.id?.toString() == item.id) AccountValidity.Valid else AccountValidity.Expired
-            } catch (_: Exception) {
-                AccountValidity.Unknown
+        var qishuiProfile: Map<String, String>? = null
+        val validity = try {
+            when (item.provider) {
+                MusicProvider.Netease -> if (Netease.account(cookies)?.id?.toString() == item.id) AccountValidity.Valid else AccountValidity.Expired
+                MusicProvider.QQ -> QQCredential.parse(cookies)?.takeIf { it.id == item.id }?.let(::qqValidity) ?: AccountValidity.Expired
+                MusicProvider.Kugou -> Kugou.accountValidity(cookies)
+                MusicProvider.Bodian -> Bodian.accountValidity(cookies)
+                MusicProvider.Qishui -> {
+                    val profile = Qishui.profile(cookies)
+                    qishuiProfile = profile
+                    if (profile["userid"] == item.id) AccountValidity.Valid else AccountValidity.Expired
+                }
             }
-        } else QQCredential.parse(cookies)?.let(::qqValidity) ?: AccountValidity.Expired
+        } catch (_: Exception) {
+            AccountValidity.Unknown
+        }
         val membership = if (validity == AccountValidity.Expired) null else runCatching {
-            if (item.provider == MusicProvider.Netease) netease(item.id.toLong(), cookies) else qq(cookies)
+            when (item.provider) {
+                MusicProvider.Netease -> netease(item.id.toLong(), cookies)
+                MusicProvider.QQ -> qq(cookies)
+                MusicProvider.Qishui -> when (qishuiProfile?.get("is_vip")?.lowercase()) {
+                    "1", "true" -> "汽水 VIP"
+                    "0", "false" -> "非会员"
+                    else -> null
+                }
+                else -> null
+            }
         }.getOrNull()
         return MusicAccountStatus(validity, membership)
     }

@@ -5,9 +5,7 @@ package org.feoearth.coda
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -35,7 +33,7 @@ internal object QQAdditionalLogin {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .readTimeout(16, TimeUnit.SECONDS).build()
 
-    suspend fun wechat(show: (ByteArray) -> Unit, scanned: () -> Unit): Map<String, String> {
+    suspend fun wechat(show: (ByteArray) -> Unit, scanned: () -> Unit, foreground: AccountLoginForeground): Map<String, String> {
         val appId = "wx48db31d50e334801"
         val entry = "https://open.weixin.qq.com/connect/qrconnect"
         val url = entry.toHttpUrl().newBuilder().addQueryParameter("appid", appId)
@@ -51,7 +49,7 @@ internal object QQAdditionalLogin {
         var seen = false
         val status = Regex("""window\.wx_errcode\s*=\s*(\d+);\s*window\.wx_code\s*=\s*'([^']*)'""")
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
-            currentCoroutineContext().ensureActive()
+            foreground.awaitActive()
             val poll = "https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=$uuid&_=" + System.currentTimeMillis() +
                 if (seen) "&last=404" else ""
             val response = try { get(poll, "https://open.weixin.qq.com/") } catch (_: SocketTimeoutException) { continue }
@@ -62,10 +60,10 @@ internal object QQAdditionalLogin {
                 "404" -> { seen = true; scanned() }
                 "405" -> {
                     if (auth.isBlank()) throw IOException("微信未返回授权码")
-                    return withContext(Dispatchers.IO) {
+                    return foreground.finish { withContext(Dispatchers.IO) {
                         qqLoginCredentials(QQCollectionTransport.login("Login", JSONObject().put("code", auth).put("strAppid", appId),
                             JSONObject().put("tmeLoginType", 1)), 1)
-                    }
+                    } }
                 }
                 "402" -> throw LoginQrExpired()
                 "403" -> throw IOException("微信已取消登录")
@@ -75,7 +73,7 @@ internal object QQAdditionalLogin {
         throw LoginQrExpired()
     }
 
-    suspend fun musicApp(show: (ByteArray) -> Unit, scanned: () -> Unit): Map<String, String> {
+    suspend fun musicApp(show: (ByteArray) -> Unit, scanned: () -> Unit, foreground: AccountLoginForeground): Map<String, String> {
         val qr = withContext(Dispatchers.IO) {
             QQCollectionTransport.login("CreateQRCode", JSONObject().put("tmeAppID", "qqmusic").put("ct", 11).put("cv", 14090008),
                 JSONObject().put("ct", 23).put("cv", 0))
@@ -90,7 +88,7 @@ internal object QQAdditionalLogin {
             var path = "/ws/handshake"
             var redirects = 0
             while (true) {
-                currentCoroutineContext().ensureActive()
+                foreground.awaitActive()
                 val messages = Channel<ByteArray>(capacity = 16)
                 val socket = client.newWebSocket(Request.Builder().url("wss://mu.y.qq.com$path")
                     .header("Sec-WebSocket-Protocol", "mqtt").build(), object : WebSocketListener() {

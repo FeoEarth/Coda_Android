@@ -8,6 +8,8 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.rememberTransition
@@ -41,6 +43,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -89,7 +92,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var accountProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     var navigationProvider by rememberSaveable { mutableStateOf(provider) }
     var navigationAccountRevision by rememberSaveable { mutableStateOf(model.accountNavigationRevision) }
     LaunchedEffect(provider, model.accountNavigationRevision) {
@@ -297,11 +300,12 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
             navigation = next
         }
     }
-    val selectProvider: (MusicProvider) -> Unit = {
+    val selectProvider: (MusicProvider?) -> Unit = {
         if (provider != it) navigation = navigation.copy(destinations = emptyMap())
         if (provider != it) searchTab = SearchTab.All
         focusSidebarSearch = false
         model.selectProvider(it)
+        navigationProvider = model.pageProvider
     }
     val openSettings = {
         focus.clearFocus()
@@ -406,7 +410,7 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
                                             openDownloads = openSettingsDownloads, dismiss = closeSettings, bottom = bottom, backEnabled = !expanded)
                                     }
                                 } else null
-                                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings) { mountedTab ->
+                                RetainedPhoneTabs(tab, Modifier.weight(1f).fillMaxHeight(), settings, slide = !sidebar && !reducedPlayerMotion) { mountedTab ->
                                     val destination = navigation.destination(mountedTab)
                                     val selected = mountedTab == tab && !inlineSettings
                                     val routeTransition = updateTransition(destination, label = "Page navigation")
@@ -523,7 +527,10 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
         AccountDialog(model, account, openCollection = {
             showSettings = false
             openCollection(it)
-        }, onSignOut = resetNavigation) {
+        }, onSignOut = resetNavigation, onFilter = selectProvider, onSettings = {
+            accountProvider = null
+            openSettings()
+        }) {
             accountProvider = null
             model.cancelAccountSignIn(account, adding = model.homeAccountState(account) == HomeAccountState.Expired)
         }
@@ -532,15 +539,33 @@ fun CodaScreen(model: CodaModel, pendingSearch: String?, consumeSearch: () -> Un
 
 @Composable
 private fun RetainedPhoneTabs(
-    selected: PhoneTab, modifier: Modifier, settings: (@Composable () -> Unit)?, content: @Composable (PhoneTab) -> Unit,
+    selected: PhoneTab, modifier: Modifier, settings: (@Composable () -> Unit)?, slide: Boolean,
+    content: @Composable (PhoneTab) -> Unit,
 ) {
     val measureGlass = LocalGlassMetricsVisible.current
     val visited = remember { mutableSetOf<PhoneTab>() }
     val tabs = remember(selected) { (visited + selected).toList() }
     SideEffect { visited.add(selected) }
-    val selectedIndex = if (settings == null) tabs.indexOf(selected) else tabs.size
+    var incoming by remember { mutableStateOf(selected) }
+    var outgoing by remember { mutableStateOf<PhoneTab?>(null) }
+    var direction by remember { mutableIntStateOf(1) }
+    val progress = remember { Animatable(1f) }
+    LaunchedEffect(selected, slide, settings != null) {
+        if (!slide || settings != null) {
+            outgoing = null
+            incoming = selected
+            progress.snapTo(1f)
+        } else if (incoming != selected) {
+            progress.snapTo(0f)
+            direction = if (selected.ordinal > incoming.ordinal) 1 else -1
+            outgoing = incoming
+            incoming = selected
+            progress.animateTo(1f, tween(380, easing = CubicBezierEasing(.32f, .72f, 0f, 1f)))
+            outgoing = null
+        }
+    }
     Layout(
-        modifier = modifier,
+        modifier = modifier.clipToBounds(),
         content = {
             tabs.forEach { tab ->
                 key(tab) {
@@ -553,17 +578,34 @@ private fun RetainedPhoneTabs(
             if (settings != null) Box(Modifier.fillMaxSize()) { settings() }
         },
     ) { measurables, constraints ->
-        // Keep scroll state and loaded artwork alive without laying out the hidden tabs.
-        val page = measurables[selectedIndex].measure(constraints)
-        layout(page.width, page.height) { page.placeRelative(0, 0) }
+        val nextIndex = if (settings != null) tabs.size else tabs.indexOf(incoming)
+        val next = measurables[nextIndex].measure(constraints)
+        val old = outgoing?.takeIf { slide && settings == null }?.let { tab ->
+            val position = tabs.indexOf(tab)
+            if (position < 0 || position == nextIndex) null else measurables[position].measure(constraints)
+        }
+        layout(next.width, next.height) {
+            if (old == null) next.placeRelative(0, 0)
+            else {
+                val distance = direction * next.width
+                val fraction = progress.value
+                old.placeRelative((-distance * fraction).toInt(), 0)
+                next.placeRelative((distance * (1f - fraction)).toInt(), 0)
+            }
+        }
     }
 }
 
 @Composable
 private fun AccountDialog(
     model: CodaModel, provider: MusicProvider, openCollection: (CatalogEntry) -> Unit,
-    onSignOut: () -> Unit, dismiss: () -> Unit,
+    onSignOut: () -> Unit, onFilter: (MusicProvider?) -> Unit, onSettings: () -> Unit, dismiss: () -> Unit,
 ) {
+    var switching by remember { mutableStateOf(false) }
+    if (switching) {
+        MusicAccountSwitcher(model, onFilter, onSettings) { switching = false }
+        return
+    }
     val profile = model.profileNickname(provider)
     if (profile == null || model.homeAccountState(provider) == HomeAccountState.Expired) {
         AccountSignInDialog(model, provider, dismiss = dismiss)
@@ -584,6 +626,7 @@ private fun AccountDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 status?.let { Text(it) }
+                TextButton(onClick = { switching = true }) { Text("切换账号和平台") }
                 if (netease || provider == MusicProvider.QQ) {
                     model.cloudLibraryStatus?.let { Text(it) }
                     OutlinedButton(onClick = { creating = true }, enabled = !model.cloudLibraryUpdating) { Text("新建歌单") }
@@ -621,7 +664,7 @@ private fun AccountDialog(
 }
 
 @Composable
-internal fun CreateCloudPlaylistDialog(model: CodaModel, provider: MusicProvider = model.selectedProvider, dismiss: () -> Unit) {
+internal fun CreateCloudPlaylistDialog(model: CodaModel, provider: MusicProvider = model.pageProvider, dismiss: () -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     var isPrivate by rememberSaveable { mutableStateOf(false) }
     GlassPlaylistWindow("新建歌单", dismiss, actions = {

@@ -46,7 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 internal enum class PhoneTab(val title: String, val icon: ImageVector) {
-    Home("推荐", Icons.Default.Home), Explore("探索", Icons.Default.Search), Library("我的", Icons.Default.AccountCircle)
+    Home("推荐", Icons.Default.Home), Explore("探索", CodaNavigationIcons.Explore), Library("音乐库", CodaNavigationIcons.Library)
 }
 
 internal enum class PhonePage(val title: String) {
@@ -94,7 +94,7 @@ internal fun PhonePages(
 ) {
     val tab = destination.tab
     val page = destination.page
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val tabVisible = LocalPhoneTabVisible.current
     val listeningSignedIn = model.profileNickname(provider) != null
     var rankPeriod by rememberSaveable { mutableStateOf(ListeningPeriod.Week) }
@@ -186,7 +186,7 @@ internal fun PhonePages(
             return@SaveableStateProvider
         }
         if (tab == PhoneTab.Library && page == null) {
-            LibraryProfile(model, bottom, onPage, onCollection, onAccount, onSettings, onSignOut, wide = wide)
+            LibraryProfile(model, bottom, onPage, onCollection, onAccount, onSettings, onSignOut, onProvider, wide = wide)
             return@SaveableStateProvider
         }
         if (page == PhonePage.Collections) {
@@ -456,7 +456,7 @@ private fun LibraryRecents(model: CodaModel, signedIn: Boolean, bottom: Dp, onAc
         CatalogBackBar("我的", PhonePage.OnlineHistory.title, back)
         if (!signedIn) {
             Box(Modifier.fillMaxWidth().heightIn(min = 300.dp), contentAlignment = Alignment.Center) {
-                TextButton(onClick = onAccount) { Text("登录${model.selectedProvider.label}后查看") }
+                TextButton(onClick = onAccount) { Text("登录${model.pageProvider.label}后查看") }
             }
         } else PullToRefreshBox(
             isRefreshing = state.loading && tracks.isNotEmpty(), onRefresh = refresh, modifier = Modifier.weight(1f),
@@ -498,7 +498,7 @@ private fun LazyListScope.homeFeed(
     model: CodaModel, trending: CatalogEntry?, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit,
     account: () -> Unit, wide: Boolean = false,
 ) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val signedIn = model.profileNickname(provider) != null
     val inset = if (wide) catalogInset(true) else 0.dp
     if (!signedIn && provider != MusicProvider.Qishui) item {
@@ -571,7 +571,7 @@ private fun LazyListScope.homeCoverShelf(
 
 private fun LazyListScope.libraryFeed(model: CodaModel, open: (PhonePage) -> Unit, onCollection: (CatalogEntry) -> Unit, account: () -> Unit,
     selectProvider: (MusicProvider) -> Unit) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val nickname = if (provider == MusicProvider.Netease) model.account?.nickname else model.providerAccounts[provider]?.nickname
     item {
         Column(Modifier.fillMaxWidth().padding(bottom = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {

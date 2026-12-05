@@ -250,6 +250,18 @@ internal object Kugou {
         return LoginPoll(code, emptyMap())
     }
 
+    fun accountValidity(account: Map<String, String>): AccountValidity {
+        if (account["userid"].isNullOrBlank() || account["token"].isNullOrBlank()) return AccountValidity.Expired
+        val response = request("/v1/user_verify", mapOf("module_id" to "51"), account = account,
+            router = "trackercdngz.kugou.com")
+        if (response.optInt("status") != 1) return AccountValidity.Unknown
+        return when (response.optJSONObject("data")?.optInt("valid", -1)) {
+            1 -> AccountValidity.Valid
+            0 -> AccountValidity.Expired
+            else -> AccountValidity.Unknown
+        }
+    }
+
     fun playlists(account: Map<String, String>): List<CatalogEntry> {
         val id = account["userid"]?.toLongOrNull() ?: return emptyList()
         val params = mapOf("total_ver" to "979", "type" to "2", "page" to "1", "pagesize" to "200")

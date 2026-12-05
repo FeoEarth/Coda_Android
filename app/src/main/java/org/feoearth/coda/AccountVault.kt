@@ -19,11 +19,6 @@ internal data class SavedMusicAccount(
 internal class AccountVault(context: Context) {
     private val preferences = context.getSharedPreferences("account-vault", Context.MODE_PRIVATE)
 
-    private data class AccountRecord(val credentials: Map<String, String>, val nickname: String, val avatar: String?)
-    private data class Accounts(val current: String? = null, val records: Map<String, AccountRecord> = emptyMap())
-
-    fun hasSavedAccount(): Boolean = MusicProvider.entries.any { providerSession(it).isNotEmpty() }
-
     fun load(): Map<String, String> = providerSession(MusicProvider.Netease)
 
     fun profile(): NeteaseAccount? = synchronized(ACCOUNT_KEY) {
@@ -45,26 +40,23 @@ internal class AccountVault(context: Context) {
     }
 
     fun store(cookies: Map<String, String>, profile: NeteaseAccount, activate: Boolean = true) {
-        save(MusicProvider.Netease, profile.id.toString(), AccountRecord(cookies, profile.nickname, profile.avatar), activate)
+        save(MusicProvider.Netease, profile.id.toString(), StoredAccountRecord(cookies, profile.nickname, profile.avatar), activate)
     }
 
     fun providerSession(provider: MusicProvider): Map<String, String> = synchronized(ACCOUNT_KEY) {
-        if (managed(provider)) {
-            val accounts = accounts(provider)
-            accounts.records[accounts.current]?.credentials.orEmpty()
-        } else read(sessionKey(provider))?.asStrings().orEmpty()
+        val group = accounts(provider)
+        group.records[group.current]?.credentials.orEmpty()
     }
 
     fun storeProvider(provider: MusicProvider, credentials: Map<String, String>, activate: Boolean = true) {
-        if (provider == MusicProvider.QQ) {
-            val id = requireNotNull(credentials["uin"] ?: credentials["str_musicid"])
-            save(provider, id, AccountRecord(credentials, credentials["nickname"].orEmpty(),
-                credentials["avatar"]?.takeIf { it.startsWith("https://") }), activate)
-        } else storePayload(sessionKey(provider), JSONObject(credentials))
+        require(provider != MusicProvider.Netease)
+        val id = requireNotNull(provider.accountID(credentials)) { "登录响应缺少账号标识" }
+        save(provider, id, StoredAccountRecord(credentials, credentials["nickname"].orEmpty(),
+            credentials["avatar"]?.takeIf { it.startsWith("https://") }), activate)
     }
 
     fun savedAccounts(): List<SavedMusicAccount> = synchronized(ACCOUNT_KEY) {
-        listOf(MusicProvider.Netease, MusicProvider.QQ).flatMap { provider ->
+        MusicProvider.entries.flatMap { provider ->
             val accounts = accounts(provider)
             accounts.records.map { (id, record) ->
                 SavedMusicAccount(provider, id, record.nickname.ifBlank { provider.label }, record.avatar, id == accounts.current)
@@ -76,15 +68,16 @@ internal class AccountVault(context: Context) {
         accounts(item.provider).records[item.id]?.credentials.orEmpty()
     }
 
-    fun activate(provider: MusicProvider, id: String?) = synchronized(ACCOUNT_KEY) {
+    fun attach(provider: MusicProvider, id: String?): Map<String, String> = synchronized(ACCOUNT_KEY) {
         val group = accounts(provider)
-        check(id == null || id in group.records)
-        writeAccounts(provider, group.copy(current = id))
+        val session = if (id == null) emptyMap() else requireNotNull(group.records[id]).credentials
+        if (group.current != id) writeAccounts(provider, group.copy(current = id))
+        session
     }
 
     fun remove(provider: MusicProvider, id: String) = synchronized(ACCOUNT_KEY) {
         val group = accounts(provider)
-        writeAccounts(provider, Accounts(group.current.takeUnless { it == id }, group.records - id))
+        writeAccounts(provider, StoredAccounts(group.current.takeUnless { it == id }, group.records - id))
     }
 
     fun updateQQSession(previous: Map<String, String>, renewed: Map<String, String>): Boolean = synchronized(ACCOUNT_KEY) {
@@ -103,7 +96,7 @@ internal class AccountVault(context: Context) {
 
     fun exportLoginData(): String = synchronized(ACCOUNT_KEY) {
         val entries = JSONArray()
-        for (provider in listOf(MusicProvider.Netease, MusicProvider.QQ)) {
+        for (provider in MusicProvider.entries) {
             for ((id, record) in accounts(provider).records) {
                 val name = provider.name.lowercase(java.util.Locale.ROOT)
                 entries.put(JSONObject().put("id", "$name:$id").put("provider", name).put("userID", id)
@@ -121,7 +114,7 @@ internal class AccountVault(context: Context) {
         for ((provider, records) in decoded.groupBy(ImportedMusicAccount::provider)) {
             val group = accounts(provider)
             val added = records.filter { it.id != group.current }.associate {
-                it.id to AccountRecord(it.credentials, it.nickname, it.avatar)
+                it.id to StoredAccountRecord(it.credentials, it.nickname, it.avatar)
             }
             if (added.isEmpty()) continue
             val document = encodeAccounts(group.copy(records = group.records + added))
@@ -132,35 +125,18 @@ internal class AccountVault(context: Context) {
         count
     }
 
-    private fun save(provider: MusicProvider, id: String, record: AccountRecord, activate: Boolean) = synchronized(ACCOUNT_KEY) {
+    private fun save(provider: MusicProvider, id: String, record: StoredAccountRecord, activate: Boolean) = synchronized(ACCOUNT_KEY) {
         val group = accounts(provider)
-        writeAccounts(provider, Accounts(if (activate) id else group.current, group.records + (id to record)))
+        writeAccounts(provider, StoredAccounts(if (activate) id else group.current, group.records + (id to record)))
     }
 
-    private fun accounts(provider: MusicProvider): Accounts {
-        val data = read(sessionKey(provider)) ?: return Accounts()
-        val records = data.optJSONArray("accounts")
-        if (records != null) {
-            val entries = records.objects().mapNotNull {
-                val id = it.string("id") ?: return@mapNotNull null
-                val credentials = it.optJSONObject("credentials")?.asStrings() ?: return@mapNotNull null
-                id to AccountRecord(credentials, it.optString("nickname"), it.string("avatar"))
-            }.toMap()
-            return Accounts(data.string("active")?.takeIf(entries::containsKey), entries)
-        }
-        val id = if (provider == MusicProvider.Netease) data.string("coda_uid") else data.string("uin", "str_musicid")
-        val name = if (provider == MusicProvider.Netease) data.optString("coda_nickname") else data.optString("nickname")
-        val avatar = data.string(if (provider == MusicProvider.Netease) "coda_avatar" else "avatar")
-            ?.takeIf { it.startsWith("https://") }
-        val credentials = data.asStrings().filterKeys { !it.startsWith("coda_") }
-        return if (id == null || credentials.isEmpty()) Accounts() else Accounts(id, mapOf(id to AccountRecord(credentials, name, avatar)))
-    }
+    private fun accounts(provider: MusicProvider) = decodeStoredAccounts(provider, read(sessionKey(provider)))
 
-    private fun writeAccounts(provider: MusicProvider, accounts: Accounts) {
+    private fun writeAccounts(provider: MusicProvider, accounts: StoredAccounts) {
         storePayload(sessionKey(provider), encodeAccounts(accounts))
     }
 
-    private fun encodeAccounts(accounts: Accounts): JSONObject {
+    private fun encodeAccounts(accounts: StoredAccounts): JSONObject {
         val records = JSONArray()
         accounts.records.forEach { (id, record) ->
             records.put(JSONObject().put("id", id).put("nickname", record.nickname)
@@ -168,11 +144,6 @@ internal class AccountVault(context: Context) {
         }
         return JSONObject().put("active", accounts.current).put("accounts", records)
     }
-
-    private fun JSONObject.asStrings(): Map<String, String> =
-        keys().asSequence().mapNotNull { name -> string(name)?.let { name to it } }.toMap()
-
-    private fun managed(provider: MusicProvider) = provider == MusicProvider.Netease || provider == MusicProvider.QQ
 
     private fun storePayload(name: String, payload: JSONObject) {
         check(preferences.edit().putString(name, seal(payload)).commit())
@@ -186,11 +157,7 @@ internal class AccountVault(context: Context) {
     }
 
     fun clear(provider: MusicProvider = MusicProvider.Netease) = synchronized(ACCOUNT_KEY) {
-        if (managed(provider)) {
-            accounts(provider).current?.let { remove(provider, it) }
-        } else {
-            check(preferences.edit().remove(sessionKey(provider)).commit())
-        }
+        accounts(provider).current?.let { remove(provider, it) }
     }
 
     private fun sessionKey(provider: MusicProvider) = if (provider == MusicProvider.Netease) "netease" else provider.name
@@ -215,18 +182,15 @@ internal data class ImportedMusicAccount(
 )
 
 internal fun decodeLoginAccounts(value: CharSequence?): List<ImportedMusicAccount> {
-    fun invalid(): Nothing = throw java.io.IOException("剪贴板中没有有效的 Coda 网易云或 QQ 音乐登录数据")
+    fun invalid(): Nothing = throw java.io.IOException("剪贴板中没有有效的 Coda 登录数据")
     if (value.isNullOrBlank() || value.length > 5_000_000) invalid()
     val data = runCatching { JSONObject(value.toString()) }.getOrNull() ?: invalid()
     if (data.optString("format") != "coda-login" || data.optInt("version") != 1) invalid()
     val rows = data.optJSONArray("accounts")?.takeIf { it.length() in 1..100 } ?: invalid()
     val ids = mutableSetOf<String>()
     val accounts = rows.objects().mapNotNull { row ->
-        val provider = when (row.optString("provider")) {
-            "netease" -> MusicProvider.Netease
-            "qq" -> MusicProvider.QQ
-            else -> return@mapNotNull null
-        }
+        val provider = MusicProvider.entries.firstOrNull { it.name.equals(row.optString("provider"), ignoreCase = true) }
+            ?: return@mapNotNull null
         val id = row.string("userID") ?: invalid()
         if (row.string("id") != row.optString("provider") + ":" + id || !ids.add(row.optString("id"))) invalid()
         val jar = row.optJSONObject("credentials") ?: invalid()
@@ -238,12 +202,48 @@ internal fun decodeLoginAccounts(value: CharSequence?): List<ImportedMusicAccoun
         val validated = if (provider == MusicProvider.Netease) {
             if (id.toLongOrNull()?.let { it > 0 } != true || !credential.containsKey("MUSIC_U")) invalid()
             credential.filterKeys { it in setOf("MUSIC_U", "__csrf", "NMTID", "WNMCID", "JSESSIONID-WYYY", "clientSign", "vipType") }
-        } else {
+        } else if (provider == MusicProvider.QQ) {
             val qq = QQCredential.parse(credential)?.takeIf { it.id == id } ?: invalid()
             credential + mapOf("uin" to id, "qqmusic_key" to qq.key, "nickname" to nickname) +
                 (avatar?.let { mapOf("avatar" to it) } ?: emptyMap())
+        } else {
+            if (provider.accountID(credential) != id) invalid()
+            if (provider == MusicProvider.Qishui && !Qishui.validToken(credential["sessionid"])) invalid()
+            if (provider != MusicProvider.Qishui && credential["token"].isNullOrBlank()) invalid()
+            credential + mapOf("nickname" to nickname) + (avatar?.let { mapOf("avatar" to it) } ?: emptyMap())
         }
         ImportedMusicAccount(provider, id, nickname, avatar, validated)
     }
     return accounts.takeIf { it.isNotEmpty() } ?: invalid()
+}
+
+internal fun MusicProvider.accountID(credentials: Map<String, String>): String? = when (this) {
+    MusicProvider.Netease -> credentials["coda_uid"]
+    MusicProvider.QQ -> credentials["uin"] ?: credentials["str_musicid"]
+    else -> credentials["userid"]
+}?.takeIf { it.isNotBlank() }
+
+internal data class StoredAccountRecord(val credentials: Map<String, String>, val nickname: String, val avatar: String?)
+internal data class StoredAccounts(val current: String? = null, val records: Map<String, StoredAccountRecord> = emptyMap())
+
+private fun JSONObject.accountStrings(): Map<String, String> =
+    keys().asSequence().mapNotNull { name -> string(name)?.let { name to it } }.toMap()
+
+internal fun decodeStoredAccounts(provider: MusicProvider, data: JSONObject?): StoredAccounts {
+    if (data == null) return StoredAccounts()
+    val records = data.optJSONArray("accounts")
+    if (records != null) {
+        val entries = records.objects().mapNotNull {
+            val id = it.string("id") ?: return@mapNotNull null
+            val credentials = it.optJSONObject("credentials")?.accountStrings() ?: return@mapNotNull null
+            id to StoredAccountRecord(credentials, it.optString("nickname"), it.string("avatar"))
+        }.toMap()
+        return StoredAccounts(data.string("active")?.takeIf(entries::containsKey), entries)
+    }
+    val id = if (provider == MusicProvider.Netease) data.string("coda_uid") else provider.accountID(data.accountStrings())
+    val name = if (provider == MusicProvider.Netease) data.optString("coda_nickname") else data.optString("nickname")
+    val avatar = data.string(if (provider == MusicProvider.Netease) "coda_avatar" else "avatar")
+        ?.takeIf { it.startsWith("https://") }
+    val credentials = data.accountStrings().filterKeys { !it.startsWith("coda_") }
+    return if (id == null || credentials.isEmpty()) StoredAccounts() else StoredAccounts(id, mapOf(id to StoredAccountRecord(credentials, name, avatar)))
 }

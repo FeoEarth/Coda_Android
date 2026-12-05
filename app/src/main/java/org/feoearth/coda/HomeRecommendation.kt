@@ -102,7 +102,7 @@ internal fun RecommendationHome(
     model: CodaModel, bottom: Dp, wide: Boolean, openPage: (PhonePage) -> Unit,
     openCategory: (String) -> Unit, openCollection: (CatalogEntry) -> Unit, openAccount: () -> Unit,
 ) {
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val account = model.homeAccountState(provider)
     val version = model.subscriptionSessionVersion
     val visible = LocalPhoneTabVisible.current
@@ -205,7 +205,7 @@ internal fun RecommendationHome(
 @Composable
 private fun HomeDailySongRows(model: CodaModel, layout: HomeLayout, open: () -> Unit) {
     val daily = model.discoveryContent(DiscoveryFeed.Daily)
-    val provider = model.selectedProvider
+    val provider = model.pageProvider
     val canPlayRadio = model.homeAccountState(provider) == HomeAccountState.SignedIn
     Column(verticalArrangement = Arrangement.spacedBy(HomeHeaderSpacing)) {
         Row(
@@ -379,7 +379,7 @@ private fun HomeSongRecommendations(
     HomeSection(title, layout, open) {
         HomeDivider(Modifier.padding(horizontal = layout.inset).padding(bottom = 12.dp))
         if (liked && account != HomeAccountState.SignedIn && account != HomeAccountState.Restoring) {
-            HomeLoginPrompt(model.selectedProvider, account, "根据你收藏的歌曲推荐相似音乐",
+            HomeLoginPrompt(model.pageProvider, account, "根据你收藏的歌曲推荐相似音乐",
                 Modifier.padding(horizontal = layout.inset + 16.dp), minHeight = 216.dp, openAccount = openAccount)
         } else {
             HomeLoadingCrossfade(state.loading && state.tracks.isEmpty()) { loading ->
@@ -412,7 +412,7 @@ private fun HomeDiscoverySection(
     val radios = feed == DiscoveryFeed.Radios
     HomeSection(feed.title, layout, { openPage(page) }) {
         if (radios && account != HomeAccountState.SignedIn && account != HomeAccountState.Restoring) {
-            HomeLoginPrompt(model.selectedProvider, account, "「${feed.title}」为个性化内容，需登录后查看",
+            HomeLoginPrompt(model.pageProvider, account, "「${feed.title}」为个性化内容，需登录后查看",
                 Modifier.padding(horizontal = layout.inset), openAccount = openAccount)
         } else {
             HomeLoadingCrossfade(state.loading && state.entries.isEmpty() && state.tracks.isEmpty()) { loading ->
@@ -472,7 +472,7 @@ private fun HomeToplistsSection(
             when {
                 loading -> HomeSongSkeleton(layout, rows = 10, label = "正在加载排行榜")
                 charts.isEmpty() -> HomeStatus("暂无排行榜", if (model.chartError) "排行榜加载失败" else null, 120.dp) {
-                    model.loadCharts(model.selectedProvider, force = true)
+                    model.loadCharts(model.pageProvider, force = true)
                 }
                 else -> {
                     val columnWidth = layout.trackColumnWidth(charts.size > 1)

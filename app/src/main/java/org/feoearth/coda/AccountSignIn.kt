@@ -1,6 +1,5 @@
 package org.feoearth.coda
 
-import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
@@ -24,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -58,14 +59,40 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun AccountSignInDialog(model: CodaModel, provider: MusicProvider, addOnly: Boolean = false, dismiss: () -> Unit) {
-    val revision = remember(provider) { model.accountSignInRevision }
+    val revision = remember { model.accountSignInRevision }
+    var selected by remember(provider) { mutableStateOf(provider) }
+    var choosing by remember { mutableStateOf(false) }
     LaunchedEffect(model.accountSignInRevision) {
-        if (addOnly && model.accountSignInRevision != revision) dismiss()
+        if (model.accountSignInRevision != revision) dismiss()
     }
+    DisposableEffect(selected) {
+        val current = selected
+        onDispose { model.cancelAccountSignIn(current, adding = true) }
+    }
+    val verification = model.qishuiVerificationView?.takeIf { selected == MusicProvider.Qishui }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.padding(horizontal = 20.dp, vertical = 16.dp).widthIn(max = 352.dp).fillMaxWidth(),
+        Surface(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+            .widthIn(max = if (verification == null) 352.dp else 640.dp).fillMaxWidth(),
             shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
-            AccountSignInContent(model, provider, onCancel = dismiss, modifier = Modifier.fillMaxWidth(), addOnly = addOnly)
+            if (verification != null) {
+                Column {
+                    AndroidView(factory = { verification }, modifier = Modifier.fillMaxWidth().heightIn(min = 300.dp, max = 560.dp))
+                    TextButton(onClick = dismiss) { Text("取消验证") }
+                }
+            } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box {
+                    TextButton(onClick = { choosing = true }) { Text("切换登录平台 · ${selected.label}") }
+                    CodaMenu(choosing, { choosing = false }, "登录平台") {
+                        model.musicAccounts.directory.order.forEach { choice ->
+                            CodaMenuItem(choice.label, selected = choice == selected) {
+                                choosing = false
+                                selected = choice
+                            }
+                        }
+                    }
+                }
+                AccountSignInContent(model, selected, onCancel = dismiss, modifier = Modifier.fillMaxWidth(), addOnly = addOnly)
+            }
         }
     }
 }
@@ -111,7 +138,6 @@ internal fun AccountSignInContent(
                     }
                     QrSignIn(model, provider, enabled, channel, addOnly)
                 }
-                MusicProvider.Qishui -> QishuiImport(model, enabled)
                 else -> QrSignIn(model, provider, enabled, channel, addOnly)
             }
             Spacer(Modifier.height(10.dp))
@@ -237,31 +263,6 @@ private fun LoginQrFrame(bitmap: ImageBitmap?, phase: QrLoginPhase, description:
                 QrLoginPhase.Failed -> Icon(Icons.Default.Info, null, Modifier.size(30.dp), tint = CodaRed)
                 QrLoginPhase.Waiting -> Unit
             }
-        }
-    }
-}
-
-@Composable
-private fun QishuiImport(model: CodaModel, enabled: Boolean) {
-    val context = LocalContext.current
-    val account = model.providerAccounts[MusicProvider.Qishui]
-    val working = account?.working == true
-    Spacer(Modifier.height(10.dp))
-    Icon(PlayerIcons.AddAccount, null, Modifier.size(42.dp), tint = CodaRed)
-    Spacer(Modifier.height(16.dp))
-    SignInNote("在已登录汽水音乐的 Coda 设备上导出登录数据，再复制到本机剪贴板。")
-    Spacer(Modifier.height(14.dp))
-    Button(onClick = {
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        val data = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
-        model.importQishuiTransfer(data)
-    }, enabled = enabled && !working, shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = CodaRed, contentColor = Color.White)) {
-        Text("从剪贴板导入")
-    }
-    account?.status?.let { status ->
-        Box(Modifier.padding(top = 12.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-            SignInNote(status, color = if (working) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
         }
     }
 }

@@ -7,11 +7,14 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
@@ -166,23 +169,25 @@ private fun DockTrackSummary(
             contentAlignment = Alignment.Center) {
             Icon(PlayerIcons.Note, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant.copy(alpha = .45f))
         }
+        val ink = LocalContentColor.current
         Column(Modifier.padding(start = 10.dp, end = 4.dp)) {
-            Text(track?.title ?: "未在播放", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
+            Text(track?.title ?: "未在播放", color = ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(if (preview) "试听片段" else track?.artist?.ifBlank { "Coda" } ?: "Coda",
-                fontSize = 12.sp, lineHeight = 15.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                fontSize = 12.sp, lineHeight = 15.sp, color = ink.copy(alpha = .68f), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
 private fun DockTransport(model: CodaModel, enabled: Boolean, buttonSize: Dp = 42.dp, showBuffering: Boolean = false) {
-    val tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .65f)
+    val tint = LocalContentColor.current.copy(alpha = if (enabled) 1f else .65f)
     DockControl(PlayerIcons.Previous, "上一首", enabled, buttonSize, model::previous)
-    IconButton(onClick = model::togglePlay, enabled = enabled, modifier = Modifier.size(buttonSize)) {
+    val interaction = remember { MutableInteractionSource() }
+    IconButton(onClick = model::togglePlay, enabled = enabled, modifier = Modifier.size(buttonSize), interactionSource = interaction) {
         if (enabled && showBuffering && model.buffering) {
             CircularProgressIndicator(Modifier.size(20.dp), color = tint, strokeWidth = 2.dp)
-        } else PlaybackGlyph(model.playing, 23, tint)
+        } else Box(Modifier.dockPressFeedback(interaction)) { PlaybackGlyph(model.playing, 23, tint) }
     }
     DockControl(PlayerIcons.Next, "下一首", enabled, buttonSize, model::next)
 }
@@ -277,7 +282,7 @@ private fun DockTab(tab: PhoneTab, selected: Boolean, dragging: Boolean, modifie
     Column(modifier.heightIn(min = 56.dp).clip(CircleShape)
         .selectable(selected, interactionSource = null, indication = null, role = Role.Tab, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
-        Icon(tab.icon, null, Modifier.size(23.dp), tint = tint)
+        Icon(tab.icon, null, Modifier.size(if (tab == PhoneTab.Library) 26.dp else 23.dp), tint = tint)
         Text(tab.title, fontSize = 10.sp, lineHeight = 13.sp, color = tint, fontWeight = FontWeight.SemiBold)
     }
 }
@@ -290,8 +295,22 @@ private fun capsulePosition(fraction: Float): Float =
 
 @Composable
 private fun DockControl(icon: ImageVector, label: String, enabled: Boolean, size: Dp, action: () -> Unit) {
-    IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(size)) {
-        Icon(icon, label, Modifier.size(23.dp), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .65f))
+    val interaction = remember { MutableInteractionSource() }
+    IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(size), interactionSource = interaction) {
+        Icon(icon, label, Modifier.size(23.dp).dockPressFeedback(interaction),
+            tint = LocalContentColor.current.copy(alpha = if (enabled) 1f else .65f))
+    }
+}
+
+@Composable
+private fun Modifier.dockPressFeedback(interaction: MutableInteractionSource): Modifier {
+    val pressed by interaction.collectIsPressedAsState()
+    val reduced = rememberPlayerReduceMotion()
+    val scale by animateFloatAsState(if (pressed && !reduced) .95f else 1f,
+        if (reduced) snap() else spring(.76f, 420f), label = "Dock button press")
+    return graphicsLayer {
+        scaleX = scale
+        scaleY = scale
     }
 }
 

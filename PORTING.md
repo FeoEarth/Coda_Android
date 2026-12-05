@@ -1,5 +1,7 @@
 # Android 功能对照
 
+Coda 0.1.5 的逐文件审计与阶段一实现记录见 [0.1.5 移植覆盖清单](PORTING-v0.1.5.md)。
+
 基准为 [Coda v0.1.4](https://github.com/Wow-CaiCai/Coda/tree/6bcc56c13a02091a90ef7bd1dc4d9104855700cd)。服务功能按[上游平台能力表](https://github.com/Wow-CaiCai/Coda/blob/6bcc56c/Sources/Coda/Core/API/MusicServiceCatalog.swift)验收。
 
 | 功能 | Android 实现 | 待完成或待验证 |

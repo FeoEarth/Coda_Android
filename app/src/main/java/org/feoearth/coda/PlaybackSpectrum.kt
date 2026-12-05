@@ -68,6 +68,7 @@ internal object PlaybackSpectrumSource {
 }
 
 /** Copies bounded PCM hops. FFT, normalization and publication run on a lower-priority worker. */
+@OptIn(UnstableApi::class)
 internal class PlaybackSpectrum : AutoCloseable {
     private class Block {
         val pcm = FloatArray(Hop)
@@ -210,6 +211,7 @@ internal class SpectrumAudioSink(delegate: AudioSink, private val spectrum: Play
     }
 }
 
+@OptIn(UnstableApi::class)
 private fun pcmBytes(encoding: Int): Int = when (encoding) {
     C.ENCODING_PCM_8BIT -> 1
     C.ENCODING_PCM_16BIT, C.ENCODING_PCM_16BIT_BIG_ENDIAN -> 2
@@ -218,6 +220,7 @@ private fun pcmBytes(encoding: Int): Int = when (encoding) {
     else -> 0
 }
 
+@OptIn(UnstableApi::class)
 internal fun readPcm(pcm: ByteBuffer, encoding: Int): Float = when (encoding) {
     C.ENCODING_PCM_8BIT -> ((pcm.get().toInt() and 255) - 128) / 128f
     C.ENCODING_PCM_16BIT -> pcm.short / 32768f

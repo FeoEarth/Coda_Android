@@ -1,5 +1,6 @@
 package org.feoearth.coda
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
@@ -64,7 +65,7 @@ internal class FluidTexture(val raw: Bitmap, val canvas: Bitmap, val feathered: 
                 val r = srgb(layer[i * 3])
                 val g = srgb(layer[i * 3 + 1])
                 val b = srgb(layer[i * 3 + 2])
-                half.putShort(Half.toHalf(r)).putShort(Half.toHalf(g)).putShort(Half.toHalf(b)).putShort(Half.toHalf(1f))
+                putHalfPixel(half, r, g, b)
                 val color = (byte(r) shl 16) or (byte(g) shl 8) or byte(b)
                 pixels[i] = (255 shl 24) or color
                 val x = (i % w + .5f) / w
@@ -82,6 +83,15 @@ internal class FluidTexture(val raw: Bitmap, val canvas: Bitmap, val feathered: 
             return FluidTexture(raw, Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888),
                 Bitmap.createBitmap(edge, w, h, Bitmap.Config.ARGB_8888),
                 Bitmap.createBitmap(motif, w, h, Bitmap.Config.ARGB_8888))
+        }
+
+        // RGBA_F16 consumes the raw encoding of each half-float channel.
+        @SuppressLint("HalfFloat")
+        private fun putHalfPixel(buffer: ByteBuffer, r: Float, g: Float, b: Float) {
+            buffer.putShort(Half.toHalf(r))
+            buffer.putShort(Half.toHalf(g))
+            buffer.putShort(Half.toHalf(b))
+            buffer.putShort(Half.toHalf(1f))
         }
 
         private fun blur(input: FloatArray, output: FloatArray, w: Int, h: Int, horizontal: Boolean) {

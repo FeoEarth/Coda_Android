@@ -8,7 +8,7 @@ Kumone's native `QishuiMusicAPI.swift` adapts endpoint parameters, QR cookie han
 
 `QishuiPassportSession.swift` uses a per-login ephemeral WebKit session and loads ByteDance's official browser security SDK at runtime from `https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js`. The SDK is not copied into this repository or distributed in the app. The native bridge is independently implemented; no third-party Electron, Chromium signer, or bundled SDK code is incorporated. Browser security protections remain enabled.
 
-Additional protocol reference: `XxHuberrr/Mineradio-paused` commit `d43de565acabfdc1a9c9820a27e81a98ccbebcef`, specifically the Passport session and secondary-verification flow. No Electron/source assets from that GPL-3.0 repository are bundled. The official verification component loads React and ReactDOM 17.0.2 (MIT) from their fixed npm CDN URLs at runtime with SRI; those libraries are not copied into the app.
+Additional protocol reference: `XxHuberrr/Mineradio-paused` commit `d43de565acabfdc1a9c9820a27e81a98ccbebcef`, specifically the Passport session and secondary-verification flow. No Electron/source assets from that GPL-3.0 repository are bundled. Android ports the QR Passport and official verification component from Coda v0.1.5. React and ReactDOM 17.0.2 are bundled from the same upstream assets. [MIT license](../app/src/main/assets/qishui_login/REACT-LICENSE.txt) · [Upstream Passport session](https://github.com/Wow-CaiCai/Coda/blob/dbcd5f78469dd6b93e14493ad7272d68bdd7a7a1/Sources/Coda/Core/API/QishuiPassportSession.swift)
 
 ## SodaM and libresoda
 

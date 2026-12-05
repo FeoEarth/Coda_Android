@@ -214,7 +214,7 @@ private fun LazyListScope.settingsOverview(
     openDownloads: () -> Unit, chooseSyncFolder: () -> Unit, openPlayback: () -> Unit, openSync: () -> Unit,
     openLicenses: () -> Unit, openDisclaimer: () -> Unit,
 ) {
-    item(key = "accounts") { SettingsAccounts(model, selectProvider, manageAccount) }
+    item(key = "accounts") { SettingsAccounts(model) }
     item(key = "sources") { CustomSourcesSection(model) }
     item(key = "general") {
         SettingsSection("杂项") {
@@ -228,7 +228,7 @@ private fun LazyListScope.settingsOverview(
     }
     item(key = "storage") { StorageSettingsSection(openDownloads) }
     item(key = "appearance") { GlassAppearanceSettings() }
-    if (model.selectedProvider == MusicProvider.Netease || model.handoffConnected) {
+    if (model.pageProvider == MusicProvider.Netease || model.handoffConnected) {
         item(key = "sync") { HandoffSettingsSection(model, chooseSyncFolder, openSync) }
     }
     item(key = "about") { AboutSettingsSection(model, openLicenses, openDisclaimer) }
@@ -270,55 +270,46 @@ private fun GlassAppearanceSettings() {
 }
 
 @Composable
-private fun SettingsAccounts(
-    model: CodaModel, selectProvider: (MusicProvider) -> Unit, manageAccount: (MusicProvider) -> Unit,
-) {
+private fun SettingsAccounts(model: CodaModel) {
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    val saved = model.savedMusicAccounts
-    LaunchedEffect(model, saved) { model.refreshSavedAccountStatuses(saved) }
-    SettingsSection("账号管理") {
-        var adding by remember { mutableStateOf(false) }
-        var addingProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
-        var removingAccount by remember { mutableStateOf<SavedMusicAccount?>(null) }
-        val managed = listOf(MusicProvider.Netease, MusicProvider.QQ)
-        MusicAccountCards(model, selectProvider, manageAccount, remove = { removingAccount = it })
-        SettingsDivider()
-        if (saved.any { it.provider == model.selectedProvider && it.active }) {
-            SettingsLine("以游客身份浏览", action = { model.switchMusicAccount(model.selectedProvider, null) })
-            SettingsDivider()
+    val saved = model.musicAccounts.saved
+    LaunchedEffect(model, saved) { model.musicAccounts.refreshStatuses(saved) }
+    var addingProvider by rememberSaveable { mutableStateOf<MusicProvider?>(null) }
+    var removingAccount by remember { mutableStateOf<SavedMusicAccount?>(null) }
+    var reordering by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("账号管理", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            TextButton(onClick = { reordering = !reordering }) { Text(if (reordering) "完成" else "排序") }
         }
-        val available = MusicProvider.entries.filter { it in managed || model.profileNickname(it) == null }
-        Box {
-            SettingsLine("添加账号", icon = PlayerIcons.AddAccount, enabled = available.isNotEmpty(), accent = true,
-                trailing = { SettingsMenuArrow() }, action = { adding = true })
-            CodaMenu(adding, { adding = false }, "添加账号", anchorVisible = available.isNotEmpty()) {
-                available.forEach { provider ->
-                    CodaMenuItem(provider.label) {
-                        adding = false
-                        if (provider in managed) addingProvider = provider else manageAccount(provider)
-                    }
-                }
-            }
-        }
-        SettingsDivider(withIcon = true)
-        SettingsLine("导出登录数据到剪贴板", icon = SettingsIcons.Document, enabled = !model.transferringAccounts && saved.isNotEmpty(),
+        MusicAccountCards(model, reordering,
+            login = { addingProvider = it }, remove = { removingAccount = it })
+        if (reordering) Text("拖动调整平台顺序，同一平台的账号一起移动。",
+            Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+        SettingsSection("账号操作") {
+        SettingsLine("登录账号", icon = PlayerIcons.AddAccount, enabled = !model.musicAccounts.busy,
             accent = true, action = {
-                model.exportMusicAccounts { data ->
+                val order = model.musicAccounts.directory.order
+                addingProvider = order.firstOrNull { provider -> saved.none { it.provider == provider } } ?: order.first()
+            })
+        SettingsDivider(withIcon = true)
+        SettingsLine("导出登录数据到剪贴板", icon = SettingsIcons.Document, enabled = !model.musicAccounts.transferring && saved.isNotEmpty(),
+            accent = true, action = {
+                model.musicAccounts.export { data ->
                     val item = ClipData.newPlainText("Coda 登录数据", data)
                     item.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
                     clipboard.setPrimaryClip(item)
                 }
             })
         SettingsDivider(withIcon = true)
-        SettingsLine("从剪贴板导入登录数据", icon = SettingsIcons.Import, enabled = !model.transferringAccounts,
-            accent = true, subtitle = model.accountTransferStatus, action = {
-                model.importMusicAccounts(clipboard.primaryClip?.getItemAt(0)?.text)
+        SettingsLine("从剪贴板导入登录数据", icon = SettingsIcons.Import, enabled = !model.musicAccounts.transferring,
+            accent = true, subtitle = model.musicAccounts.transferStatus, action = {
+                model.musicAccounts.import(clipboard.primaryClip?.getItemAt(0)?.text)
             })
-        if (MusicProvider.Qishui in available) {
-            SettingsDivider(withIcon = true)
-            SettingsLine("导入汽水音乐登录数据", icon = SettingsIcons.Import, accent = true,
-                action = { manageAccount(MusicProvider.Qishui) })
+        SettingsDivider(withIcon = true)
+        SettingsLine("从剪贴板导入汽水音乐登录数据", icon = SettingsIcons.Import, accent = true,
+            action = { model.importQishuiTransfer(clipboard.primaryClip?.getItemAt(0)?.text) })
         }
         addingProvider?.let { provider ->
             AccountSignInDialog(model, provider, addOnly = true) {

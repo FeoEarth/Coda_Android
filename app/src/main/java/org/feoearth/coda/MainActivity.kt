@@ -62,12 +62,24 @@ class MainActivity : ComponentActivity() {
                 ProvideGlassController {
                     ProvideFluidBackgroundSettings {
                         val onboardingPending = model.onboarding.nextStep != null
-                        CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
-                        if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                        if (model.musicAccounts.initialized) {
+                            CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
+                            if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                        }
                     }
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        model.loginForeground.setActive(true)
+    }
+
+    override fun onPause() {
+        model.loginForeground.setActive(false)
+        super.onPause()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -177,6 +189,11 @@ internal data class ProviderAccountState(
 class CodaModel(private val app: android.app.Application) : AndroidViewModel(app) {
     private val library = Library(app)
     private val vault = AccountVault(app)
+    internal val musicAccounts = MusicAccounts(vault, library.preferences, viewModelScope)
+    internal val loginForeground = AccountLoginForeground()
+    private val accountQr = AccountQrLogin(app, loginForeground)
+    internal var qishuiVerificationView by mutableStateOf<android.webkit.WebView?>(null)
+        private set
     private val offline = OfflineLibrary(app)
     private val localLyrics = LocalLyrics(app)
     private val lyricConnectivity = LyricConnectivity(app)
@@ -244,7 +261,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     private var homeQQExpired by mutableStateOf(false)
     private val providerJobs = mutableMapOf<MusicProvider, Job>()
     private var accountJob: Job? = null
-    private var accountSwitchJob: Job? = null
     private var nextNeteaseRenewal = 0L
     private val collectionJobs = mutableMapOf<CatalogEntry, Job>()
     private val collections = mutableStateMapOf<CatalogEntry, CollectionState>()
@@ -282,13 +298,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     internal var providerAccounts by mutableStateOf<Map<MusicProvider, ProviderAccountState>>(emptyMap())
         private set
-    internal var savedMusicAccounts by mutableStateOf<List<SavedMusicAccount>>(emptyList())
-        private set
-    internal val savedAccountStatuses = mutableStateMapOf<Pair<MusicProvider, String>, MusicAccountStatus>()
-    internal var accountTransferStatus by mutableStateOf<String?>(null)
-        private set
-    internal var transferringAccounts by mutableStateOf(false)
-        private set
     internal var accountSignInRevision by mutableIntStateOf(0)
         private set
     internal var accountNavigationRevision by mutableIntStateOf(0)
@@ -315,10 +324,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         private set
     internal var homeLikedCovers by mutableStateOf<List<String>>(emptyList())
         private set
-    var selectedProvider by mutableStateOf(MusicProvider.entries.firstOrNull {
-        it.name == library.preferences.getString("browse-provider", null)
-    } ?: MusicProvider.Netease)
-        private set
+    val pageProvider: MusicProvider get() = musicAccounts.pageProvider
     internal var onboarding by mutableStateOf(OnboardingProgress(
         acceptedDisclaimerVersion = library.preferences.getInt(Disclaimer.ACCEPTED_VERSION_KEY, 0),
         signInStepCompleted = library.preferences.getBoolean(OnboardingProgress.SIGN_IN_COMPLETED_KEY, false),
@@ -428,7 +434,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             Library.HISTORY -> history = library.tracks(Library.HISTORY)
             "sleep-deadline" -> sleepDeadline = preferences.getLong("sleep-deadline", 0L)
             MIX_AUDIO -> mixAudio = preferences.getBoolean(MIX_AUDIO, false)
-            NETEASE_HISTORY_REVISION -> if (selectedProvider == MusicProvider.Netease && account != null) {
+            NETEASE_HISTORY_REVISION -> if (pageProvider == MusicProvider.Netease && account != null) {
                 ListeningPeriod.entries.filter { (MusicProvider.Netease to it) in listeningPages }
                     .forEach { loadListening(it, refresh = true) }
                 if (listeningStatistics != null) loadListeningStatistics()
@@ -440,17 +446,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         lyricConnectivity.observe(viewModelScope, lyricsStore)
         Netease.configure(app)
         QQMusic.configure(app)
-        if (!onboarding.signInStepCompleted && vault.hasSavedAccount()) {
-            saveOnboarding(onboarding.copy(signInStepCompleted = true))
-        }
         library.preferences.registerOnSharedPreferenceChangeListener(libraryObserver)
-        refreshAccount()
-        refreshProviderAccount(MusicProvider.QQ)
-        refreshProviderAccount(MusicProvider.Bodian)
-        refreshProviderAccount(MusicProvider.Kugou)
-        refreshProviderAccount(MusicProvider.Qishui)
         viewModelScope.launch {
             readSavedAccounts()
+            if (!onboarding.signInStepCompleted && musicAccounts.saved.any { it.active }) {
+                saveOnboarding(onboarding.copy(signInStepCompleted = true))
+            }
+            refreshAccount()
+            MusicProvider.entries.filter { it != MusicProvider.Netease }.forEach(::refreshProviderAccount)
             while (isActive) {
                 delay(60 * 60 * 1000L)
                 if (account != null && !loginWorking) refreshAccount()
@@ -559,15 +562,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         onboarding = progress
     }
 
-    fun selectProvider(provider: MusicProvider) {
-        if (selectedProvider == provider) return
+    fun selectProvider(provider: MusicProvider?) {
+        if (musicAccounts.directory.pageFilter == provider) return
         cancelSidebarPlayback()
         heartbeatJob?.cancel()
         clearDiscovery()
-        selectedProvider = provider
-        library.preferences.edit().putString("browse-provider", provider.name).apply()
+        musicAccounts.filter(provider)
         clearSearch()
-        loadCharts(provider)
+        loadCharts(pageProvider)
     }
 
     fun clearSearch() {
@@ -645,6 +647,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             } catch (error: Exception) {
                 if (provider == MusicProvider.QQ && error is QQServiceError && QQServiceError.isExpired(error.code)) {
                     homeQQExpired = true
+                    musicAccounts.markExpired(provider, provider.accountID(QQMusic.credentials))
                 }
                 updateProviderAccount(provider) { it.copy(status = "${provider.label}歌单加载失败") }
             } finally {
@@ -671,6 +674,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                 else -> emptyList()
             }
         }
+        if (provider.accountID(recentPlayCredentials(provider)) != provider.accountID(credentials)) return
         updateProviderAccount(provider) {
             it.copy(playlists = playlists, status = if (playlists.isEmpty()) "暂无云端歌单" else null)
         }
@@ -692,7 +696,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     internal fun startQrLogin(provider: MusicProvider, channel: QQLoginChannel = QQLoginChannel.QQ, addOnly: Boolean = false) {
         when (provider) {
             MusicProvider.Netease -> startLogin(addOnly)
-            MusicProvider.Qishui -> Unit
             else -> startProviderLogin(provider, channel, addOnly)
         }
     }
@@ -709,57 +712,12 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
         providerJobs[provider] = viewModelScope.launch {
             try {
-                if (provider == MusicProvider.QQ && channel != QQLoginChannel.QQ) {
-                    val show: (ByteArray) -> Unit = { image ->
-                        updateProviderAccount(provider) {
-                            it.copy(qrImage = image, status = "请用${channel.scanner}扫码", qrPhase = QrLoginPhase.Waiting)
-                        }
-                    }
-                    val scanned: () -> Unit = {
-                        updateProviderAccount(provider) { it.copy(status = "请在${channel.scanner}内确认", qrPhase = QrLoginPhase.Confirming) }
-                    }
-                    val credentials = if (channel == QQLoginChannel.WeChat) QQAdditionalLogin.wechat(show, scanned)
-                        else QQAdditionalLogin.musicApp(show, scanned)
-                    finishProviderLogin(provider, credentials, addOnly)
-                    return@launch
-                }
-                val bodian = provider == MusicProvider.Bodian
-                val qq = if (provider == MusicProvider.QQ) QQLogin() else null
-                val key: String?
-                if (qq != null) {
-                    val image = withContext(Dispatchers.IO) { qq.qrImage() }
-                    key = null
+                val credentials = accountQr.scan(provider, channel, report = { progress ->
                     updateProviderAccount(provider) {
-                        it.copy(qrImage = image, status = "请用 QQ App 扫码", qrPhase = QrLoginPhase.Waiting)
+                        it.copy(qr = progress.url, qrImage = progress.image, status = progress.message, qrPhase = progress.phase)
                     }
-                } else {
-                    key = withContext(Dispatchers.IO) { if (bodian) Bodian.qrKey() else Kugou.qrKey() }
-                    updateProviderAccount(provider) {
-                        it.copy(qr = if (bodian) Bodian.qrUrl(key) else Kugou.qrUrl(key),
-                            status = "请用${provider.label} App 扫码", qrPhase = QrLoginPhase.Waiting)
-                    }
-                }
-                val deadline = android.os.SystemClock.elapsedRealtime() + if (bodian) 300_000 else 180_000
-                while (android.os.SystemClock.elapsedRealtime() < deadline) {
-                    val poll = withContext(Dispatchers.IO) {
-                        if (qq != null) qq.poll()
-                        else if (bodian) Bodian.poll(requireNotNull(key)) else Kugou.poll(requireNotNull(key))
-                    }
-                    when (poll.code) {
-                        800 -> break
-                        802 -> updateProviderAccount(provider) {
-                            it.copy(status = "请在${provider.label} App 内确认", qrPhase = QrLoginPhase.Confirming)
-                        }
-                        803 -> {
-                            finishProviderLogin(provider, poll.cookies, addOnly)
-                            return@launch
-                        }
-                    }
-                    delay(2_000)
-                }
-                updateProviderAccount(provider) {
-                    it.copy(qr = null, qrImage = null, status = "二维码已过期，请重新生成", qrPhase = QrLoginPhase.Expired)
-                }
+                }, verification = { qishuiVerificationView = it })
+                loginForeground.finish { finishProviderLogin(provider, credentials, addOnly) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: LoginQrExpired) {
@@ -778,15 +736,14 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private suspend fun finishProviderLogin(provider: MusicProvider, credentials: Map<String, String>, addOnly: Boolean) {
-        val hadCurrent = profileNickname(selectedProvider) != null
-        val replacing = provider == MusicProvider.QQ && QQMusic.credentials["uin"] == credentials["uin"]
+        val hadCurrent = musicAccounts.saved.any { it.provider == provider && it.active }
+        val replacing = musicAccounts.saved.any { it.provider == provider && it.active && it.id == provider.accountID(credentials) }
         val activate = !addOnly || !hadCurrent || replacing
-        withContext(Dispatchers.IO) { vault.storeProvider(provider, credentials, activate) }
-        if (provider == MusicProvider.QQ) readSavedAccounts()
+        musicAccounts.saveLogin(provider, activate) { vault.storeProvider(provider, credentials, activate) }
         if (!activate) {
             updateProviderAccount(provider) { it.copy(qr = null, qrImage = null, status = null, qrPhase = QrLoginPhase.Idle) }
         } else {
-            if (provider == MusicProvider.QQ) resetProviderViews(provider)
+            resetProviderViews(provider)
             try {
                 loadProviderAccount(provider, credentials)
             } catch (cancelled: CancellationException) {
@@ -796,7 +753,6 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             }
         }
         updateProviderAccount(provider) { it.copy(working = false) }
-        if (addOnly && !hadCurrent) selectProvider(provider)
         accountSignInRevision++
     }
 
@@ -809,17 +765,19 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun signOutProvider(provider: MusicProvider) {
-        if (selectedProvider == provider) cancelSidebarPlayback()
+        if (pageProvider == provider) cancelSidebarPlayback()
         providerJobs[provider]?.cancel()
-        if (runCatching { vault.clear(provider) }.isFailure) {
-            updateProviderAccount(provider) { it.copy(status = "清除登录数据失败") }
-            return
-        }
-        applyProviderCredentials(provider, emptyMap())
-        providerAccounts = providerAccounts - provider
-        if (provider == MusicProvider.QQ) {
-            resetProviderViews(provider)
-            viewModelScope.launch { readSavedAccounts() }
+        providerJobs[provider] = viewModelScope.launch {
+            try {
+                musicAccounts.clearActive(provider)
+                applyProviderCredentials(provider, emptyMap())
+                providerAccounts = providerAccounts - provider
+                resetProviderViews(provider)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                updateProviderAccount(provider) { it.copy(status = "清除登录数据失败") }
+            }
         }
     }
 
@@ -855,7 +813,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     fun importQishuiTransfer(text: CharSequence?) {
         val provider = MusicProvider.Qishui
-        if (providerJobs[provider]?.isActive == true || providerAccounts[provider]?.nickname != null) return
+        if (providerJobs[provider]?.isActive == true) return
         updateProviderAccount(provider) { it.copy(working = true, status = "正在验证汽水账号") }
         providerJobs[provider] = viewModelScope.launch {
             try {
@@ -863,7 +821,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                     val transfer = readQishuiTransfer(text)
                     Qishui.account(transfer)
                 }
-                vault.storeProvider(provider, session.first)
+                musicAccounts.saveLogin(provider, activate = true) { vault.storeProvider(provider, session.first) }
                 applyProviderCredentials(provider, session.first)
                 updateProviderAccount(provider) {
                     it.copy(nickname = session.first["nickname"], avatar = session.first["avatar"], playlists = session.second,
@@ -880,6 +838,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private fun refreshAccount() {
+        if (loginWorking) return
         accountJob?.cancel()
         accountJob = viewModelScope.launch {
             try {
@@ -900,6 +859,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         showProfile(profile)
                     }
                     else {
+                        musicAccounts.markExpired(MusicProvider.Netease, cached?.id?.toString())
                         account = null
                         Netease.session = emptyMap()
                         resetSubscriptions(null)
@@ -927,31 +887,18 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         accountStatus = "正在生成二维码"
         accountJob = viewModelScope.launch {
             try {
-                val key = withContext(Dispatchers.IO) { Netease.qrKey() }
-                loginUrl = Netease.qrUrl(key)
-                accountStatus = "请用网易云音乐 App 扫码"
-                neteaseQrPhase = QrLoginPhase.Waiting
-                val deadline = android.os.SystemClock.elapsedRealtime() + 180_000
-                while (android.os.SystemClock.elapsedRealtime() < deadline) {
-                    val poll = withContext(Dispatchers.IO) { Netease.pollLogin(key) }
-                    when (poll.code) {
-                        800 -> break
-                        802 -> {
-                            accountStatus = "请在网易云音乐 App 内确认"
-                            neteaseQrPhase = QrLoginPhase.Confirming
-                        }
-                        803 -> {
-                            finishNeteaseLogin(poll.cookies, addOnly)
-                            return@launch
-                        }
-                    }
-                    delay(2_000)
-                }
+                val cookies = accountQr.scan(MusicProvider.Netease, QQLoginChannel.QQ, report = { progress ->
+                    loginUrl = progress.url
+                    accountStatus = progress.message
+                    neteaseQrPhase = progress.phase
+                })
+                loginForeground.finish { finishNeteaseLogin(cookies, addOnly) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: LoginQrExpired) {
                 loginUrl = null
                 accountStatus = "二维码已过期，请重新生成"
                 neteaseQrPhase = QrLoginPhase.Expired
-            } catch (cancelled: CancellationException) {
-                throw cancelled
             } catch (error: Exception) {
                 loginUrl = null
                 accountStatus = "扫码登录失败，请重试"
@@ -1001,137 +948,53 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     private suspend fun finishNeteaseLogin(cookies: Map<String, String>, addOnly: Boolean) {
         val profile = withContext(Dispatchers.IO) { Netease.account(cookies) } ?: error("登录凭证未通过校验")
-        val hadCurrent = profileNickname(selectedProvider) != null
+        val hadCurrent = musicAccounts.saved.any { it.provider == MusicProvider.Netease && it.active }
         val activate = !addOnly || !hadCurrent || account?.id == profile.id
-        withContext(Dispatchers.IO) { vault.store(cookies, profile, activate) }
+        musicAccounts.saveLogin(MusicProvider.Netease, activate) { vault.store(cookies, profile, activate) }
         loginUrl = null
         neteaseQrPhase = QrLoginPhase.Idle
         accountStatus = null
         readSavedAccounts()
         if (activate) {
             resetProviderViews(MusicProvider.Netease)
+            Netease.activeAccountID = null
             Netease.session = cookies
             runCatching { showProfile(profile) }.onFailure { error ->
                 if (error is CancellationException) throw error
                 accountStatus = "已登录，云端歌单加载失败"
             }
         }
-        if (addOnly && !hadCurrent) selectProvider(MusicProvider.Netease)
         loginWorking = false
         accountSignInRevision++
     }
 
-    private suspend fun readSavedAccounts() {
-        savedMusicAccounts = withContext(Dispatchers.IO) { vault.savedAccounts() }
-        val keys = savedMusicAccounts.map { it.provider to it.id }.toSet()
-        savedAccountStatuses.keys.retainAll(keys)
-    }
+    private suspend fun readSavedAccounts() = musicAccounts.reload()
 
-    internal suspend fun refreshSavedAccountStatuses(accounts: List<SavedMusicAccount>) {
-        for (item in accounts) {
-            val key = item.provider to item.id
-            val previous = savedAccountStatuses[key]
-            savedAccountStatuses[key] = MusicAccountStatus(AccountValidity.Checking, previous?.membership)
-            try {
-                val status = withContext(Dispatchers.IO) {
-                    val credentials = vault.credentialsFor(item)
-                    if (credentials.isEmpty()) MusicAccountStatus(AccountValidity.Expired)
-                    else {
-                        val result = AccountMembership.status(item, credentials)
-                        result.takeIf { vault.credentialsFor(item) == credentials }
-                    }
-                }
-                if (status != null && savedMusicAccounts.any { it.provider == item.provider && it.id == item.id }) {
-                    savedAccountStatuses[key] = status
-                }
-            } finally {
-                if (savedAccountStatuses[key]?.validity == AccountValidity.Checking) {
-                    if (previous != null) savedAccountStatuses[key] = previous else savedAccountStatuses.remove(key)
-                }
+    internal fun switchMusicAccount(provider: MusicProvider, id: String?, toggle: Boolean = false) {
+        musicAccounts.switch(provider, id, toggle, apply = { session ->
+            resetProviderViews(provider)
+            if (provider == MusicProvider.Netease) {
+                accountJob?.cancel()
+                Netease.session = session
+                Netease.activeAccountID = null
+                nextNeteaseRenewal = 0
+                account = null
+                accountStatus = null
+                resetSubscriptions(null)
+                refreshDownloadSnapshot()
+                if (session.isNotEmpty()) refreshAccount()
+            } else {
+                providerJobs[provider]?.cancel()
+                applyProviderCredentials(provider, session)
+                providerAccounts = providerAccounts - provider
+                if (session.isNotEmpty()) refreshProviderAccount(provider)
             }
-        }
-    }
-
-    internal fun exportMusicAccounts(copy: (String) -> Unit) {
-        transferMusicAccounts {
-            copy(withContext(Dispatchers.IO) { vault.exportLoginData() })
-            "登录数据已复制到剪贴板"
-        }
-    }
-
-    internal fun importMusicAccounts(value: CharSequence?) {
-        transferMusicAccounts {
-            val count = withContext(Dispatchers.IO) { vault.importLoginData(value) }
-            readSavedAccounts()
-            if (count > 0) "已导入 ${count} 个账号，可在列表中切换" else "当前账号已登录，无需重复导入"
-        }
-    }
-
-    private fun transferMusicAccounts(action: suspend () -> String) {
-        if (transferringAccounts || accountSwitchJob?.isActive == true) return
-        transferringAccounts = true
-        viewModelScope.launch {
-            try {
-                accountTransferStatus = action()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                accountTransferStatus = error.localizedMessage ?: "处理登录数据失败"
-            } finally {
-                transferringAccounts = false
-            }
-        }
-    }
-
-    internal fun switchMusicAccount(provider: MusicProvider, id: String?) {
-        if (accountSwitchJob?.isActive == true || transferringAccounts) return
-        accountSwitchJob = viewModelScope.launch {
-            try {
-                val session = withContext(Dispatchers.IO) {
-                    vault.activate(provider, id)
-                    vault.providerSession(provider)
-                }
-                resetProviderViews(provider)
-                if (provider == MusicProvider.Netease) {
-                    accountJob?.cancel()
-                    Netease.session = session
-                    Netease.activeAccountID = null
-                    nextNeteaseRenewal = 0
-                    account = null
-                    accountStatus = null
-                    resetSubscriptions(null)
-                    refreshDownloadSnapshot()
-                    if (session.isNotEmpty()) refreshAccount()
-                } else {
-                    providerJobs[provider]?.cancel()
-                    applyProviderCredentials(provider, session)
-                    providerAccounts = providerAccounts - provider
-                    if (session.isNotEmpty()) refreshProviderAccount(provider)
-                }
-                selectProvider(provider)
-                accountNavigationRevision++
-                readSavedAccounts()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                libraryError = "无法切换账号"
-            }
-        }
+        }, failed = { libraryError = "无法切换账号" })
     }
 
     internal fun removeSavedMusicAccount(item: SavedMusicAccount) {
-        if (item.active) {
-            if (item.provider == MusicProvider.Netease) signOut() else signOutProvider(item.provider)
-        } else viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { vault.remove(item.provider, item.id) }
-                readSavedAccounts()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                accountTransferStatus = "清除登录数据失败"
-            }
-        }
+        if (!item.active) musicAccounts.removeSaved(item)
+        else if (item.provider == MusicProvider.Netease) signOut() else signOutProvider(item.provider)
     }
 
     private fun resetProviderViews(provider: MusicProvider) {
@@ -1148,7 +1011,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             controller?.stop()
             controller?.clearMediaItems()
         }
-        if (selectedProvider == provider) {
+        if (pageProvider == provider) {
             accountNavigationRevision++
             radioStartJob?.cancel()
             heartbeatJob?.cancel()
@@ -1165,6 +1028,8 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
             cloudPlaylists = emptyList()
             cloudLikedIDs = emptySet()
             cloudPlaylistsReady = false
+            musicCloudJob?.cancel()
+            musicCloud = MusicCloudState()
         }
         if (provider == MusicProvider.QQ) {
             qqSubscriptionJobs.values.forEach { it.cancel() }
@@ -1219,7 +1084,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     fun signOut() {
-        if (selectedProvider == MusicProvider.Netease) cancelSidebarPlayback()
+        if (pageProvider == MusicProvider.Netease) cancelSidebarPlayback()
         accountJob?.cancel()
         libraryUpdateJob?.cancel()
         handoffJob?.cancel()
@@ -1230,7 +1095,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         cloudLikedIDs = emptySet()
         accountJob = viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { vault.clear() }
+                musicAccounts.clearActive(MusicProvider.Netease)
                 Netease.session = emptyMap()
                 Netease.activeAccountID = null
                 account = null
@@ -1338,13 +1203,13 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         provider == MusicProvider.Netease && account == null && accountStatus?.startsWith("登录已失效") == true ->
             HomeAccountState.Expired
         provider == MusicProvider.QQ && homeQQExpired -> HomeAccountState.Expired
-        profileNickname(provider) != null -> HomeAccountState.SignedIn
+        profileNickname(provider) != null && musicAccounts.requestContext(provider).accountID != null -> HomeAccountState.SignedIn
         provider in homeRestoringAccounts -> HomeAccountState.Restoring
         else -> HomeAccountState.Guest
     }
 
     internal fun loadHomeRecommendations(force: Boolean = false) {
-        val provider = selectedProvider
+        val provider = pageProvider
         if (!provider.usesRecommendationHome) return
         val netease = provider == MusicProvider.Netease
         val signedIn = homeAccountState(provider) == HomeAccountState.SignedIn
@@ -1373,7 +1238,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         feed: DiscoveryFeed, force: Boolean = false,
         homeSnapshot: Deferred<Map<DiscoveryFeed, DiscoveryState>>? = null,
     ) {
-        val provider = selectedProvider
+        val provider = pageProvider
         if (!provider.usesRecommendationHome) return
         val cached = discoveryFeeds[feed]
         if (cached?.loading == true || (!force && cached != null && cached.error == null)) return
@@ -1458,7 +1323,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         }
                     }
                 }
-                if (isActive && selectedProvider == provider) {
+                if (isActive && pageProvider == provider) {
                     if (feed == DiscoveryFeed.LikedSuggestions) suggestionSeeds = seeds
                     discoveryFeeds[feed] = result
                 }
@@ -1484,7 +1349,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun loadPersonalSuggestions(force: Boolean = false) {
-        val provider = selectedProvider
+        val provider = pageProvider
         if (!provider.usesRecommendationHome) return
         val signedIn = homeAccountState(provider) == HomeAccountState.SignedIn
         val hasLikes = signedIn && if (provider == MusicProvider.Netease) cloudLikedIDs.isNotEmpty() else qqLikedIDs.isNotEmpty()
@@ -1520,12 +1385,12 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun explorePlaylistContent(category: String): CatalogPageState =
-        explorePlaylists[explorePageKey(selectedProvider, category)] ?: CatalogPageState(loading = true)
+        explorePlaylists[explorePageKey(pageProvider, category)] ?: CatalogPageState(loading = true)
 
     internal fun loadExplorePlaylists(
         category: String, more: Boolean = false, refresh: Boolean = false, albumPageSize: Int = 30,
     ) {
-        val provider = selectedProvider
+        val provider = pageProvider
         val key = explorePageKey(provider, category)
         val cached = explorePlaylists[key]
         if (cached?.loading == true) return
@@ -1594,7 +1459,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun startRadio(provider: MusicProvider, guess: Boolean = false) {
-        if (selectedProvider != provider || controller == null) return
+        if (pageProvider != provider || controller == null) return
         heartbeatJob?.cancel()
         if (personalFmPlaying && fmSource == provider && qqGuessRadio == guess) {
             togglePlay()
@@ -1612,7 +1477,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
                         else -> QQDiscovery.radar(1)
                     }
                 }
-                if (selectedProvider != provider || (provider == MusicProvider.Netease && subscriptionSession != netease) ||
+                if (pageProvider != provider || (provider == MusicProvider.Netease && subscriptionSession != netease) ||
                     (provider == MusicProvider.QQ && QQCredential.parse(QQMusic.credentials)?.id != qq)) return@launch
                 if (tracks.isEmpty()) playbackError = "暂时没有推荐歌曲"
                 else {
@@ -1630,7 +1495,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     internal fun playRadio(tracks: List<Track>, index: Int, guess: Boolean = false, page: Int? = discoveryFeeds[DiscoveryFeed.Radio]?.next) {
         if (index !in tracks.indices || controller == null) return
         play(tracks, index)
-        fmSource = selectedProvider
+        fmSource = pageProvider
         fmPage = page
         qqGuessRadio = guess
         nextRadioFetch = 0
@@ -1696,7 +1561,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun startHomeHeartbeat() {
-        if (selectedProvider != MusicProvider.Netease || subscriptionSession == null) return
+        if (pageProvider != MusicProvider.Netease || subscriptionSession == null) return
         val seed = cloudLikedIDs.randomOrNull()
         val playlist = cloudPlaylists.firstOrNull(CatalogEntry::likedList)
         when {
@@ -1738,7 +1603,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun subscriptionContent(kind: CatalogKind): DiscoveryState =
-        if (selectedProvider == MusicProvider.QQ) qqSubscriptions[kind] ?: DiscoveryState(loading = profileNickname(MusicProvider.QQ) != null)
+        if (pageProvider == MusicProvider.QQ) qqSubscriptions[kind] ?: DiscoveryState(loading = profileNickname(MusicProvider.QQ) != null)
         else subscriptions[kind] ?: DiscoveryState(loading = account != null)
 
     private fun clearDiscovery() {
@@ -1761,7 +1626,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     private fun resetSubscriptions(session: Pair<Long, Map<String, String>>?) {
-        if (selectedProvider == MusicProvider.Netease) clearDiscovery()
+        if (pageProvider == MusicProvider.Netease) clearDiscovery()
         clearHomeCatalog(MusicProvider.Netease)
         subscriptionJobs.values.forEach { it.cancel() }
         subscriptionJobs.clear()
@@ -1790,10 +1655,10 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun listeningContent(period: ListeningPeriod): ListeningState =
-        listeningPages[selectedProvider to period] ?: ListeningState()
+        listeningPages[pageProvider to period] ?: ListeningState()
 
     internal fun loadListening(period: ListeningPeriod, refresh: Boolean = false) {
-        val provider = selectedProvider
+        val provider = pageProvider
         val netease = provider == MusicProvider.Netease
         val scope = subscriptionSession.takeIf { netease }
         val credentials = if (netease) emptyMap() else recentPlayCredentials(provider)
@@ -1911,7 +1776,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun loadSubscriptions(kind: CatalogKind, refresh: Boolean = false) {
-        if (selectedProvider == MusicProvider.QQ) {
+        if (pageProvider == MusicProvider.QQ) {
             val session = QQMusic.credentials.takeIf { QQCredential.parse(it) != null } ?: return
             val existing = qqSubscriptions[kind]
             if (existing != null && (existing.loading || !refresh && existing.error == null)) return
@@ -2038,7 +1903,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         cloudPlaylistsReady = true
     }
 
-    fun createCloudPlaylist(name: String, isPrivate: Boolean, provider: MusicProvider = selectedProvider) {
+    fun createCloudPlaylist(name: String, isPrivate: Boolean, provider: MusicProvider = pageProvider) {
         val title = name.trim()
         if (title.isEmpty() || title.length > 100) return
         if (provider == MusicProvider.QQ) {
@@ -2175,7 +2040,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         }
     }
 
-    internal fun homeChartsLoading(): Boolean = chartProvider != selectedProvider || loadingCharts
+    internal fun homeChartsLoading(): Boolean = chartProvider != pageProvider || loadingCharts
 
     fun loadCharts(provider: MusicProvider, force: Boolean = false) {
         if (!provider.hasCharts) {
@@ -2239,7 +2104,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
 
     internal fun loadHomeLikedCovers(force: Boolean = false) {
         val scope = subscriptionSession ?: return
-        if (selectedProvider != MusicProvider.Netease) return
+        if (pageProvider != MusicProvider.Netease) return
         val ids = cloudLikedIDs
         if (!force && likedCoverIds == ids) return
         likedCoverJob?.cancel()
@@ -2266,7 +2131,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         homePreviews[entry.id] ?: DiscoveryState(loading = true)
 
     internal fun loadHomeChartPreview(entry: CatalogEntry, force: Boolean = false) {
-        if (entry.provider != selectedProvider || homePreviewJobs[entry.id]?.isActive == true) return
+        if (entry.provider != pageProvider || homePreviewJobs[entry.id]?.isActive == true) return
         val cached = homePreviews[entry.id]
         if (!force && cached != null) return
         val cookies = subscriptionSession?.second.orEmpty()
@@ -2389,7 +2254,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
     }
 
     internal fun playSidebarPlaylist(entry: CatalogEntry) {
-        if (entry.provider != selectedProvider || profilePlaylists().none { it.matches(entry) }) return
+        if (entry.provider != pageProvider || profilePlaylists().none { it.matches(entry) }) return
         val cached = collections[entry]?.tracks.orEmpty()
         if (cached.isNotEmpty()) {
             play(cached, 0)
@@ -2401,7 +2266,7 @@ class CodaModel(private val app: android.app.Application) : AndroidViewModel(app
         sidebarPlaybackJob = viewModelScope.launch {
             try {
                 val tracks = detailsFor(entry).tracks
-                if (selectedProvider != entry.provider || profilePlaylists().none { it.matches(entry) } ||
+                if (pageProvider != entry.provider || profilePlaylists().none { it.matches(entry) } ||
                     playbackQueue.generation != queueRevision || current?.id != playingTrack) return@launch
                 sidebarPlaybackJob = null
                 if (tracks.isNotEmpty()) play(tracks, 0) else playbackError = "歌单暂无歌曲"
