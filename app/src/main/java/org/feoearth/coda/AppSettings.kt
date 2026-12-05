@@ -253,6 +253,19 @@ private fun GlassAppearanceSettings() {
         SettingsLine(runtime.tier.title, subtitle = runtime.reason)
         SettingsDivider()
         SettingsToggle("减少透明度", runtime.reduceTransparency, controller::setReduceTransparency)
+        LocalFluidBackgroundSettings.current?.let { fluid ->
+            var choosingBackground by remember { mutableStateOf(false) }
+            SettingsDivider()
+            Box {
+                SettingsLine("播放器动态背景", fluid.mode.title, action = { choosingBackground = true })
+                CodaMenu(choosingBackground, { choosingBackground = false }, "播放器动态背景", width = 206.dp) {
+                    for (mode in FluidBackgroundMode.entries) CodaMenuItem(mode.title, selected = fluid.mode == mode) {
+                        choosingBackground = false
+                        fluid.select(mode)
+                    }
+                }
+            }
+        }
     }
 }
 

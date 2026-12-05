@@ -123,7 +123,7 @@ internal fun PlayerScreen(
             val toasts = LocalCodaToasts.current
             Box(Modifier.fillMaxSize().then(viewport).graphicsLayer { alpha = backgroundOpacity() }
                 .glassSource(expanded && (codaMenuIsOpen() || toasts?.currentSnackbarData != null)).background(Color.Black)) {
-                FluidArtwork(track?.artwork, animate = expanded && !transitioning, playing = model.playing)
+                FluidArtwork(track?.id, track?.artwork, animate = expanded && !transitioning, playing = model.playing)
             }
             BoxWithConstraints(Modifier.fillMaxSize().then(viewport).graphicsLayer { alpha = foregroundOpacity() }) {
                 val layoutInsets = if (panel == NowPlayingPage.Comments && playlistTrack == null) {

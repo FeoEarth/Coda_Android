@@ -1,200 +1,243 @@
 package org.feoearth.coda
 
-import android.animation.ValueAnimator
-import android.graphics.Bitmap
-import android.graphics.Color as PixelColor
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.togetherWith
+import android.content.Context
+import android.database.ContentObserver
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import coil3.imageLoader
-import coil3.request.ImageRequest
-import coil3.request.allowHardware
-import coil3.size.Precision
-import coil3.toBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.cos
-import kotlin.math.hypot
-import kotlin.math.roundToInt
-import kotlin.math.sin
-
-private val silentBands = List(PLAYBACK_BANDS) { 0f }
-private data class CoverTexture(val base: ImageBitmap, val feathered: ImageBitmap)
-private data class CoverMotion(val time: Float = 0f, val bass: Float = 0f, val mids: Float = 0f, val treble: Float = 0f)
+import kotlin.math.abs
 
 @Composable
-internal fun FluidArtwork(url: String?, animate: Boolean, playing: Boolean) {
-    val context = LocalContext.current
-    val dark = isSystemInDarkTheme()
-    val texture = produceState<CoverTexture?>(null, context, url, dark) {
-        // Keep the previous cover visible while the next one is fetched and softened.
+internal fun FluidArtwork(trackId: String?, url: String?, animate: Boolean, playing: Boolean) {
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val mode = LocalFluidBackgroundSettings.current?.mode ?: FluidBackgroundMode.Auto
+    val power = rememberFluidPower()
+    val reduced = rememberPlayerReduceMotion() || mode == FluidBackgroundMode.Off
+    val targetDark = if (isSystemInDarkTheme()) 1f else 0f
+    val contrast = rememberFluidContrast(context)
+    val refresh = rememberFluidRefreshRate()
+    val scene = remember { FluidScene(targetDark) }
+
+    val loaded by produceState<FluidTexture?>(null, context, url) {
         value = if (url == null) null else try {
-            val request = ImageRequest.Builder(context).data(coverUrl(url, 128))
-                .size(40, 40).precision(Precision.EXACT).allowHardware(false).build()
-            val bitmap = context.imageLoader.execute(request).image?.toBitmap()
-            bitmap?.let { withContext(Dispatchers.Default) { softenCover(it, dark) } }
+            FluidTexture.load(context, url)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (error: RuntimeException) {
+            Log.w("FluidArtwork", "Cover preparation failed", error)
             null
         }
     }
 
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val animated = animate && ValueAnimator.areAnimatorsEnabled()
-    val levels = if (animated && playing) playbackSpectrum.collectAsStateWithLifecycle(silentBands) else null
-    val motion = remember { mutableStateOf(CoverMotion()) }
-    val bands = remember { FloatArray(PLAYBACK_BANDS) }
-    LaunchedEffect(animated, playing, lifecycle, levels) {
-        if (!animated) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var lastFrame = 0L
-            while (playing || bands.any { it > .006f }) {
-                withFrameNanos { now ->
-                    if (lastFrame == 0L) lastFrame = now
-                    if (now - lastFrame >= 32_000_000L) {
-                        val elapsed = ((now - lastFrame) / 1_000_000_000f).coerceAtMost(.08f)
-                        lastFrame = now
-                        val target = levels?.value ?: silentBands
-                        for (i in bands.indices) {
-                            val response = if (target[i] > bands[i]) 8f else 4f
-                            bands[i] += (target[i] - bands[i]) * elapsed * response
+    val shader by produceState<FluidRenderer?>(null, context) {
+        if (Build.VERSION.SDK_INT >= 33) value = withContext(Dispatchers.Default) {
+            try {
+                AgslFluidRenderer(context)
+            } catch (error: RuntimeException) {
+                Log.w("FluidArtwork", "Using Canvas because AGSL did not initialize", error)
+                null
+            }
+        }
+    }
+    val ceiling = when {
+        power.lowPower || power.overheated || mode == FluidBackgroundMode.Low -> FluidQuality.Lite
+        shader != null -> FluidQuality.Shader
+        else -> FluidQuality.Mesh
+    }
+    SideEffect {
+        scene.setTrack(trackId)
+        scene.setCover(loaded, fade = !reduced && !power.critical)
+        if (reduced || power.critical) scene.setStatic(targetDark)
+    }
+    LaunchedEffect(scene, lifecycle, animate, playing, ceiling, mode, reduced, power.critical, targetDark, contrast, refresh, loaded, trackId) {
+        if (loaded == null || !animate || reduced || power.critical) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val source = PlaybackSpectrumSource
+            if (playing && source.readers.incrementAndGet() == 1) source.invalidate()
+            try {
+                val budget = (1_000_000_000L / refresh.coerceAtLeast(1f)).toLong()
+                var last = 0L
+                var continueFrames = true
+                while (continueFrames) {
+                    withFrameNanos { now ->
+                        if (last == 0L) scene.assessment.resume(now)
+                        val interval = if (last == 0L) 0L else now - last
+                        last = now
+                        val dt = (interval / 1_000_000_000f).coerceIn(0f, .1f)
+                        if (playing && scene.previous == null) {
+                            scene.assessment.frame(now, interval, budget, ceiling,
+                                preferQuality = mode == FluidBackgroundMode.High)
                         }
-                        val bass = bands[0] * .6f + bands[1] * .4f
-                        val time = motion.value.time + if (playing) elapsed * (1.47f + bass * .42f) else 0f
-                        motion.value = CoverMotion(time, bass, (bands[2] + bands[3]) / 2, (bands[4] + bands[5]) / 2)
+                        val peaks = if (playing) source.takePeaks(now, trackId) else null
+                        val levels = if (playing) source.levels(now, trackId) else null
+                        scene.motion.advance(dt, levels, peaks?.bass ?: 0f, peaks?.melody ?: 0f, flowing = playing)
+                        scene.step(dt, targetDark)
+                        continueFrames = playing || scene.previous != null || !scene.motion.atRest ||
+                            abs(scene.dark - targetDark) > .001f
                     }
                 }
+            } finally {
+                if (playing && source.readers.decrementAndGet() == 0) source.invalidate()
             }
-            motion.value = CoverMotion(time = motion.value.time)
         }
     }
 
-    AnimatedContent(texture.value, Modifier.fillMaxSize(), transitionSpec = {
-        fadeIn(tween(480)) togetherWith ExitTransition.KeepUntilTransitionsFinished
-    }, label = "Playback background") { cover ->
-        Spacer(Modifier.fillMaxSize().drawWithCache {
-            val shade = Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = if (dark) .24f else .18f)))
-            val neutral = Brush.radialGradient(listOf(Color(0xFF4A475D), Color(0xFF22202B)),
-                center = Offset(size.width * .44f, size.height * .39f), radius = size.maxDimension.coerceAtLeast(1f) * .86f)
-            onDrawBehind {
-                if (cover == null) drawRect(neutral) else drawCoverLayers(cover, motion.value)
-                drawRect(shade)
+    Spacer(Modifier.fillMaxSize().drawWithCache {
+        val fallback = Brush.radialGradient(listOf(Color(0xFF4A475D), Color(0xFF22202B)),
+            center = Offset(size.width * .44f, size.height * .39f), radius = size.maxDimension.coerceAtLeast(1f) * .86f)
+        onDrawBehind {
+            scene.drawVersion
+            val cover = scene.current
+            if (cover == null) drawRect(fallback)
+            else if (size.minDimension > 0f) {
+                scene.draw(drawContext.canvas.nativeCanvas, size.width, size.height, cover, shader, ceiling, contrast)
             }
-        })
-    }
-}
-
-private fun softenCover(source: Bitmap, dark: Boolean): CoverTexture {
-    val width = source.width
-    val height = source.height
-    val pixels = IntArray(width * height)
-    val softened = IntArray(pixels.size)
-    val feathered = IntArray(pixels.size)
-    source.getPixels(pixels, 0, width, 0, 0, width, height)
-    val kernel = intArrayOf(1, 4, 6, 4, 1)
-    val brightness = if (dark) .73f else .91f
-    val ceiling = if (dark) .64f else .73f
-    val scale = brightness / (256 * 255)
-    for (y in 0 until height) {
-        val fadeY = feather((y + .5f) / height)
-        for (x in 0 until width) {
-            var red = 0
-            var green = 0
-            var blue = 0
-            for (dy in -2..2) {
-                val row = (y + dy).coerceIn(0, height - 1) * width
-                for (dx in -2..2) {
-                    val weight = kernel[dy + 2] * kernel[dx + 2]
-                    val pixel = pixels[row + (x + dx).coerceIn(0, width - 1)]
-                    red += PixelColor.red(pixel) * weight
-                    green += PixelColor.green(pixel) * weight
-                    blue += PixelColor.blue(pixel) * weight
-                }
-            }
-            val luma = (red * .299f + green * .587f + blue * .114f) * scale
-            val r = (luma + (red * scale - luma) * 1.55f).coerceAtLeast(.015f)
-            val g = (luma + (green * scale - luma) * 1.55f).coerceAtLeast(.015f)
-            val b = (luma + (blue * scale - luma) * 1.55f).coerceAtLeast(.015f)
-            val tone = 255 * minOf(1f, ceiling / maxOf(r, g, b))
-            val color = PixelColor.rgb((r * tone).roundToInt(), (g * tone).roundToInt(), (b * tone).roundToInt())
-            val alpha = (255 * fadeY * feather((x + .5f) / width)).roundToInt()
-            softened[y * width + x] = color
-            feathered[y * width + x] = (alpha shl 24) or (color and 0xFFFFFF)
         }
+    })
+}
+
+private class FluidScene(initialDark: Float) {
+    val motion = FluidMotion()
+    val assessment = FluidFrameQuality()
+    private val mesh by lazy { CanvasFluidRenderer(16) }
+    private val lite by lazy { CanvasFluidRenderer(7, lite = true) }
+    private var shaderFailed = false
+    private var trackId: String? = null
+    var current: FluidTexture? = null
+        private set
+    var previous: FluidTexture? = null
+        private set
+    private var requested: FluidTexture? = null
+    private var seconds = .6f
+    var dark = initialDark
+        private set
+    var drawVersion by mutableIntStateOf(0)
+        private set
+
+    fun setTrack(id: String?) {
+        if (trackId == id) return
+        trackId = id
+        motion.silence()
+        drawVersion++
     }
-    return CoverTexture(
-        Bitmap.createBitmap(softened, width, height, Bitmap.Config.ARGB_8888).asImageBitmap(),
-        Bitmap.createBitmap(feathered, width, height, Bitmap.Config.ARGB_8888).asImageBitmap(),
-    )
-}
 
-private fun feather(position: Float): Float {
-    val edge = (minOf(position, 1f - position) / .22f).coerceIn(0f, 1f)
-    return edge * edge * (3f - 2f * edge)
-}
-
-private fun DrawScope.drawCoverLayers(cover: CoverTexture, motion: CoverMotion) {
-    if (size.minDimension <= 0f) return
-    val time = motion.time
-    val degrees = 180f / Math.PI.toFloat()
-    val center = this.center
-    val shortSide = size.minDimension
-    val longSide = size.maxDimension
-    val zoom = 1f + motion.bass * .065f
-    drawCover(cover.base, center, hypot(size.width, size.height) * zoom, time * .065f * degrees)
-
-    val spread = .12f + motion.mids * .045f
-    val second = center + Offset(-.36f + sin(time * .09f + 1f) * spread, -.27f + cos(time * .07f + 1f) * spread) * longSide
-    val third = center + Offset(.32f + sin(time * .09f + 2f) * spread, .30f + cos(time * .07f + 2f) * spread) * longSide
-    drawCover(cover.feathered, second, longSide * zoom, (1.7f - time * .085f) * degrees, .78f)
-    drawCover(cover.feathered, third, longSide * zoom, (3.8f + time * .055f) * degrees, .78f)
-
-    val wide = ((size.width / size.height - 1f) / .6f).coerceIn(0f, 1f)
-    val motifCenter = Offset(size.width * (.5f + .15f * wide), size.height * .48f) +
-        Offset(sin(time * .27f) * .085f, sin(time * .21f) * .055f) * shortSide
-    val aspect = cover.base.width.toFloat() / cover.base.height
-    val motifSize = shortSide * 1.42f * (1f + motion.bass * .06f + motion.treble * .018f)
-    drawCover(cover.feathered, motifCenter, motifSize, sin(time * .19f) * .11f * degrees, .54f, aspect)
-}
-
-private fun DrawScope.drawCover(
-    image: ImageBitmap, center: Offset, side: Float, angle: Float, alpha: Float = 1f, aspect: Float = 1f,
-) {
-    withTransform({
-        translate(center.x, center.y)
-        rotate(angle, Offset.Zero)
-        scale(side * minOf(aspect, 1f) / image.width, side / maxOf(aspect, 1f) / image.height, Offset.Zero)
-        translate(-image.width / 2f, -image.height / 2f)
-    }) {
-        drawImage(image, dstSize = IntSize(image.width, image.height), alpha = alpha, filterQuality = FilterQuality.Low)
+    fun setCover(texture: FluidTexture?, fade: Boolean) {
+        if (requested === texture) return
+        requested = texture
+        // Finish the current dissolve before switching to the latest queued cover.
+        if (previous != null && fade) return
+        replaceCover(texture, fade)
     }
+
+    private fun replaceCover(texture: FluidTexture?, fade: Boolean) {
+        val old = current
+        current = texture
+        previous = if (fade && texture != null && texture !== old) old else null
+        seconds = if (previous == null) .6f else 0f
+        drawVersion++
+    }
+
+    fun setStatic(targetDark: Float) {
+        if (dark == targetDark && previous == null && requested === current && motion.atRest) return
+        motion.silence()
+        dark = targetDark
+        replaceCover(requested, fade = false)
+    }
+
+    fun step(dt: Float, targetDark: Float) {
+        dark += (targetDark - dark) * fluidResponse(dt, .25f)
+        if (previous != null) {
+            seconds += dt
+            if (seconds >= .6f) {
+                previous = null
+                if (requested !== current) replaceCover(requested, fade = true)
+            }
+        }
+        drawVersion++
+    }
+
+    fun draw(canvas: android.graphics.Canvas, width: Float, height: Float, cover: FluidTexture, shader: FluidRenderer?,
+        ceiling: FluidQuality, contrast: Boolean) {
+        val tier = minOf(assessment.preferred, ceiling)
+        val blend = fluidSmooth(0f, .6f, seconds)
+        if (tier == FluidQuality.Shader && shader != null && !shaderFailed && canvas.isHardwareAccelerated) {
+            try {
+                shader.draw(canvas, width, height, cover, previous, blend, motion, dark, contrast)
+                return
+            } catch (error: RuntimeException) {
+                shaderFailed = true
+                Log.w("FluidArtwork", "Using Canvas after shader draw failure", error)
+            }
+        }
+        val renderer = if (tier == FluidQuality.Lite) lite else mesh
+        renderer.draw(canvas, width, height, cover, previous, blend, motion, dark, contrast)
+    }
+}
+
+@Composable
+private fun rememberFluidRefreshRate(): Float {
+    val view = LocalView.current
+    val manager = remember(view) { view.context.getSystemService(DisplayManager::class.java) }
+    var refresh by remember(view) { mutableFloatStateOf(view.display?.refreshRate ?: 60f) }
+    DisposableEffect(view, manager) {
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                view.display?.takeIf { it.displayId == displayId }?.let { refresh = it.refreshRate }
+            }
+        }
+        manager.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose { manager.unregisterDisplayListener(listener) }
+    }
+    return refresh
+}
+
+@Composable
+private fun rememberFluidContrast(context: Context): Boolean {
+    val resolver = context.contentResolver
+    val setting = "high_text_contrast_enabled"
+    fun current() = Settings.Secure.getInt(resolver, setting, 0) != 0
+    var enabled by remember(resolver) { mutableStateOf(current()) }
+    DisposableEffect(resolver) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { enabled = current() }
+        }
+        resolver.registerContentObserver(Settings.Secure.getUriFor(setting), false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+    return enabled
 }

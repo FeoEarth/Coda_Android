@@ -60,9 +60,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             CodaTheme {
                 ProvideGlassController {
-                    val onboardingPending = model.onboarding.nextStep != null
-                    CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
-                    if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                    ProvideFluidBackgroundSettings {
+                        val onboardingPending = model.onboarding.nextStep != null
+                        CodaScreen(model, pendingSearch.takeUnless { onboardingPending }) { pendingSearch = null }
+                        if (onboardingPending) FirstLaunchOnboarding(model, onDecline = ::finish)
+                    }
                 }
             }
         }

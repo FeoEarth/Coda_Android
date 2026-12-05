@@ -24,7 +24,6 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -148,6 +147,7 @@ private fun List<Track>.encoded() = JSONArray(map { it.toJson() }).toString()
 
 @UnstableApi
 class PlaybackService : MediaLibraryService() {
+    private val spectrum = PlaybackSpectrum()
     private lateinit var player: ExoPlayer
     private var historyReporter: NeteaseHistoryReporter? = null
     private lateinit var library: Library
@@ -207,14 +207,13 @@ class PlaybackService : MediaLibraryService() {
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean,
-            ): AudioSink = DefaultAudioSink.Builder(context)
+            ): AudioSink = SpectrumAudioSink(DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioTrackProvider { config, attributes, sessionID ->
                     DefaultAudioSink.AudioTrackProvider.DEFAULT.getAudioTrack(config, attributes, sessionID).also(routes::observe)
                 }
-                .setAudioProcessors(arrayOf(TeeAudioProcessor(PlaybackSpectrum())))
-                .build()
+                .build(), spectrum)
         }.setEnableDecoderFallback(true)
         player = ExoPlayer.Builder(this, renderers).setMediaSourceFactory(mediaSource).build()
         setAudioMix(library.preferences.getBoolean(MIX_AUDIO, false))
@@ -233,8 +232,10 @@ class PlaybackService : MediaLibraryService() {
             player.setMediaItems(tracks.mapIndexed { slot, track -> track.mediaItemFrom(origins.getOrNull(slot)?.toLongOrNull() ?: 0) },
                 index, position)
         }
+        PlaybackSpectrumSource.selectTrack(player.currentMediaItem?.track()?.id)
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                PlaybackSpectrumSource.selectTrack(mediaItem?.track()?.id)
                 if (mediaItem != null && reason in setOf(Player.MEDIA_ITEM_TRANSITION_REASON_AUTO, Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)) {
                     restoreTrackPreference(mediaItem)
                 }
@@ -252,6 +253,8 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onEvents(player: Player, events: Player.Events) {
+                if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY,
+                        Player.EVENT_TRACKS_CHANGED, Player.EVENT_PLAYER_ERROR)) PlaybackSpectrumSource.invalidate()
                 val itemId = player.currentMediaItem?.playbackResourceId()
                 if (qualityReplacement == null && qualityOwner != null && itemId != qualityOwner) qualityJob?.cancel()
                 if (events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
@@ -783,6 +786,7 @@ class PlaybackService : MediaLibraryService() {
         session?.release()
         session = null
         player.release()
+        spectrum.close()
         super.onDestroy()
     }
 }
