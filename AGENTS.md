@@ -73,3 +73,17 @@
 建立架构债务清单及模块迁移记录，明确已完成、待迁移及临时兼容部分。每次实施功能专项前检查相关职责边界，避免 `CodaModel` 继续膨胀。
 
 最终目标是在维持移植效率的同时，逐步建立高内聚、低耦合、可测试、可扩展且具备良好运行性能的 Coda Android 架构，而不是为了重构暂停整个项目的功能开发。
+
+## 7. Debug APK 交付规范
+
+所有需要交付用户测试的 Debug APK，统一通过 GitHub Release 分发，不再使用 Codex 临时文件下载链接。
+
+- 固定 Tag `debug`、Release 标题 `Debug`，标记为 Pre-release，不设为 Latest；发行说明始终留空，不生成发行说明。
+- 首次不存在时创建，后续始终复用同一个 Release，不重复创建或删除 Release。
+- 确保 APK 与已提交的源码对应，更新 `debug` 标签至该构建对应的提交，仅允许移动此测试标签。保持调试签名一致，确保可覆盖安装。
+- APK 固定命名为 `Coda-Android-debug.apk`，上传前验证 APK 完整性，使用 `gh release upload debug Coda-Android-debug.apk --repo FeoEarth/Coda_Android --clobber` 覆盖同名附件，上传后核对附件及大小。
+- 直接上传已完成的本地构建产物，无需为交付额外触发 GitHub Actions。若无法上传，应如实报告原因，不声称上传成功。
+- 不修改正式发行版、正式版本号、正式发行标签及仓库可见性，不擅自合并 main。遵循许可证的对应源码及构建文件提供要求。
+- 上传成功后提供固定下载地址：https://github.com/FeoEarth/Coda_Android/releases/download/debug/Coda-Android-debug.apk
+
+除非用户另有要求，今后所有交付用户测试的构建均遵循此规范。
