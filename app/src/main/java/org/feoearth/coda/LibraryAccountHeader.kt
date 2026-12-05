@@ -142,11 +142,13 @@ internal fun LibraryShortcut(icon: ImageVector, label: String, side: Dp, enabled
     val reduced = rememberPlayerReduceMotion()
     val scale by animateFloatAsState(if (pressing && !interactive && !reduced) .95f else 1f,
         if (reduced) snap() else spring(.76f, 420f), label = "Library shortcut press")
+    // These controls are inside the scene recorded for the dock. Sample the
+    // page tone as inline glass so the recording cannot draw itself.
     CompatibleGlassSurface(modifier = Modifier.size(side).graphicsLayer {
         scaleX = scale
         scaleY = scale
         alpha = if (enabled) 1f else .4f
-    }, interactive = interactive, live = true) {
+    }, interactive = interactive) {
         Box(Modifier.matchParentSize().clip(CircleShape).clickable(interactionSource = interaction,
             indication = null, enabled = enabled, onClickLabel = label, role = Role.Button, onClick = action),
             contentAlignment = Alignment.Center) {
